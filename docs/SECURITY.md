@@ -8,9 +8,73 @@ covering the pre-commit gate, static analysis, runtime hardening, and test cover
 **Requirement:** REQ-TRANSFORMERS-19500670. Recorded 2026-10-17. Implementer:
 Codex; reviewer: Claude. Follow-up owners: **Claude/Codex**. The first review
 (due 2026-11-09) was done on **2026-11-07**; see
-"Review 2026-11-07" below. The next review is due **2026-11-23**. The
-exception now expires **2026-11-30 at 00:00 UTC**, moved from 2026-11-16.
-Renewal requires a new advisory/reachability assessment and peer review.
+"Review 2026-11-07" below. The second review was done on **2026-11-28**; see
+"Snyk exception review 2026-11-28 (all 13 entries)" below. The exception now
+expires **2026-12-31 at 00:00 UTC** (operator decision 2026-11-28), and the
+next recheck is due **2026-12-21**. Renewal requires a new
+advisory/reachability assessment and peer review.
+
+## Snyk exception review 2026-11-28 (all 13 entries)
+
+Author: Claude. Independent review: Codex (mailbox c7d0f4ff,
+CONDITIONAL_CONSENSUS on offering the renewal; record
+`.coordination/trading_app/snyk_exceptions_codex_review_20261128.md`).
+Operator decision 2026-11-28: renew all 13 entries in `backend/.snyk` to
+**2026-12-31T00:00Z**, recheck due **2026-12-21**. This is a dated risk
+acceptance, not a fix. No package, runtime or behavior change.
+
+**Scan evidence.** Scheduled Snyk run 45227645551 (2026-11-23, main 89e155c):
+backend SCA completed at the HIGH threshold, 86 dependencies, 13 HIGH issues,
+all 13 ignored by this policy; frontend 44 dependencies, 0 issues. That is
+not evidence of zero vulnerabilities: below-HIGH findings, torch (excluded from
+the scan input) and frontend dev dependencies are not covered.
+
+**Installed (package metadata, repo-root `site-packages/`):** transformers
+5.6.2, fastapi 0.115.0, starlette 0.38.6. FastAPI 0.115.0 requires
+`starlette>=0.37.2,<0.39.0`. These are installed versions; the versions loaded
+by a running backend were not observed.
+
+**Advisory status, re-checked 2026-11-28 (Snyk advisory pages; OSV API):**
+
+| Snyk ID | CVE | Fixed version | Note |
+|---|---|---|---|
+| TRANSFORMERS-19500670 | CVE-2026-80047 | none | range `[4.49.0,)` |
+| TRANSFORMERS-14560695, -14563374, -14564275, -14564363, -14564364, -14564365, -14564366 | see the seven-advisory table below | none | unchanged since 2026-11-07 |
+| STARLETTE-8186175 | CVE-2024-47874 (multipart DoS) | 0.40.0 | earlier reason "fixed only in >=1.x" was wrong |
+| STARLETTE-13733964 | CVE-2025-62727 (ReDoS) | 0.49.1 | earlier reason "fixed only in >=1.x" was wrong |
+| STARLETTE-17342498 | CVE-2026-48818 (StaticFiles UNC SSRF) | 1.1.0 | |
+| STARLETTE-17342515 | CVE-2026-54283 (request.form limits) | 1.3.1 | |
+| STARLETTE-17342519 | CVE-2026-54282 (request.url authority) | 1.3.0 | |
+
+All five starlette fixes are outside FastAPI 0.115.0's starlette range, so each
+needs a separately tested FastAPI change. The target version is to be named
+only after validation (open action TA-deps-upgrade-20261128).
+
+**Reachability (static, origin/main 89e155c, tests excluded).** No
+`StaticFiles`/`FileResponse`, `HTTPEndpoint`, form/multipart/upload parsing,
+`save_pretrained` or custom-generation calls in `backend/`. `request.url.path`
+**is** used in `backend/middleware.py:66,84,88`, including path-based
+authentication exemptions; no hostname/netloc decision was found. An exploit
+via 17342519 is not established, and ASGI/transitive behavior is unverified.
+`HOST` defaults to `127.0.0.1` but can be set from the environment; the actual
+bind, forwarding and exposure were not inspected. This supports limited static
+non-use, not universal unreachability.
+
+**Known but not ignored (no new ignores added):**
+- SNYK-PYTHON-TRANSFORMERS-18965959 / CVE-2026-75104 (`from_pretrained`
+  checkpoint-index traversal), MEDIUM 5.1, no released fix; below the HIGH gate.
+- GHSA-xrqw-3rrv-vx5w / CVE-2026-9856 (`save_pretrained` path traversal),
+  fixed in transformers 5.10.0. It affects the installed 5.6.2 by version; CI
+  scans the newest release, so it can't see it. No `save_pretrained` call in
+  the app.
+
+**Effect of expiry.** After 2026-12-31 the ignores stop applying to any Snyk
+run: the weekly schedule, manual dispatches, and PRs that touch a dependency
+manifest, this policy or the workflow. Snyk is not a required merge check.
+
+**Residual objection (Codex, recorded):** this renewal suppresses five fixable
+starlette findings for another month, based on an assumed local deployment. The
+31-day period is the operator's choice, not a certified safe window.
 
 This is a time-limited risk acceptance, **not a dependency upgrade or a fix to
 Transformers**. There is no dependency, pin, runtime or application-behavior
