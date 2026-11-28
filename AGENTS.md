@@ -240,7 +240,21 @@ Co-Authored-By line required (added automatically by implementation agent).
 
 ## Security Gate — Pre-commit Hook
 
-Every `git commit` runs `.git/hooks/pre-commit` automatically (3 steps, < 10 sec):
+Every `git commit` runs the installed hook in the hooks directory automatically (3 steps, < 10 sec).
+Its tracked source is `scripts/hooks/pre-commit`; git does not install it for you. From the main
+checkout (Git Bash), install or refresh it and check that it matches:
+
+```bash
+cp scripts/hooks/pre-commit "$(git rev-parse --git-path hooks)/pre-commit"
+diff scripts/hooks/pre-commit "$(git rev-parse --git-path hooks)/pre-commit" && echo "hook matches"
+```
+
+Worktrees share the main checkout's hooks directory. Change the hook in `scripts/hooks/pre-commit`
+through normal review, then refresh the installed copy. The tracked file has LF line endings.
+
+CI tool pins (`.github/workflows/ci.yml`) match the live `site-packages`: `bandit==1.9.4`,
+`google-genai==1.67.0`. `.python-version` declares the runtime's 3.12 line (`runtime/python` is 3.12.12).
+Change a pin in the same PR as the matching runtime change.
 
 1. **Block staged env files** — prevents API keys reaching GitHub. Matches `.env`, `.env.local`, `.env.bak.YYYY-MM-DD`, `prod.env`, `backend/.env` — everything except the tracked `.env.example` template. Widened 2026-08-02 after an `.env.bak` written during a config change sat in the repo as an untracked file, outside both the old hook pattern and the old `.gitignore` rule.
 2. **Secret pattern scan** — rejects Anthropic/OpenAI/Google/AWS/Alpaca key patterns in staged `.py/.ts/.js/.json` files
