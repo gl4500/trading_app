@@ -12,9 +12,13 @@
 # It does NOT run test_security.py (too slow per commit); see step 4 below.
 #
 # Tracked source: scripts/hooks/pre-commit. Git runs the installed copy in the
-# hooks directory (`git rev-parse --git-path hooks`), which this file does not
-# update by itself. Install or refresh it, and check that it matches, per
+# configured hooks directory (`git rev-parse --git-path hooks`); this file does not
+# update it. Refreshing the installed copy needs operator authorization; see
 # AGENTS.md "Security Gate — Pre-commit Hook".
+#
+# Known issue (2026-11-28, tracked separately): step 2 passes BRE-style \{n,\}
+# repetition to `grep -E`, which then matches a literal brace, so the key
+# patterns do not match real keys. CI's gitleaks job is the working secret scan.
 #
 # To bypass in a genuine emergency (never for routine use):
 #   git commit --no-verify -m "..."

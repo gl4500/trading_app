@@ -240,24 +240,31 @@ Co-Authored-By line required (added automatically by implementation agent).
 
 ## Security Gate — Pre-commit Hook
 
-Every `git commit` runs the installed hook in the hooks directory automatically (3 steps, < 10 sec).
-Its tracked source is `scripts/hooks/pre-commit`; git does not install it for you. From the main
-checkout (Git Bash), install or refresh it and check that it matches:
+**Configured, as observed 2026-11-28:** the main checkout's `.git/config` sets `core.hooksPath` to
+`C:\Users\gl450\trading_app\.git\hooks`, so commits from the main checkout and from worktrees that
+inherit that setting run the installed `pre-commit` there (3 steps, < 10 sec). It can be bypassed with
+`git commit --no-verify` or a command-level `-c core.hooksPath=...` override. A hook run that passes
+shows that the hook ran, not that it blocks anything.
+
+**Tracked source:** `scripts/hooks/pre-commit` (LF line endings). As of 2026-11-28 the installed copy
+differs from it in the header comments only; executable lines are equal. Read-only comparison:
 
 ```bash
-cp scripts/hooks/pre-commit "$(git rev-parse --git-path hooks)/pre-commit"
-diff scripts/hooks/pre-commit "$(git rev-parse --git-path hooks)/pre-commit" && echo "hook matches"
+diff scripts/hooks/pre-commit "$(git rev-parse --git-path hooks)/pre-commit"
 ```
 
-Worktrees share the main checkout's hooks directory. Change the hook in `scripts/hooks/pre-commit`
-through normal review, then refresh the installed copy. The tracked file has LF line endings.
+Installing or refreshing the installed copy changes a shared commit gate, so it needs operator
+authorization each time. Approving a change to the tracked source does not authorize it. Once authorized:
+`cp scripts/hooks/pre-commit "$(git rev-parse --git-path hooks)/pre-commit"`, then re-run the diff.
 
-CI tool pins (`.github/workflows/ci.yml`) match the live `site-packages`: `bandit==1.9.4`,
-`google-genai==1.67.0`. `.python-version` declares the runtime's 3.12 line (`runtime/python` is 3.12.12).
-Change a pin in the same PR as the matching runtime change.
+**CI tool pins** (`.github/workflows/ci.yml`) equal the installed `site-packages` package metadata
+(2026-11-28): `google-genai==1.67.0` (app dependency, so CI tests the installed version) and
+`bandit==1.9.4` (SAST tool, also used by the hook). `.python-version` declares the 3.12 minor line, not an
+exact patch (`runtime/python` is 3.12.12). If CI and the installed app versions diverge, document why in
+the change. Changing a tracked pin never authorizes installing or updating anything locally.
 
 1. **Block staged env files** — prevents API keys reaching GitHub. Matches `.env`, `.env.local`, `.env.bak.YYYY-MM-DD`, `prod.env`, `backend/.env` — everything except the tracked `.env.example` template. Widened 2026-08-02 after an `.env.bak` written during a config change sat in the repo as an untracked file, outside both the old hook pattern and the old `.gitignore` rule.
-2. **Secret pattern scan** — rejects Anthropic/OpenAI/Google/AWS/Alpaca key patterns in staged `.py/.ts/.js/.json` files
+2. **Secret pattern scan** — meant to reject Anthropic/OpenAI/Google/AWS/Alpaca key patterns in staged `.py/.ts/.js/.json` files. **Not effective as of 2026-11-28:** its patterns don't match real keys under `grep -E` (see the hook header; fix tracked separately). Rely on CI's gitleaks "Secret scan" job.
 3. **Bandit SAST** — medium+/medium+ severity, excludes `tests/`, uses `site-packages/` runtime
 
 **Operator rule — env files never enter the repo.** `.env` holds live API keys. Never commit it, never
