@@ -43,7 +43,7 @@ jobs:
           # Install everything from requirements.txt except torch (too large for CI)
           grep -v '^torch' requirements.txt > /tmp/ci-requirements.txt
           pip install --quiet -r /tmp/ci-requirements.txt
-          pip install --quiet google-genai
+          pip install --quiet google-genai==1.67.0   # = live site-packages (SWCFG-D5)
 
       - name: Run test suite
         working-directory: backend
@@ -64,7 +64,7 @@ jobs:
           cache: pip
 
       - name: Install Bandit
-        run: pip install --quiet bandit
+        run: pip install --quiet bandit==1.9.4   # = live site-packages, used by the pre-commit hook (SWCFG-D5)
 
       - name: Run Bandit
         working-directory: backend
