@@ -4,53 +4,53 @@ version: v1.25.0
 ignore:
   SNYK-PYTHON-TRANSFORMERS-19500670:
     - '*':
-        reason: "Temporary acceptance, reviewed 2026-11-07 (Claude; Codex sign-off pending). Snyk, GHSA and CERT/CC still report no fixed version. Upstream source from v5.17.0 runs the trust_remote_code check before fetching custom_generate code; no advisory recognizes that yet, and no upgrade is validated. The installed 5.6.2 stays affected. The app's only Transformers use is the constant ProsusAI/finbert text-classification pipeline. That BERT classifier has no GenerationMixin, and the app never calls load_custom_generate or generate(custom_generate=...). Separate tested upgrade recommended. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2026-80047: load_custom_generate writes remote code to the cache before the trust_remote_code check. Snyk [4.49.0,) and GHSA-x9r9 still list no fixed version. Installed 5.6.2 is affected. The app's only Transformers use is the constant ProsusAI/finbert text-classification pipeline (BERT, no GenerationMixin); it never passes trust_remote_code or custom_generate. Upgrade tracked separately (TA-deps-upgrade-20261128). Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-STARLETTE-13733964:
     - '*':
-        reason: "Deferred: fixed only in starlette >=1.x, which needs a FastAPI 0.115->0.141 major upgrade (separate tested change). Low practical risk on a localhost single-user, non-internet-exposed API (DoS/SSRF/ReDoS)."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-62727 (ReDoS): fixed in starlette 0.49.1, but installed fastapi 0.115.0 requires starlette<0.39, so the fix needs a separately tested FastAPI change (TA-deps-upgrade-20261128). HOST defaults to 127.0.0.1 (env-tunable); actual exposure not verified. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-STARLETTE-17342498:
     - '*':
-        reason: "Deferred: fixed only in starlette >=1.x, which needs a FastAPI 0.115->0.141 major upgrade (separate tested change). Low practical risk on a localhost single-user, non-internet-exposed API (DoS/SSRF/ReDoS)."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2026-48818 (StaticFiles UNC-path SSRF): fixed in starlette 1.1.0; needs a FastAPI version that admits it (separately tested, TA-deps-upgrade-20261128). No StaticFiles/FileResponse use found in backend source. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-STARLETTE-17342515:
     - '*':
-        reason: "Deferred: fixed only in starlette >=1.x, which needs a FastAPI 0.115->0.141 major upgrade (separate tested change). Low practical risk on a localhost single-user, non-internet-exposed API (DoS/SSRF/ReDoS)."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2026-54283 (request.form limits ignored): fixed in starlette 1.3.1; needs a FastAPI version that admits it (TA-deps-upgrade-20261128). No form parsing found in backend source. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-STARLETTE-17342519:
     - '*':
-        reason: "Deferred: fixed only in starlette >=1.x, which needs a FastAPI 0.115->0.141 major upgrade (separate tested change). Low practical risk on a localhost single-user, non-internet-exposed API (DoS/SSRF/ReDoS)."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2026-54282 (request.url authority from a malformed path): fixed in starlette 1.3.0; needs a FastAPI version that admits it (TA-deps-upgrade-20261128). backend/middleware.py:66,84,88 uses request.url.path, including auth exemptions; no hostname/netloc decision found. Exploit not established; ASGI/transitive behavior unverified. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-STARLETTE-8186175:
     - '*':
-        reason: "Deferred: fixed only in starlette >=1.x, which needs a FastAPI 0.115->0.141 major upgrade (separate tested change). Low practical risk on a localhost single-user, non-internet-exposed API (DoS/SSRF/ReDoS)."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2024-47874 (multipart/form-data DoS): fixed in starlette 0.40.0, but installed fastapi 0.115.0 requires starlette<0.39, so the fix needs a separately tested FastAPI change (TA-deps-upgrade-20261128). No form/multipart/UploadFile handling found in backend source. HOST defaults to 127.0.0.1 (env-tunable); actual exposure not verified. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14560695:
     - '*':
-        reason: "CVE-2025-14926 (ZDI-25-1147): code injection in the SEW checkpoint converter's convert_config. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the SEW conversion script. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14926 (ZDI-25-1147): code injection in the SEW checkpoint converter's convert_config. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the SEW conversion script. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14563374:
     - '*':
-        reason: "CVE-2025-14930 (ZDI-25-1145): deserialization when parsing GLM4 weights. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel ships no GLM4 conversion script. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14930 (ZDI-25-1145): deserialization when parsing GLM4 weights. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel ships no GLM4 conversion script. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564275:
     - '*':
-        reason: "CVE-2025-14929 (ZDI-25-1144): deserialization in X-CLIP checkpoint conversion. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the X-CLIP conversion script. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14929 (ZDI-25-1144): deserialization in X-CLIP checkpoint conversion. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the X-CLIP conversion script. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564363:
     - '*':
-        reason: "CVE-2025-14924 (ZDI-25-1141): deserialization when parsing megatron_gpt2 checkpoints. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 megatron_gpt2 reshaping script is a CLI tool the app never imports, and it loads with weights_only=True. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14924 (ZDI-25-1141): deserialization when parsing megatron_gpt2 checkpoints. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 megatron_gpt2 reshaping script is a CLI tool the app never imports, and it loads with weights_only=True. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564364:
     - '*':
-        reason: "CVE-2025-14928 (ZDI-25-1146): code injection in the HuBERT checkpoint converter's convert_config. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the HuBERT conversion script. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14928 (ZDI-25-1146): code injection in the HuBERT checkpoint converter's convert_config. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the HuBERT conversion script. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564365:
     - '*':
-        reason: "CVE-2025-14921 (ZDI-25-1149): deserialization when parsing Transformer-XL model files. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 package has no Transformer-XL model code. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14921 (ZDI-25-1149): deserialization when parsing Transformer-XL model files. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 package has no Transformer-XL model code. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
   SNYK-PYTHON-TRANSFORMERS-14564366:
     - '*':
-        reason: "CVE-2025-14927 (ZDI-25-1148): code injection in the SEW-D checkpoint converter's convert_config. No fixed version (Snyk, checked 2026-11-07; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the SEW-D conversion script. Review due 2026-11-23; see docs/SECURITY.md."
-        expires: 2026-11-30T00:00:00.000Z
+        reason: "CVE-2025-14927 (ZDI-25-1148): code injection in the SEW-D checkpoint converter's convert_config. No fixed version (Snyk and OSV, re-checked 2026-11-28; vendor rejected the report). The app does not load only its own models: backend/data/finbert_scorer.py loads third-party pretrained ProsusAI/finbert (BERT) weights from the Hugging Face Hub by a constant name, without trust_remote_code. It never converts checkpoints or loads the affected model family. The installed 5.6.2 wheel does not ship the SEW-D conversion script. Re-checked 2026-11-28 (Claude; Codex review c7d0f4ff); operator renewal to 2026-12-31, recheck due 2026-12-21; see docs/SECURITY.md."
+        expires: 2026-12-31T00:00:00.000Z
