@@ -61,8 +61,8 @@ session (steps 1-4, 6):
  absolute paths up to 378), so the host must have long paths enabled: the driver reads
  HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled READ-ONLY (never writes it), refuses unless it
  is exactly 1, and records it in the report.
- Order (C1/C7): an earlier screening config (discover order) must have a clean report under the same work root,
- unless --review-ref names the review that allows going on.
+ Order (C1/C7): REPLACED by 15c-P3 (below) - every earlier screening config needs a verified lineage and an
+ acceptance record under the same GO; the policy/1 latest-report / --review-ref rule is gone.
 
 derive-cap (step 5): derive_cap on <session-000>/batch_000_state.json -> <C>/derived_cap.json, bound to the identity
 the session recorded; only for a session with every calibration item done, no stop and no unresolved stop (C7); it
@@ -120,9 +120,36 @@ cap (a top-up design needs its own prospective IDs / budget and GO). validate_pl
  * The report adds the plan summary, the probe sha256, the bounds and per-item / per-stratum accounting (screening
    CR seconds, diagnostic seconds, probe / no probe, the import-invalid candidates listed on their own).
 
+15c-P3 (TIMEOUT_NONKILL policy/2; design v2 as amended by v3, Codex reviews 7c574a86 / 9f68eb98). The policy logic
+lives in cr_timeout_policy.py (pure record validation + a thin hashing / write-once IO layer); this driver gathers the
+facts from disk, calls it, and acts. POLICY_VERSION a3-t15cp2-policy/2, TIMEOUT_POLICY timeout-nonkill/1.
+ * Two-stage GO (one stable go_ref): <COORD_ROOT>/s1_t15c_policy2_go/<go_ref>/stage_A.json authorizes only the
+   bridge-legacy and waive-halt writes; stage_B.json authorizes sessions and binds the acceptance records it names.
+   Both bind this driver's, the policy module's and the plan's sha256; no record names its own bytes.
+ * bridge-legacy (D1): the ONE hard-coded legacy identity (tp.LEGACY_BRIDGES: s1_journal, policy/1) -> a write-once
+   legacy_bridge.json; creation refuses an existing bridge, a later read-only check accepts the same valid one.
+ * waive-halt (v2 §2): the ONE retained halt (tp.RETAINED_HALTS: s1_locks) -> a write-once halt_waiver.json; no
+   resolution, no measurement, no survivor credit, never cap-eligible; it counts its one timeout event.
+ * session --go-ref G: after run_batch stops on a SCREENING "timeout: <job>", the A1-A8 admission (tp.admit) over
+   a snapshot of the evidence; a write-once adjudication/timeout_<batch>.json (refusals too, never with an invented
+   event key); a recheck of every snapshot hash; resolve_stop by driver:timeout-nonkill/1 (the only resolve_stop
+   call, _resolve_admitted); then ONE continuation batch of exactly pending_after (sample order minus every
+   attempted id) on the same session clock, or - pending_after == [] - the terminal transition with no empty batch.
+   At most 2 admitted per config, 4 events per sequence (D4 ledger over every config root). G7 completion runs the
+   ordered, deduplicated survivor union. A completion-stage timeout, a refusal, or any other stop halts as before;
+   without --go-ref no timeout is adjudicated.
+ * Order (replaces C1/C7's latest-report check): every earlier config passes exactly one verified lineage (a
+   policy/2 chain, the legacy bridge or the waiver) AND its reviewer acceptance record
+   (<COORD_ROOT>/s1_t15c_policy2_acceptance/<go_ref>/<config>.json, bound to the actual report). No --review-ref, no
+   mtime selection.
+ * The report adds dispositions, continuations, screening_end, screening_label, final_label and accounting_v2
+   (K / S / T / P / Q / N, import-invalid on its own, the censored score K/(K+S) or null "not_defined", K/N).
+
 CLI (by path, with the testenv interpreter and -B; no PYTHONPATH needed - the harness comes from --src-root, which
 must not be inside a git tree; use a short --work-root, see the path budget):
-    cr_calibrate.py session --src-root R --work-root W --config <module>[/<shard>] [--review-ref REF]
+    cr_calibrate.py session --src-root R --work-root W --config <module>[/<shard>] [--go-ref GO]
+    cr_calibrate.py bridge-legacy --config s1_journal --go-ref GO        (stage A; work root from the table)
+    cr_calibrate.py waive-halt --config s1_locks --go-ref GO --operator-ref REF      (stage A)
     cr_calibrate.py derive-cap --session-root S --config <module>[/<shard>]
 """
 import argparse
@@ -138,6 +165,8 @@ import time
 import tokenize
 from pathlib import Path
 
+import cr_timeout_policy as tp                 # 15c-P3: the policy/2 module (pure validation + thin IO); no harness
+
 LONG_PATHS_KEY = r"SYSTEM\CurrentControlSet\Control\FileSystem"
 LONG_PATHS_VALUE = "LongPathsEnabled"
 
@@ -148,7 +177,14 @@ HARNESS_REL = "research/s1/s1_tests"
 HARNESS_MODULES = ("cr_guard", "cr_reconcile", "cr_coord", "cr_launch", "cr_preflight")
 
 # ---- 15c-P2 (Codex PROVENANCE_P_RULING + Claude amendments A1-A4) -----------------------------------------------
-POLICY_VERSION = "a3-t15cp2-policy/1"
+# 15c-P3: policy/2 (TIMEOUT_NONKILL, separately versioned). A policy/1 report keeps its meaning: it can pass the
+# progression check only through the one hash-bound legacy bridge (tp.LEGACY_BRIDGES).
+POLICY_VERSION = tp.POLICY_VERSION                    # "a3-t15cp2-policy/2"
+TIMEOUT_POLICY = tp.TIMEOUT_POLICY                    # "timeout-nonkill/1"
+COORD_ROOT = Path("C:/Users/gl450/.coordination/trading_app")
+GO_DIR = "s1_t15c_policy2_go"                         # <COORD_ROOT>/<GO_DIR>/<go_ref>/stage_<A|B>.json
+ACCEPT_DIR = "s1_t15c_policy2_acceptance"             # <COORD_ROOT>/<ACCEPT_DIR>/<go_ref>/<config tag>.json
+GO_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 PLAN_SCHEMA = "a3-t15cp2-sampling/2"
 ALGORITHM_REVISION = "two-strata-midpoint/1"
 CLASSIFIER_VERSION = "body-position/1"
@@ -1320,7 +1356,16 @@ POLICY_DOC = {
                  "own _stop_reason stops on is returned untouched, any other halting result has only exec_status set "
                  "to 'policy_halt:<reason>' (original kept in result['policy']); run_batch records the real result "
                  "and label, quarantines the copy, keeps the rest pending and stops - an ordinary unresolved stop",
-    "no_retry": "timeouts stop; there is no run_retry, resolve_stop, resume or completion retry in this driver",
+    "no_retry": "timeouts stop; there is no run_retry, resume or completion retry in this driver; resolve_stop is "
+                "called only for an admitted TIMEOUT_NONKILL screening timeout under a stage B GO (15c-P3)",
+    "timeout_nonkill": "15c-P3 (" + TIMEOUT_POLICY + ", policy/2): under a stage B GO only, a SCREENING guard timeout "
+                       "that passes A1-A8 (cr_timeout_policy.admit) gets a write-once adjudication record, a "
+                       "snapshot recheck, a resolution (by driver:" + TIMEOUT_POLICY + ") and ONE continuation batch "
+                       "of exactly pending_after (sample order minus every attempted id; no replacement, no top-up, "
+                       "same session clock), or the terminal transition when pending_after == []. The raw label "
+                       "stays timeout; timeout_nonkill is a disposition only. At most 2 admitted per config and 4 "
+                       "events per sequence (s1_locks counted). A refusal, a completion-stage timeout or any other "
+                       "stop halts as before.",
     "p2_import_invalid": "15c-P2 (" + POLICY_VERSION + "): the ONE narrow exception - an eligible screening id of the "
                          "external plan whose canonical error/error:collection result qualifies on trusted records "
                          "(zero selected nodes, no runtest event) continues only after a passing diagnosis pair "
@@ -1544,9 +1589,10 @@ def _diagnosis_step(diag: Diagnoser, item: dict, result: dict, out: dict, reason
 
 PROTOCOL = {
     "C1": "exact calibration ids: the EXTERNAL sampling plan v2's calibration_batch (two-strata midpoint rule, "
-          "recomputed and verified against the inventories; 15c-P2), in order; one config per session; an earlier "
-          "config (discover order) must have a clean report under the work root unless a --review-ref names the "
-          "review that allows the next config",
+          "recomputed and verified against the inventories; 15c-P2), in order; one config per session; 15c-P3 "
+          "(policy/2): every earlier config (discover order) must pass a verified lineage - a policy/2 chain, the "
+          "legacy bridge or the retained-halt waiver - AND a reviewer acceptance record under the same stage B GO; "
+          "no --review-ref, no mtime selection",
     "C2": "the CLI imports the harness from --src-root (not in a git tree; manifest-verified bytes, its path) and runs "
           "real_exec wrapped only by the explicit policy seam (command tag kept, never synthetic); the driver's own "
           "sha256 is in every report",
@@ -1557,7 +1603,8 @@ PROTOCOL = {
     "C4": "only screening survivors go to completion, over ALL the module's shards (full pool via run_completion); "
           "whole-module selectors have none; no completion retry",
     "C5": "stop on the first stop / timeout / cleanup uncertainty / drift / exception / policy halt; never "
-          "run_retry, never resolve_stop, never resume, never rerun, never a new root",
+          "run_retry, never resume, never rerun, never a new root; resolve_stop only for an admitted TIMEOUT_NONKILL "
+          "screening timeout (15c-P3, policy/2)",
     "C6": "raw results persisted (run_batch job dirs + policy_result.json, write-once, before the halt), state / "
           "binding / pre-flight refs and measured item costs in the report, the src_root manifest verified before "
           "AND after the session",
@@ -1648,20 +1695,29 @@ def _completion_view(rec: dict, croot: Path) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------------ session
-def session(src_root, work_root, config: str, *, clock=time.monotonic, review_ref: str | None = None,
+def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: str | None = None,
             plan=PLAN_PATH, _test_exec_factory=None, _test_harness_anywhere: bool = False,
             _test_allow_git_src_root: bool = False, _test_long_paths_reader=None, _test_diag_runner=None,
-            _test_protected=None) -> dict:
-    """One calibration session. See the module docstring. ``_test_exec_factory``, ``_test_harness_anywhere`` and
-    ``_test_diag_runner`` are TEST-ONLY (the CLI cannot pass them); the real path is real_exec with the --src-root
-    harness and the diagnosis children through cr_guard.run_contained. ``plan`` is the external sampling plan v2
-    (the CLI always uses the reviewed PLAN_PATH); whatever file is given must pass validate_plan."""
+            _test_protected=None, _test_coord_root=None, _test_stage_b_required=None,
+            _test_legacy_bridges=None, _test_retained_halts=None) -> dict:
+    """One calibration session. See the module docstring. ``_test_exec_factory``, ``_test_harness_anywhere``,
+    ``_test_diag_runner`` and the ``_test_coord_root`` / ``_test_stage_b_required`` / ``_test_legacy_bridges`` /
+    ``_test_retained_halts`` tables are TEST-ONLY (the CLI cannot pass them); the real path is real_exec with the
+    --src-root harness and the diagnosis children through cr_guard.run_contained. ``plan`` is the external sampling
+    plan v2 (the CLI always uses the reviewed PLAN_PATH); whatever file is given must pass validate_plan.
+
+    15c-P3 (policy/2): ``go_ref`` names the campaign GO; its stage B record must bind this driver, the policy module,
+    the plan and the acceptance records it names. Only with it may an admitted screening timeout continue. Without
+    it a timeout halts as before and no earlier config can be passed (progression needs the GO's acceptances)."""
     t0 = time.monotonic()
     src_root, work_root = Path(src_root), Path(work_root)
     harness = load_harness(src_root, fresh=False, _test_harness_anywhere=_test_harness_anywhere,
                            _test_allow_git_src_root=_test_allow_git_src_root)
     base_factory = _test_exec_factory or cr_coord.real_exec
     diag_box: dict = {}
+    tables = _tables(_test_legacy_bridges, _test_retained_halts)
+    coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
+    required = tp.STAGE_B_ACCEPTANCES if _test_stage_b_required is None else tuple(_test_stage_b_required)
 
     def factory(c):                          # X26: every seam is the policy seam over real_exec(c) (completion)
         return policy_seam(base_factory(c))
@@ -1677,12 +1733,16 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, review_re
     items_by_id = {i["job_id"]: i for i in inv["items"]}
     pin = {inv["module_rel"]: inv["source_sha256"]}
     shards, pool = _shards(src_root, conf["module"])
-    croot = work_root / cfg_id.replace("/", "__")
+    croot = work_root / _tag(cfg_id)
     budget = _path_budget(src_root, work_root, croot, items_by_id, cp, shards)
     host = _host_check(_test_long_paths_reader or _read_long_paths)
-    order = _check_order(src_root, work_root, conf, review_ref)
     _check_harness_budgets()
     plan_doc, entry, plan_sum = validate_plan(plan, src_root, cfg_id)              # 15c-P2: refuse on any mismatch
+    stage = None
+    if go_ref is not None:                                                         # 15c-P3: stage B binds the run
+        stage = _check_stage(coord, go_ref, "B", "session", plan, required)
+    order = _check_order(src_root, work_root, conf, go_ref, coord=coord, plan_doc=plan_doc, plan_sum=plan_sum,
+                         tables=tables, stage=stage)
     protected = protected_paths(src_root)                                          # fix round 1 (A2)
     if _test_protected is not None:                                                # TEST-ONLY synthetic fixtures
         protected = {"paths": [str(p) for p in _test_protected], "verified_from_source": {}, "test_fixtures": True}
@@ -1704,30 +1764,64 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, review_re
            "manifest": harness["manifest"], "src_root_verified": harness["src_root_verified"],
            "harness": {k: harness[k] for k in ("dir", "modules", "pinned_to_src_root")},
            "driver_sha256": _sha(__file__), "probe_sha256": probe_sha, "policy_version": POLICY_VERSION,
+           "timeout_policy": {"version": TIMEOUT_POLICY, "module": str(Path(tp.__file__).resolve()),
+                              "sha256": _sha(tp.__file__)},
+           "go_ref": go_ref, "go_stage": stage, "inventory_sha256": _sha(inv_p),
            "plan": plan_sum, "bounds": expected_bounds(), "protected": protected, "probe_scope": PROBE_SCOPE,
            "identity": {k: identity[k] for k in ("config_id", "module_rel", "test_command_sha256", "cr_toml_sha256")},
-           "calibration_batch": cal, "screening": None, "completions": {}, "stop": None,
-           "path_budget": budget, "host": host, "review_ref": review_ref, "order": order,
+           "calibration_batch": cal, "screening": None, "screening_batches": {}, "completions": {}, "stop": None,
+           "continuations": [], "dispositions": {}, "screening_end": None, "screening_label": {}, "final_label": {},
+           "accounting_v2": None,
+           "path_budget": budget, "host": host, "order": order,
            "policy": POLICY_DOC, "protocol": PROTOCOL,
            "completion_stage": (f"{len(shards)} shards: {[s['name'] for s in shards]}" if shards
                                 else "none: whole-module selector"),
            "started_at": _now()}
+    ctx = {"src_root": src_root, "work_root": work_root, "croot": croot, "sroot": sroot, "cfg_id": cfg_id,
+           "sample": cal, "cp": cp, "identity": identity, "inv": inv, "inv_sha": _sha(inv_p), "go_ref": go_ref,
+           "plan_sha": plan_sum["sha256"], "clock": clock}
     try:
         (man,) = cr_coord.write_manifests(croot, [cal], _sha(inv_p))
-        try:
-            st = cr_coord.run_manifest(man, inv_p, src_root=src_root, copy_paths=cp, work_root=sroot,
-                                       exec_seam=screen_factory(cfg), clock=clock, config=identity, cfg=cfg,
-                                       preflight_dir=conf["dir"] / "preflight")
-        finally:
-            sp = sroot / "batch_000_state.json"
-            if sp.is_file():
-                rep["screening"] = _state_view(json.loads(sp.read_text(encoding="utf-8")), sp)
-            rep["accounting"] = _accounting(rep, entry, diag_box["diag"])
-        if st.get("stopped"):
+        admitted, n = [], 0
+        while True:
+            try:
+                st = cr_coord.run_manifest(man, inv_p, src_root=src_root, copy_paths=cp, work_root=sroot,
+                                           exec_seam=screen_factory(cfg), clock=clock, config=identity, cfg=cfg,
+                                           preflight_dir=conf["dir"] / "preflight")
+            finally:
+                _screening_views(rep, sroot, entry, diag_box["diag"])
+            bid = f"{n:03d}"
+            if not st.get("stopped"):
+                rep["screening_end"] = {"kind": "complete"}
+                break
             reason = st.get("stop_reason") or ""
-            rep["stop"] = {"kind": _kind(reason), "detail": f"calibration batch stopped: {reason}"}
-        survivors = ([j for j in cal if st["labels"].get(j) == "survived"] if shards else []) \
-            if rep["stop"] is None else []
+            where = "calibration batch" if n == 0 else f"calibration continuation batch {bid}"
+            if go_ref is None or not reason.startswith("timeout: "):
+                rep["stop"] = {"kind": _kind(reason), "detail": f"{where} stopped: {reason}"}
+                break
+            if st.get("pending"):                           # v2 §5: a continuation needs its admission reservation
+                left, need = _remaining(sroot, clock), admission_reservation_s() + cr_coord.fence_s()
+                if left is None or left < need:
+                    rep["stop"] = {"kind": "fence", "detail": f"session_budget: a continuation batch needs {need} s "
+                                                              f"of the session clock, {left} s left ({reason})"}
+                    break
+            out = _adjudicate(ctx, bid, admitted)
+            if out.get("entry") is not None:
+                rep["continuations"].append(out["entry"])
+            if out["stop"] is not None:
+                rep["stop"] = out["stop"]
+                break
+            rec = out["rec"]
+            admitted.append(rec["job_id"])
+            rep["dispositions"][rec["job_id"]] = tp.DISPOSITION_NONKILL
+            if rec["terminal"] is True:                     # v3 D2: no empty batch, straight to completion
+                rep["screening_end"] = {"kind": "terminal_timeout", "adjudication_sha256": out["sha"]}
+                break
+            n += 1
+            man = _continuation_manifest(croot, n, rec["pending_after"], ctx["inv_sha"])
+        labels = _merged(sroot, "labels")
+        survivors = ([j for j in cal if labels.get(j) == "survived"] if shards else []) \
+            if rep["stop"] is None else []                 # G7: the ordered, deduplicated survivor union
         for job in survivors:                 # a whole-module selector: the screening label is final (t15c_prep.md)
             rec = cr_coord.run_completion(job, items_by_id, shards, pool_path=pool, src_root=src_root, work_root=sroot,
                                           exec_factory=factory, session_root=sroot, source_sha256=pin, clock=clock)
@@ -1741,11 +1835,542 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, review_re
     except BaseException as exc:              # review m3: KeyboardInterrupt / SystemExit - report it, then re-raise
         rep["stop"] = {"kind": "interrupted", "detail": f"{type(exc).__name__}: {exc}"}
         try:
+            _accounting_v2(rep, sroot, cal, shards)
             _finish(rep, croot, sroot, t0)
         except BaseException as fin:          # re-review r1-n1: never mask the interrupt; keep the failure as a note
             exc.add_note(f"interrupted-report write failed: {type(fin).__name__}: {fin}")
         raise
+    _accounting_v2(rep, sroot, cal, shards)
     return _finish(rep, croot, sroot, t0)
+
+
+# ---------------------------------------------------------------------- 15c-P3: policy/2 wiring (driver side)
+_STATE_RE = re.compile(r"batch_([0-9]{3})_state\.json")
+_RES_RE = re.compile(r"batch_([0-9]{3})_resolution\.json")
+_ADJ_RE = re.compile(r"timeout_([0-9]{3})\.json")
+_SPEC_RE = re.compile(r"batch_([0-9]{3})\.json")
+JOB_FILES = ("guard.json", "classification.json", "policy_result.json", "cr_exec_run.json", "session.sqlite")
+
+
+def _tag(cfg_id: str) -> str:
+    return cfg_id.replace("/", "__")
+
+
+def _tables(legacy=None, halts=None) -> dict:
+    """The legacy-bridge and retained-halt identity tables: the module's hard-coded ones, or TEST-ONLY tables."""
+    return {"legacy": dict(tp.LEGACY_BRIDGES if legacy is None else legacy),
+            "halts": dict(tp.RETAINED_HALTS if halts is None else halts)}
+
+
+def _states(sroot: Path) -> dict:
+    """{batch id: parsed state} of a session root's screening batches (strict JSON)."""
+    out = {}
+    for p in sorted(Path(sroot).glob("batch_*_state.json")):
+        m = _STATE_RE.fullmatch(p.name)
+        if m:
+            out[m.group(1)] = tp.read_strict(p)
+    return out
+
+
+def _merged(sroot: Path, key: str) -> dict:
+    out = {}
+    for s in _states(sroot).values():
+        out.update(s.get(key) or {})
+    return out
+
+
+def _screening_views(rep: dict, sroot: Path, entry: dict, diag) -> None:
+    sp = sroot / "batch_000_state.json"
+    if sp.is_file():
+        rep["screening"] = _state_view(json.loads(sp.read_text(encoding="utf-8")), sp)
+    for p in sorted(sroot.glob("batch_*_state.json")):
+        m = _STATE_RE.fullmatch(p.name)
+        if m:
+            rep["screening_batches"][m.group(1)] = _state_view(json.loads(p.read_text(encoding="utf-8")), p)
+    merged = {"screening": {"item_s": {}, "labels": {}}, "calibration_batch": rep.get("calibration_batch")}
+    for v in rep["screening_batches"].values():
+        merged["screening"]["item_s"].update(v.get("item_s") or {})
+        merged["screening"]["labels"].update(v.get("labels") or {})
+    rep["accounting"] = _accounting(merged, entry, diag)
+
+
+def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
+    """v2 §7 / v3 D3, from the module (never raises: the report must still be written)."""
+    try:
+        states = _states(sroot) if Path(sroot).is_dir() else {}
+        labels, quarantined, invalid = {}, [], []
+        for s in states.values():
+            labels.update(s.get("labels") or {})
+            quarantined += list(s.get("quarantined") or [])
+            invalid += import_invalid_ids(s)
+        final = {j: c.get("label") for j, c in rep.get("completions", {}).items()}
+        acc = tp.accounting(cal, labels, final, quarantined=quarantined, import_invalid=invalid, shards=bool(shards))
+        rep["accounting_v2"] = acc
+        rep["screening_label"], rep["final_label"] = acc["screening_label"], acc["final_label"]
+        if isinstance(rep.get("accounting"), dict):           # fix round 1 (finding 4, v2 §7)
+            rep["accounting"]["timing_censored"] = acc["T"] > 0
+            rep["accounting"]["timing_note"] = (
+                "censored: T > 0 - this timing summary is neither representative nor worst-case (v2 §7)"
+                if acc["T"] > 0 else "no timeout: the timing summary is not censored")
+    except Exception as exc:                  # noqa: BLE001
+        rep["accounting_v2"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _remaining(sroot: Path, clock) -> float | None:
+    """Seconds left on the session clock (session.json, the clock run_batch uses); None when invalid."""
+    try:
+        started = float(tp.read_strict(Path(sroot) / "session.json")["started"])
+    except Exception:                         # noqa: BLE001 - unreadable: no continuation
+        return None
+    now = float(clock())
+    return None if now < started else SESSION_LENGTH_S - (now - started)
+
+
+def _continuation_manifest(croot: Path, n: int, items: list, inventory_sha256: str) -> Path:
+    """batch_<n>.json for continuation batch n (cr_coord's manifest shape), write-once."""
+    p = Path(croot) / f"batch_{n:03d}.json"
+    tp.write_once(p, {"schema": cr_coord.SCHEMA, "batch_index": n, "inventory_sha256": inventory_sha256,
+                      "items": list(items), "policy_version": POLICY_VERSION, "timeout_policy": TIMEOUT_POLICY})
+    return p
+
+
+def _attempt_of(sroot: Path, job) -> str | None:
+    try:
+        cl = tp.read_strict(Path(sroot) / "jobs" / str(job) / "classification.json")
+        a = cl["items"][0]["raw"]["guard_attempt"]
+        return a if isinstance(a, str) and tp.HEX32.fullmatch(a) else None
+    except Exception:                         # noqa: BLE001 - no identity: a keyless / attempt-less event
+        return None
+
+
+def ledger_from_disk(work_root, *, exclude) -> dict:
+    """D4: the persisted event sources under EVERY config root of the work root - waivers, adjudications (admitted
+    or refused), interrupted attempts and stopped timeouts without an adjudication or waiver - counted by
+    tp.event_ledger. ``exclude`` (config_id, batch_id) is the candidate. Any unreadable record: uncertain."""
+    sources = []
+    try:
+        roots = sorted(d for d in Path(work_root).iterdir() if d.is_dir()) if Path(work_root).is_dir() else []
+        for croot in roots:
+            waived = set()
+            wp = croot / "halt_waiver.json"
+            if wp.exists():
+                w = tp.read_strict(wp)
+                sources.append({"source": "waiver", "key": w.get("event_key"), "disposition": "retained_halt",
+                                "count": w.get("timeouts_counted"), "config_id": w.get("config_id"),
+                                "batch_id": w.get("batch_id")})
+                waived.add(w.get("batch_id"))
+            for sroot in sorted(croot.glob("session-*")):
+                adjudicated = set()
+                ad = sroot / "adjudication"
+                for p in sorted(ad.iterdir()) if ad.is_dir() else []:
+                    m = _ADJ_RE.fullmatch(p.name)
+                    if not m:
+                        return {"uncertain": f"stray adjudication file {p}", "used": None, "admitted_by_config": {}}
+                    a = tp.read_strict(p)
+                    if a.get("batch_id") != m.group(1):
+                        return {"uncertain": f"{p} names batch {a.get('batch_id')}", "used": None,
+                                "admitted_by_config": {}}
+                    sources.append({"source": "adjudication", "key": a.get("event_key"), "disposition": a.get("result"),
+                                    "config_id": a.get("config_id"), "batch_id": a.get("batch_id")})
+                    adjudicated.add(m.group(1))
+                for bid, s in _states(sroot).items():
+                    cfg = (s.get("config") or {}).get("config_id")
+                    if exclude is not None and (cfg, bid) == tuple(exclude):
+                        continue
+                    m = tp.TIMEOUT_REASON.fullmatch(str(s.get("stop_reason")))
+                    if s.get("stopped") and m and bid not in adjudicated and not (sroot.name == "session-000"
+                                                                                  and bid in waived):
+                        sources.append({"source": "unadjudicated", "disposition": "unadjudicated_timeout",
+                                        "key": [cfg, bid, m.group(1), _attempt_of(sroot, m.group(1))]})
+                    elif not s.get("stopped") and s.get("pending"):
+                        jobs = {p.name for p in (sroot / "jobs").iterdir()} if (sroot / "jobs").is_dir() else set()
+                        att = set(s.get("results") or {}) | set(s.get("labels") or {}) | jobs
+                        for j in [j for j in s.get("batch") or [] if j in att and j not in (s.get("done") or [])]:
+                            sources.append({"source": "interrupted", "disposition": "interrupted",
+                                            "key": [cfg, bid, j, _attempt_of(sroot, j)]})
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
+        return {"uncertain": f"unreadable record: {type(exc).__name__}: {exc}", "used": None,
+                "admitted_by_config": {}}
+    return tp.event_ledger(sources)
+
+
+def _binding(st: dict, job: str) -> dict:
+    return {"config": st.get("config"), "harness_sha256": st.get("harness_sha256"), "copy_paths": st.get("copy_paths"),
+            "copied_source_sha256": (st.get("copied_source_sha256") or {}).get(job),
+            "copied_tree_sha256": (st.get("copied_tree_sha256") or {}).get(job), "preflight": st.get("preflight")}
+
+
+def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
+    """v2 §3.3 step 1: read and hash every A1-A7 evidence file, recompute the binding and the ledger. Returns
+    (evidence for tp.admit, {name: (path, sha256)} for the recheck)."""
+    sroot, src_root = ctx["sroot"], ctx["src_root"]
+    states = _states(sroot)
+    st = states.get(bid) or {}
+    m = tp.TIMEOUT_REASON.fullmatch(str(st.get("stop_reason")))
+    job = m.group(1) if m else None
+    files = {"state": sroot / f"batch_{bid}_state.json", "manifest": Path(src_root) / MANIFEST_REL}
+    rec = {"sha256": {}, "attempt_dirs": [], "attempt_dir_under_job": False}
+    if job is not None:
+        jd = sroot / "jobs" / job
+        for name in JOB_FILES:
+            p = jd / name
+            if p.is_file():
+                files[name] = p
+                rec["sha256"][name] = _sha(p)
+                if name.endswith(".json"):
+                    try:
+                        rec[name[:-5]] = tp.read_strict(p)
+                    except (OSError, tp.StrictJSONError) as exc:
+                        rec[name[:-5]] = {"unreadable": str(exc)}
+        rec["attempt_dirs"] = sorted(p.name for p in jd.iterdir() if p.is_dir() and p.name.startswith("attempt-")) \
+            if jd.is_dir() else []
+        try:
+            ad = Path(str((rec.get("guard") or {}).get("attempt_dir"))).resolve()
+            rec["attempt_dir_under_job"] = ad.parent == jd.resolve() and ad.is_dir()
+        except (OSError, ValueError):
+            rec["attempt_dir_under_job"] = False
+    q = sroot / "quarantine"
+    quarantine = sorted(p.name for p in q.iterdir()) if q.is_dir() else []
+    q_ok = q.is_dir() and q.resolve().parent == sroot.resolve() and all(
+        (q / n).resolve().parent == q.resolve() for n in quarantine)
+    adj = sroot / "adjudication"
+    adjs = []
+    for p in sorted(adj.iterdir()) if adj.is_dir() else []:
+        mm = _ADJ_RE.fullmatch(p.name)
+        adjs.append(mm.group(1) if mm else f"stray:{p.name}")
+    ress = [m2.group(1) for p in sorted(sroot.glob("batch_*_resolution.json")) for m2 in [_RES_RE.fullmatch(p.name)]
+            if m2]
+    try:
+        verify_manifest(src_root)
+        manifest_ok = True
+    except _errors():
+        manifest_ok = False
+    cp = ctx["cp"]
+    ident = json.loads(json.dumps(ctx["identity"], default=str))
+    new = {"config": ident, "harness_sha256": cr_coord.harness_hashes(),
+           "copy_paths": [cr_coord._posix(c) for c in cp], "copied_source_sha256": ctx["inv"]["source_sha256"],
+           "copied_tree_sha256": cr_coord.map_sha256(cr_coord.copied_map(src_root, cp)),
+           "preflight": st.get("preflight")}
+    ev = {"config_id": ctx["cfg_id"], "batch_id": bid, "sample": list(ctx["sample"]), "states": states,
+          "resolutions": ress, "adjudications": adjs,
+          "job_dirs": sorted(p.name for p in (sroot / "jobs").iterdir()) if (sroot / "jobs").is_dir() else [],
+          "quarantine": quarantine, "quarantine_under_session": q_ok, "job": rec,
+          "binding_drift": cr_coord._binding_drift(_binding(st, job), new) if job else ["no job"],
+          "manifest_verified": manifest_ok, "manifest_sha256": _sha(files["manifest"]),
+          "diagnosis_halts": sorted(str(p.relative_to(sroot)) for p in sroot.rglob("diagnosis_halt.json")),
+          "guard_deadline_s": cr_coord.BUDGETS["guard_inner_deadline_s"], "state_sha256": _sha(files["state"]),
+          "earlier_admitted": list(admitted),
+          "ledger": ledger_from_disk(ctx["work_root"], exclude=(ctx["cfg_id"], bid))}
+    return ev, {k: (p, _sha(p)) for k, p in files.items()}
+
+
+def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
+    """v2 §3.3 steps 1-4: snapshot, A1-A8 (the module decides), write-once adjudication (refusals too), recheck,
+    resolve. Returns {"rec", "sha", "entry", "stop"}; any refusal or mismatch is a stop (no resolution)."""
+    sroot = ctx["sroot"]
+    ev, snap = _snapshot(ctx, bid, admitted)
+    rec = tp.admit(ev)
+    full = dict(rec, policy_version=POLICY_VERSION, timeout_policy=TIMEOUT_POLICY,
+                timeout_policy_sha256=_sha(tp.__file__), driver_sha256=_sha(__file__), go_ref=ctx["go_ref"],
+                stage="B", plan_sha256=ctx["plan_sha"], written_at=_now(),
+                snapshot={k: {"path": str(p), "sha256": h} for k, (p, h) in snap.items()})
+    ap = sroot / "adjudication" / f"timeout_{bid}.json"
+    sha = tp.write_once(ap, full)
+    if rec.get("result") != "admitted":
+        bad = sorted(k for k, v in (rec.get("checks") or {}).items() if not v.get("ok"))
+        return {"rec": rec, "sha": sha, "entry": None,
+                "stop": {"kind": "timeout", "detail": f"timeout adjudication refused ({bad}) for batch {bid}: "
+                                                      f"{(ev['states'].get(bid) or {}).get('stop_reason')}",
+                         "adjudication": str(ap), "adjudication_sha256": sha}}
+    changed = [k for k, (p, h) in snap.items() if not p.is_file() or _sha(p) != h]
+    if changed:                                     # step 3: never resolve on evidence that moved
+        return {"rec": rec, "sha": sha, "entry": None,
+                "stop": {"kind": "timeout", "detail": f"timeout adjudication recheck failed for batch {bid}: "
+                                                      f"{changed} changed after the snapshot; not resolved"}}
+    res_p, res_sha = _resolve_admitted(sroot, bid, ctx["go_ref"], sha, ev["state_sha256"])
+    entry = {"batch_id": bid, "job_id": rec["job_id"], "attempt_id": rec["attempt_id"],
+             "adjudication": str(ap.relative_to(sroot)).replace("\\", "/"), "adjudication_sha256": sha,
+             "resolution": res_p.name, "resolution_sha256": res_sha, "terminal": rec["terminal"],
+             "pending_after": rec["pending_after"]}
+    return {"rec": rec, "sha": sha, "entry": entry, "stop": None}
+
+
+def _resolve_admitted(sroot: Path, bid: str, go_ref: str, adj_sha: str, state_sha: str) -> tuple:
+    """v2 §3.3 step 4: the ONLY resolve_stop call in this driver - an admitted TIMEOUT_NONKILL screening stop.
+    The resolution's state_sha256 must be the snapshot's."""
+    p = cr_coord.resolve_stop(sroot, bid, by=f"driver:{TIMEOUT_POLICY} under GO {go_ref}",
+                              note=f"adjudication sha256={adj_sha}")
+    if tp.read_strict(p).get("state_sha256") != state_sha:
+        _refuse(f"the resolution of batch {bid} is not bound to the snapshot's state bytes")
+    return Path(p), _sha(p)
+
+
+def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required) -> dict:
+    """The two-stage GO (Codex 9f68eb98): <coord>/<GO_DIR>/<go_ref>/stage_<stage>.json must authorize ``action``
+    and bind this driver, the policy module and the plan; stage B's acceptance hashes must recompute."""
+    if not isinstance(go_ref, str) or not GO_REF.fullmatch(go_ref):
+        _refuse(f"GO reference {go_ref!r} is not a valid GO id")
+    p = Path(coord) / GO_DIR / go_ref / f"stage_{stage}.json"
+    if not p.is_file():
+        _refuse(f"GO {go_ref}: no stage {stage} record {p}: {action} is not authorized")
+    raw = p.read_bytes()                      # fix round 2 (R1): ONE read; parse, validate and hash this buffer
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    try:
+        rec = tp.strict_loads(raw)
+    except tp.StrictJSONError as exc:
+        _refuse(f"GO {go_ref} stage {stage} record {p} is not strict JSON: {exc}")
+    cur = {"driver_sha256": _sha(__file__), "timeout_policy_sha256": _sha(tp.__file__), "plan_sha256": _sha(plan)}
+    bad = tp.go_stage_problems(rec, go_ref=go_ref, stage=stage, action=action, current=cur,
+                               required_acceptances=tuple(required))
+    if bad:
+        _refuse(f"GO {go_ref} stage {stage} refused: {bad}")
+    if stage == "B":
+        for cid, h in sorted(rec["acceptance_sha256"].items()):
+            ap = Path(coord) / ACCEPT_DIR / go_ref / f"{_tag(cid)}.json"
+            if not ap.is_file() or _sha(ap) != h:
+                _refuse(f"GO {go_ref} stage B: the acceptance record of {cid} ({ap}) is not the bytes it binds")
+    return {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha}
+
+
+def _report_facts(work_root: Path, croot: Path, rel: str = "report_session-000.json", base: Path | None = None) -> dict:
+    """The report at <base or croot>/<rel>; its screening state must recompute AND lie in the config root
+    (fix round 1, finding 10: croot, not the work root)."""
+    rp = Path(base if base is not None else croot) / rel
+    f = {"path": str(rp), "sha256": _sha(rp) if rp.is_file() else None, "report": None, "state_sha256_ok": False,
+         "under_work_root": rp.resolve().is_relative_to(Path(work_root).resolve())}
+    try:
+        f["report"] = tp.read_strict(rp)
+        scr = f["report"].get("screening") or {}
+        sp = Path(str(scr.get("state")))
+        f["state_sha256_ok"] = sp.is_file() and _sha(sp) == scr.get("state_sha256") and \
+            sp.resolve().is_relative_to(Path(croot).resolve())
+    except (OSError, tp.StrictJSONError, AttributeError) as exc:
+        f["error"] = str(exc)
+    return f
+
+
+def _identity_view(src_root: Path, cid: str) -> dict | None:
+    """The report-shaped identity of config ``cid`` recomputed from the src_root (cr.toml + test command)."""
+    try:
+        conf = _conf(Path(src_root), cid)
+        cfg = cr_preflight.config_from_toml(conf["dir"] / "cr.toml")
+        idn = cr_coord.config_identity(cfg, conf["dir"] / "cr.toml", config_id=cid)
+        return json.loads(json.dumps({k: idn[k] for k in ("config_id", "module_rel", "test_command_sha256",
+                                                          "cr_toml_sha256")}, default=str))
+    except _errors() + (OSError, KeyError, ValueError):
+        return None
+
+
+def _chain_facts(src_root: Path, croot: Path, cid: str, sample: list, current: dict) -> dict:
+    """Everything tp.chain_problems needs for one earlier policy/2 config, read from disk (no mtime, no glob-first)."""
+    sroot = croot / "session-000"
+    reports = sorted(p.name for p in croot.glob("report_session-*.json"))
+    rep = None
+    if len(reports) == 1:
+        try:
+            rep = tp.read_strict(croot / reports[0])
+        except (OSError, tp.StrictJSONError):
+            rep = None
+    states = _states(sroot) if sroot.is_dir() else {}
+    adjs, ress = {}, {}
+    ad = sroot / "adjudication"
+    for p in sorted(ad.iterdir()) if ad.is_dir() else []:
+        m = _ADJ_RE.fullmatch(p.name)
+        try:
+            body = tp.read_strict(p)
+        except (OSError, tp.StrictJSONError):
+            body = None
+        adjs[m.group(1) if m else f"stray:{p.name}"] = (body, _sha(p))
+    for p in sorted(sroot.glob("batch_*_resolution.json")):
+        m = _RES_RE.fullmatch(p.name)
+        if m:
+            ress[m.group(1)] = tp.read_strict(p)
+    comps = {}
+    for j, c in ((rep or {}).get("completions") or {}).items():
+        rp = Path(str((c or {}).get("record")))
+        comps[j] = rp.is_file() and _sha(rp) == (c or {}).get("record_sha256") and \
+            rp.resolve().is_relative_to((sroot / "completion" / j).resolve()) and c.get("label") is not None
+    module = cid.split("/")[0]
+    return {"report": rep, "reports": reports, "states": states, "adjudications": adjs, "resolutions": ress,
+            "state_sha256": {b: _sha(sroot / f"batch_{b}_state.json") for b in states},
+            "resolution_sha256": {b: _sha(sroot / f"batch_{b}_resolution.json") for b in ress},
+            "batch_specs": [m.group(1) for p in sorted(croot.glob("batch_*.json")) for m in [_SPEC_RE.fullmatch(p.name)]
+                            if m],
+            "completion_records": comps, "sample": list(sample), "current": current,
+            "shards": bool(_shards(src_root, module)[0])}
+
+
+def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: Path, plan_doc: dict,
+                 plan_sum: dict, tables: dict, stage: dict | None = None) -> dict:
+    """C1 / C7 under policy/2 (design v2 §4 as amended by v3 D1 / D4): one config at a time in discover order, and
+    every earlier screening config must pass EXACTLY one verified lineage - (i) a policy/2 chain, (ii) the legacy
+    bridge, (iii) the retained-halt waiver - AND the reviewer acceptance record for it under the current GO. The
+    report and record files are named explicitly; nothing is chosen by modification time or a free-text reference."""
+    mods = list(cr_preflight.MODULES) if conf["module"] in cr_preflight.MODULES else [conf["module"]]
+    screens = [c for c in cr_preflight.discover(src_root, mods) if c["kind"] == "screening"]
+    earlier = screens[:[c["rel"] for c in screens].index(conf["rel"])]
+    status = {}
+    plans = {c.get("config"): c for c in plan_doc.get("configs") or [] if isinstance(c, dict)}
+    for c in earlier:
+        cid = c["rel"][len(EVID_REL) + 1:]
+        croot = Path(work_root) / _tag(cid)
+        if go_ref is None:
+            _refuse(f"earlier config {cid} has no clean calibration report under {work_root} that this session can "
+                    f"accept: policy/2 progression needs --go-ref (a stage B GO), a verified lineage and a reviewer "
+                    f"acceptance record (design v2 §4, one config at a time, C1/C7)")
+        legacy, halt = tables["legacy"].get(cid), tables["halts"].get(cid)
+        linked, want = None, ("accepted_clean", "accepted_censored")
+        if legacy is not None:
+            bp = croot / "legacy_bridge.json"
+            if not bp.is_file():
+                _refuse(f"earlier config {cid}: no legacy bridge {bp} (bridge-legacy under stage A first)")
+            bad = tp.verify_bridge(tp.read_strict(bp), _bridge_facts(work_root, legacy), legacy, go_ref=go_ref,
+                                   allowed=tuple(tables["legacy"]))
+            if bad:
+                _refuse(f"earlier config {cid}: the legacy bridge does not verify: {bad}")
+            linked, want = {"path": str(bp), "sha256": _sha(bp), "ok": True}, ("accepted_legacy_clean",)
+            facts = _report_facts(work_root, croot, legacy["report_rel"], base=Path(work_root))
+        elif halt is not None:
+            wp = croot / "halt_waiver.json"
+            if not wp.is_file():
+                _refuse(f"earlier config {cid}: no halt waiver {wp} (waive-halt under stage A first)")
+            bad = tp.verify_waiver(tp.read_strict(wp), _waiver_facts(work_root, halt), halt, go_ref=go_ref,
+                                   allowed=tuple(tables["halts"]))
+            if bad:
+                _refuse(f"earlier config {cid}: the halt waiver does not verify: {bad}")
+            linked, want = {"path": str(wp), "sha256": _sha(wp), "ok": True}, ("accepted_retained_halt",)
+            facts = _report_facts(work_root, croot, halt["report_rel"], base=Path(work_root))
+        else:
+            cur = {"policy_version": POLICY_VERSION, "go_ref": go_ref, "plan_sha256": plan_sum["sha256"],
+                   "config_id": cid,
+                   # fix round 1 (finding 2): the code and inputs the verified stage B record binds (_check_stage
+                   # compared them with this driver / module / plan), the plan's inventory and the config identity
+                   "driver_sha256": _sha(__file__), "timeout_policy_sha256": _sha(tp.__file__),
+                   "inventory_sha256": (plans.get(cid) or {}).get("inventory_sha256"),
+                   "manifest_sha256": _sha(Path(src_root) / MANIFEST_REL),
+                   "stage_b_sha256": (stage or {}).get("sha256"), "identity": _identity_view(src_root, cid)}
+            sample = (plans.get(cid) or {}).get("calibration_batch") or []
+            bad = tp.chain_problems(_chain_facts(src_root, croot, cid, sample, cur))
+            if bad:
+                _refuse(f"earlier config {cid} has no clean calibration report chain under {work_root}: lineage "
+                        f"refused: {bad[:4]}")
+            facts = _report_facts(work_root, croot)
+        ap = Path(coord) / ACCEPT_DIR / go_ref / f"{_tag(cid)}.json"
+        if not ap.is_file():
+            _refuse(f"earlier config {cid}: no acceptance record {ap} (a G9 reviewer acceptance under GO {go_ref})")
+        try:
+            acc = tp.read_strict(ap)
+        except tp.StrictJSONError as exc:
+            _refuse(f"earlier config {cid}: acceptance record {ap} is not strict JSON: {exc}")
+        bad = tp.acceptance_problems(acc, facts, file_config_id=cid, dir_go_id=ap.parent.name, current_go=go_ref,
+                                     work_root=work_root, linked=linked, legacy_configs=tuple(tables["legacy"]),
+                                     halt_configs=tuple(tables["halts"]))
+        if not bad and acc.get("disposition") not in want:
+            bad = [f"disposition {acc.get('disposition')} is not one of {list(want)} for this lineage"]
+        if bad:
+            _refuse(f"earlier config {cid}: acceptance record {ap} refused: {bad}")
+        status[cid] = {"status": acc["disposition"], "acceptance": str(ap), "acceptance_sha256": _sha(ap),
+                       "lineage": "legacy_bridge" if legacy else "retained_halt" if halt else "policy2_chain"}
+    return {"earlier": status, "go_ref": go_ref}
+
+
+# --------------------------------------------------------------------- 15c-P3: stage A writes (bridge / waiver)
+_ROOT_FILES = ("halt_waiver.json", "legacy_bridge.json", "derived_cap.json", "cap_measurements.json")
+
+
+def _root_facts(work_root, idn: dict) -> tuple:
+    wr = Path(work_root)
+    croot = wr / _tag(idn["config_id"])
+    canonical = (".." not in Path(str(work_root)).parts and wr.resolve() == Path(idn["work_root"]).resolve()
+                 and croot.resolve() == wr.resolve() / _tag(idn["config_id"]))
+    existing = [n for n in _ROOT_FILES if (croot / n).exists()]
+    existing += sorted(str(p.relative_to(croot)).replace("\\", "/") for p in croot.glob("session-*/batch_*_resolution.json"))
+    existing += [p.name for p in sorted(croot.glob("batch_*.json")) if p.name != "batch_000.json"]
+    reports = sorted(p.name for p in croot.glob("report_session-*.json"))
+    return wr, croot, canonical, existing, reports
+
+
+def _bridge_facts(work_root, idn: dict) -> dict:
+    """D1: every legacy-bridge fact recomputed from disk (bytes, strict JSON, the src_root manifest)."""
+    wr, croot, canonical, existing, reports = _root_facts(work_root, idn)
+
+    def h(p):
+        return _sha(p) if Path(p).is_file() else None
+    f = {"work_root": str(wr), "work_root_canonical": canonical, "existing": existing, "reports": reports,
+         "sha256": {"report": h(wr / idn["report_rel"]), "state": h(wr / idn["state_rel"]),
+                    "batch_spec": h(wr / idn["batch_spec_rel"]), "plan": h(idn["plan_path"]),
+                    "old_go": h(idn["old_go_path"]), "old_acceptance": h(idn["old_acceptance_path"])},
+         "report": None, "plan_sample": None, "plan_driver_sha256": None, "manifest_verified": False,
+         "manifest_sha256": None}
+    try:
+        f["report"] = tp.read_strict(wr / idn["report_rel"])
+        plan = tp.read_strict(Path(idn["plan_path"]))
+        f["plan_sample"] = next((c.get("calibration_batch") for c in plan.get("configs") or []
+                                 if c.get("config") == idn["config_id"]), None)
+        f["plan_driver_sha256"] = (plan.get("driver") or {}).get("sha256")
+    except (OSError, tp.StrictJSONError, AttributeError) as exc:
+        f["error"] = str(exc)
+    try:
+        f["manifest_sha256"] = verify_manifest(Path(idn["src_root"]))["sha256"]
+        f["manifest_verified"] = True
+    except _errors():
+        f["manifest_verified"] = False
+    return f
+
+
+def _waiver_facts(work_root, idn: dict) -> dict:
+    wr, croot, canonical, existing, reports = _root_facts(work_root, idn)
+    f = {"work_root_canonical": canonical, "existing": existing, "reports": reports,
+         "sha256": {"report": _sha(wr / idn["report_rel"]) if (wr / idn["report_rel"]).is_file() else None,
+                    "state": _sha(wr / idn["state_rel"]) if (wr / idn["state_rel"]).is_file() else None},
+         "report": None, "state": None,
+         "attempt_id": _attempt_of(croot / "session-000", idn.get("job_id"))}
+    try:
+        f["report"] = tp.read_strict(wr / idn["report_rel"])
+        f["state"] = tp.read_strict(wr / idn["state_rel"])
+    except (OSError, tp.StrictJSONError) as exc:
+        f["error"] = str(exc)
+    return f
+
+
+def bridge_legacy(work_root, config: str, *, go_ref: str, plan=PLAN_PATH, _test_coord_root=None,
+                  _test_legacy_bridges=None, _test_retained_halts=None) -> dict:
+    """D1 (stage A): write <work_root>/<config>/legacy_bridge.json once, for the ONE hard-coded legacy identity,
+    after every fact recomputes. Writes nothing else; never touches, reruns or relabels a config 1 file."""
+    tables = _tables(_test_legacy_bridges, _test_retained_halts)
+    idn = tables["legacy"].get(config)
+    if idn is None:
+        _refuse(f"{config} has no legacy bridge (only {sorted(tables['legacy'])}): refused")
+    coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
+    _check_stage(coord, go_ref, "A", "bridge-legacy", plan, ())
+    facts = _bridge_facts(work_root, idn)
+    bad = tp.bridge_problems(facts, idn, allowed=tuple(tables["legacy"]))
+    if bad:
+        _refuse(f"legacy bridge for {config} refused: {bad}")
+    rec = tp.bridge_record(facts, idn, go_ref=go_ref)
+    tp.write_once(Path(work_root) / _tag(config) / "legacy_bridge.json", rec)
+    return rec
+
+
+def waive_halt(work_root, config: str, *, go_ref: str, operator_ref: str, plan=PLAN_PATH, _test_coord_root=None,
+               _test_legacy_bridges=None, _test_retained_halts=None) -> dict:
+    """v2 §2 (stage A): write <work_root>/<config>/halt_waiver.json once for the ONE retained halt. No resolution,
+    no file touched, no measurement, no survivor credit, never cap-eligible."""
+    tables = _tables(_test_legacy_bridges, _test_retained_halts)
+    idn = tables["halts"].get(config)
+    if idn is None:
+        _refuse(f"{config} has no retained halt (only {sorted(tables['halts'])}): refused")
+    if not isinstance(operator_ref, str) or not operator_ref.strip():
+        _refuse("waive-halt needs the operator decision reference (--operator-ref)")
+    coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
+    _check_stage(coord, go_ref, "A", "waive-halt", plan, ())
+    facts = _waiver_facts(work_root, idn)
+    bad = tp.waiver_problems(facts, idn, allowed=tuple(tables["halts"]))
+    if bad:
+        _refuse(f"halt waiver for {config} refused: {bad}")
+    rec = tp.waiver_record(facts, idn, go_ref=go_ref, operator_ref=operator_ref)
+    tp.write_once(Path(work_root) / _tag(config) / "halt_waiver.json", rec)
+    return rec
 
 
 def _read_long_paths(_winreg=None):
@@ -1796,25 +2421,6 @@ def _path_budget(src_root: Path, work_root: Path, croot: Path, job_ids, copy_pat
     return {"deepest_copied_file_chars": worst, "limit": PATH_BUDGET, "max_work_root_chars": max_wr,
             "measures": "copied tree only (quarantine/<job>.<n>/<copied rel path>); files a job writes under its "
                         "job dir go deeper and rely on LongPathsEnabled = 1 (host check)"}
-
-
-def _check_order(src_root: Path, work_root: Path, conf: dict, review_ref) -> dict:
-    """C1 / C7: one config at a time in discover order - every earlier screening config must have a clean latest
-    report under this work root, unless review_ref names the review that allows going on."""
-    mods = list(cr_preflight.MODULES) if conf["module"] in cr_preflight.MODULES else [conf["module"]]
-    screens = [c for c in cr_preflight.discover(src_root, mods) if c["kind"] == "screening"]
-    earlier = screens[:[c["rel"] for c in screens].index(conf["rel"])]
-    status = {}
-    for c in earlier:
-        cid = c["rel"][len(EVID_REL) + 1:]
-        reps = sorted((work_root / cid.replace("/", "__")).glob("report_session-*.json"),
-                      key=lambda q: q.stat().st_mtime_ns)
-        last = json.loads(reps[-1].read_text(encoding="utf-8")) if reps else None
-        status[cid] = "clean" if last is not None and last.get("stop") is None else "missing or stopped"
-        if status[cid] != "clean" and not (review_ref or "").strip():
-            _refuse(f"earlier config {cid} has no clean calibration report under {work_root}: one config at a time "
-                    f"in discover order, and a stop needs review (--review-ref) before the next config (C1/C7)")
-    return {"earlier": status, "review_ref": review_ref}
 
 
 def _finish(rep: dict, croot: Path, sroot: Path, t0: float) -> dict:
@@ -1927,15 +2533,35 @@ def main(argv=None) -> int:
     a.add_argument("--src-root", required=True, type=Path)
     a.add_argument("--work-root", required=True, type=Path)
     a.add_argument("--config", required=True)
-    a.add_argument("--review-ref", default=None,
-                   help="the review that allows the next config after an earlier one stopped (C1/C7)")
+    a.add_argument("--go-ref", default=None,
+                   help="15c-P3: the campaign GO whose stage B record authorizes this policy/2 session")
+    b = sub.add_parser("bridge-legacy", help="15c-P3 (stage A): the one hash-bound legacy bridge (D1)")
+    b.add_argument("--config", required=True)
+    b.add_argument("--go-ref", required=True)
+    w = sub.add_parser("waive-halt", help="15c-P3 (stage A): the one retained-halt waiver (v2 §2)")
+    w.add_argument("--config", required=True)
+    w.add_argument("--go-ref", required=True)
+    w.add_argument("--operator-ref", required=True)
     d = sub.add_parser("derive-cap", help="runbook step 5 on a finished calibration session")
     d.add_argument("--session-root", required=True, type=Path)
     d.add_argument("--config", required=True)
     args = ap.parse_args(argv)
+    if args.cmd in ("bridge-legacy", "waive-halt"):     # the work root and src_root are the table's, never a CLI choice
+        table = tp.LEGACY_BRIDGES if args.cmd == "bridge-legacy" else tp.RETAINED_HALTS
+        idn = table.get(args.config)
+        if idn is None:
+            raise HarnessRefused(f"{args.config}: no {'legacy bridge' if args.cmd == 'bridge-legacy' else 'retained halt'}"
+                                 f" (only {sorted(table)}): refused")
+        load_harness(Path(tp.LEGACY_BRIDGES["s1_journal"]["src_root"]), fresh=True)
+        if args.cmd == "bridge-legacy":
+            rec = bridge_legacy(Path(idn["work_root"]), args.config, go_ref=args.go_ref)
+        else:
+            rec = waive_halt(Path(idn["work_root"]), args.config, go_ref=args.go_ref, operator_ref=args.operator_ref)
+        print(json.dumps({"written": args.cmd, "config": args.config, "go_ref": rec.get("go_ref")}, sort_keys=True))
+        return 0
     if args.cmd == "session":
         load_harness(args.src_root, fresh=True)                       # the --src-root's harness, pinned
-        rep = session(args.src_root, args.work_root, args.config, review_ref=args.review_ref)
+        rep = session(args.src_root, args.work_root, args.config, go_ref=args.go_ref)
         print(json.dumps({"stop": rep.get("stop"), "report": rep.get("config_root")}, sort_keys=True))
         return 0 if rep.get("stop") is None else 1
     src = json.loads((args.session_root.parent / f"report_{args.session_root.name}.json")

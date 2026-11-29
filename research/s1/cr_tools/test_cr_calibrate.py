@@ -472,8 +472,13 @@ def test_E_the_driver_has_no_retry_resolve_or_resume_path():
     assert "resume" not in params and "retry" not in params, params
     tree = ast.parse(Path(drv.__file__).read_text(encoding="utf-8"))
     used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    banned = used & {"run_retry", "resolve_stop", "retry_config"}
+    banned = used & {"run_retry", "retry_config"}
     assert not banned, banned
+    # 15c-P3 (policy/2, design v2 §3.3 step 4): resolve_stop is reached from ONE function only - the admitted
+    # TIMEOUT_NONKILL resolution - never as a general resolve / resume path
+    users = {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+             for n in ast.walk(f) if isinstance(n, ast.Attribute) and n.attr == "resolve_stop"}
+    assert users == {"_resolve_admitted"}, users
     for flag in ("--resume-completions", "--retry"):
         with pytest.raises(SystemExit):
             drv.main(["session", "--src-root", "R", "--work-root", "W", "--config", "s1_x/a", flag])
@@ -844,6 +849,8 @@ def test_X26_the_policy_seam_keeps_the_real_command_tag_and_says_what_it_is(tmp_
 
 # --- protocol C1 / C7: one config at a time, in discover order; a stop needs review before the next config -------
 def test_C1_C7_configs_run_in_discover_order_and_a_stop_blocks_the_next_config(tmp_path):
+    """15c-P3 (policy/2, design v2 §4): amended - there is no --review-ref any more; a stop is never passed by a
+    free-text reference (progression needs a verified lineage plus an acceptance, test_cr_calibrate_p3)."""
     root, _ = toy(tmp_path, screens=("a", "b"))
     with pytest.raises(cr_coord.CoordError, match=r"earlier config s1_x/a has no clean calibration report"):
         _run(root, tmp_path / "work", "s1_x/b", _test_exec_factory=factory())
@@ -851,14 +858,17 @@ def test_C1_C7_configs_run_in_discover_order_and_a_stop_blocks_the_next_config(t
          _test_exec_factory=factory(screen={"j03": CLEAN_SURV}, comp={("c1", "j03"): UNCERTAIN_SURV}))
     with pytest.raises(cr_coord.CoordError, match=r"earlier config s1_x/a has no clean calibration report"):
         _run(root, tmp_path / "work", "s1_x/b", _test_exec_factory=factory())
-    rep = _run(root, tmp_path / "work", "s1_x/b", review_ref="review-1", _test_exec_factory=factory())
-    assert rep["order"] == {"earlier": {"s1_x/a": "missing or stopped"}, "review_ref": "review-1"}
+    with pytest.raises(TypeError):
+        _run(root, tmp_path / "work", "s1_x/b", review_ref="review-1", _test_exec_factory=factory())
 
 
-def test_C1_the_next_config_runs_once_the_earlier_one_is_clean(tmp_path):
+def test_C1_the_next_config_needs_more_than_a_clean_report_under_policy2(tmp_path):
+    """15c-P3 (policy/2, design v2 §4 iii): amended - a clean earlier report is no longer enough; without a GO and
+    an acceptance record the next config is refused (the passing path is in test_cr_calibrate_p3)."""
     root, _ = toy(tmp_path, screens=("a", "b"))
     assert _run(root, tmp_path / "work", "s1_x/a", _test_exec_factory=factory())["stop"] is None
-    assert _run(root, tmp_path / "work", "s1_x/b", _test_exec_factory=factory())["stop"] is None
+    with pytest.raises(cr_coord.CoordError, match=r"earlier config s1_x/a"):
+        _run(root, tmp_path / "work", "s1_x/b", _test_exec_factory=factory())
 
 
 # --- protocol C6: the source tree is re-verified after the session --------------------------------------------
