@@ -78,6 +78,9 @@ class TestPreCommitSecretPatterns(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("Possible secrets detected", result.stdout)
                 self.assertIn(label, result.stdout)
+                # The block message must not point at an allowlist this hook never reads.
+                self.assertNotIn("_ALLOWLIST", result.stdout)
+                self.assertIn("This hook has no allowlist", result.stdout)
 
     def test_clean_content_passes_secret_step(self) -> None:
         # Step 3 (Bandit) needs the real repo layout and fails here; only the
@@ -86,6 +89,7 @@ class TestPreCommitSecretPatterns(unittest.TestCase):
         result = self._run_hook()
         self.assertNotIn("Possible secrets detected", result.stdout)
         self.assertIn("No secret patterns detected", result.stdout)
+        self.assertIn("Running Bandit", result.stdout)
 
     def test_brace_literal_is_not_treated_as_key(self) -> None:
         # The old BRE-under-ERE patterns matched this literal text instead of keys.
@@ -93,6 +97,9 @@ class TestPreCommitSecretPatterns(unittest.TestCase):
         self._stage("config.py", 'X = "' + "sk-" + "ant-A" + "{20,}" + '"\n')
         result = self._run_hook()
         self.assertNotIn("Possible secrets detected", result.stdout)
+        # Positive marker: the secret step actually ran and passed.
+        self.assertIn("No secret patterns detected", result.stdout)
+        self.assertIn("Running Bandit", result.stdout)
 
 
 if __name__ == "__main__":

@@ -89,9 +89,10 @@ if [ -n "$STAGED_FILES" ]; then
         echo -e "${RED}BLOCKED: Possible secrets detected in staged files:${NC}"
         echo -e "$VIOLATIONS"
         echo ""
-        echo "  If this is a false positive, add the value to the allowlist in"
-        echo "  backend/tests/test_security.py (_ALLOWLIST) and re-run."
-        echo "  Never bypass with --no-verify unless you are certain."
+        echo "  Remove the value from the staged file (load real keys from .env via config),"
+        echo "  restage it, and commit again. If a real key was staged, rotate it."
+        echo "  This hook has no allowlist. For a suspected false positive, change the"
+        echo "  fixture so it no longer looks like a key, or raise it for review."
         echo ""
         exit 1
     fi
