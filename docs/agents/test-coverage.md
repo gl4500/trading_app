@@ -34,6 +34,7 @@ table in the same change that adds or retires a test module.
 | `data/stooq_client.py` | `test_stooq_client.py` | ✅ covered |
 | `main.py` endpoints | `test_main_endpoints.py` | ✅ covered |
 | security surface (headers, CORS, SQL, secrets) | `test_security.py` | ✅ covered |
+| `scripts/hooks/pre-commit` step 2 (secret patterns) | `test_pre_commit_hook.py` | ✅ covered (skips without git + bash) |
 | `data/regime_detector.py` | `test_regime_detector.py` | ✅ covered |
 | `trading/portfolio.py` (Kelly sizing) | `test_portfolio.py::TestKellyFraction` | ✅ covered |
 | `trading/portfolio.py` (Bayesian confidence) | `test_portfolio.py::TestBayesianConfidence` | ✅ covered |
