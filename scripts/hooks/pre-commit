@@ -16,9 +16,9 @@
 # update it. Refreshing the installed copy needs operator authorization; see
 # AGENTS.md "Security Gate — Pre-commit Hook".
 #
-# Known issue (2026-11-28, tracked separately): step 2 passes BRE-style \{n,\}
-# repetition to `grep -E`, which then matches a literal brace, so the key
-# patterns do not match real keys. CI's gitleaks job is the working secret scan.
+# Step 2 patterns are ERE (`grep -E`); fixed 2026-11-29 (TA-hook-secret-scan),
+# they previously used BRE \{n,\} and never matched. Regression test:
+# backend/tests/test_pre_commit_hook.py. CI's gitleaks job is the other secret scan.
 #
 # To bypass in a genuine emergency (never for routine use):
 #   git commit --no-verify -m "..."
@@ -62,11 +62,11 @@ if [ -n "$STAGED_FILES" ]; then
     # Real key patterns to reject
     # Patterns are conservative — match real key formats, not placeholder strings
     SECRET_PATTERNS=(
-        "sk-ant-[A-Za-z0-9_-]\{20,\}:Anthropic API key"
-        "sk-[A-Za-z0-9]\{20,\}:OpenAI API key"
-        "AIzaSy[A-Za-z0-9_-]\{33\}:Google AI Studio key"
-        "AKIA[A-Z0-9]\{16\}:AWS access key"
-        "PA[A-Z0-9]\{18\}T[A-Z0-9]\{6\}:Alpaca API key candidate"
+        "sk-ant-[A-Za-z0-9_-]{20,}:Anthropic API key"
+        "sk-[A-Za-z0-9]{20,}:OpenAI API key"
+        "AIzaSy[A-Za-z0-9_-]{33}:Google AI Studio key"
+        "AKIA[A-Z0-9]{16}:AWS access key"
+        "PA[A-Z0-9]{18}T[A-Z0-9]{6}:Alpaca API key candidate"
     )
 
     for file in $STAGED_FILES; do
@@ -89,9 +89,10 @@ if [ -n "$STAGED_FILES" ]; then
         echo -e "${RED}BLOCKED: Possible secrets detected in staged files:${NC}"
         echo -e "$VIOLATIONS"
         echo ""
-        echo "  If this is a false positive, add the value to the allowlist in"
-        echo "  backend/tests/test_security.py (_ALLOWLIST) and re-run."
-        echo "  Never bypass with --no-verify unless you are certain."
+        echo "  Remove the value from the staged file (load real keys from .env via config),"
+        echo "  restage it, and commit again. If a real key was staged, rotate it."
+        echo "  This hook has no allowlist. For a suspected false positive, change the"
+        echo "  fixture so it no longer looks like a key, or raise it for review."
         echo ""
         exit 1
     fi

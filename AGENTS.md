@@ -246,7 +246,7 @@ inherit that setting run the installed `pre-commit` there (3 steps, < 10 sec). I
 `git commit --no-verify` or a command-level `-c core.hooksPath=...` override. A hook run that passes
 shows that the hook ran, not that it blocks anything.
 
-**Tracked source:** `scripts/hooks/pre-commit` (LF line endings). As of 2026-11-28 the installed copy
+**Tracked source:** `scripts/hooks/pre-commit` (LF line endings). As of 2026-11-28 (before the step 2 fix) the installed copy
 differs from it in the header comments only; executable lines are equal. Read-only comparison:
 
 ```bash
@@ -264,7 +264,7 @@ exact patch (`runtime/python` is 3.12.12). If CI and the installed app versions 
 the change. Changing a tracked pin never authorizes installing or updating anything locally.
 
 1. **Block staged env files** — prevents API keys reaching GitHub. Matches `.env`, `.env.local`, `.env.bak.YYYY-MM-DD`, `prod.env`, `backend/.env` — everything except the tracked `.env.example` template. Widened 2026-08-02 after an `.env.bak` written during a config change sat in the repo as an untracked file, outside both the old hook pattern and the old `.gitignore` rule.
-2. **Secret pattern scan** — meant to reject Anthropic/OpenAI/Google/AWS/Alpaca key patterns in staged `.py/.ts/.js/.json` files. **Not effective as of 2026-11-28:** its patterns don't match real keys under `grep -E` (see the hook header; fix tracked separately). Rely on CI's gitleaks "Secret scan" job.
+2. **Secret pattern scan** — rejects Anthropic/OpenAI/Google/AWS/Alpaca key patterns in staged `.py/.ts/.tsx/.js/.json/.yaml/.yml` files. The patterns are ERE for `grep -E`; before the 2026-11-29 fix they used BRE `\{n,\}` and matched nothing. Regression test: `backend/tests/test_pre_commit_hook.py`. The installed copy runs the fix only after an authorized refresh (see the diff command above). CI's gitleaks "Secret scan" job is the second layer.
 3. **Bandit SAST** — medium+/medium+ severity, excludes `tests/`, uses `site-packages/` runtime
 
 **Operator rule — env files never enter the repo.** `.env` holds live API keys. Never commit it, never
