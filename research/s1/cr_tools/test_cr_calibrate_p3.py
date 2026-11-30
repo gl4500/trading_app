@@ -2278,3 +2278,71 @@ def test_R8_an_import_invalid_item_in_an_uncredited_batch_is_not_counted_as_impo
     unc = _need(rep, "uncredited")["uncredited"]["screening"]
     assert rep["stop"]["kind"] == "session_clock" and ii in unc.get("000", {}).get("raw_labels", {})
     assert rep["accounting_v2"]["import_invalid"] == 0 and rep["screening_label"][ii] == UNCREDITED
+
+
+# ===================================================================================== fix round 7 (Codex 87b0687)
+# --- review R8a: invalidation must not depend on a successful second read of the batch state
+@pytest.mark.parametrize("failure", ["os_error", "strict_parse_error"])
+def test_R8a_a_failed_reread_in_uncredit_batch_still_uncredits_the_whole_invalid_batch(tmp_path, monkeypatch,
+                                                                                      failure):
+    """A one-shot failure ONLY at _uncredit_batch's re-read of the invalid batch's state (an OSError, or bytes that
+    fail the strict parse); every later read succeeds. The invalidated membership comes from the state run_manifest
+    returned, so batch 001 stays uncredited in the final and P5 accounting; the failure marker and the raw evidence
+    survive; batch 000 keeps its credit; nothing later starts."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    _reread_window(monkeypatch, 2, 3.0)                       # batch 001 runs on another start -> invalid
+    s = sroot(tmp_path)
+    target = (s / "batch_001_state.json").resolve()
+    real_rb, real_ub = Path.read_bytes, _drv()._uncredit_batch
+    inside, fired = [], []
+
+    def read_bytes(self):
+        if inside and not fired and Path(self).resolve() == target:
+            fired.append(failure)
+            if failure == "os_error":
+                raise OSError("synthetic one-shot read failure")
+            return b"{not strict json"
+        return real_rb(self)
+
+    def uncredit(*a, **k):
+        inside.append(1)
+        try:
+            return real_ub(*a, **k)
+        finally:
+            inside.clear()
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(_drv(), "_uncredit_batch", uncredit)
+    calls = []
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    assert fired == [failure], "the failure hit exactly the _uncredit_batch re-read"
+    assert rep["stop"]["kind"] == "session_clock", rep["stop"]
+    assert not (s / "batch_002_state.json").exists() and screen_calls(calls) == IDS, "no further work starts"
+    st1 = read(s / "batch_001_state.json")
+    assert st1["labels"] == {j: "killed" for j in IDS[6:]}, "the raw evidence survives on disk"
+    unc = _need(rep, "uncredited")["uncredited"]["screening"]["001"]
+    assert str(unc.get("state_sha256")).startswith("unreadable") and unc.get("raw_labels") == {}, \
+        "the read failure is recorded, not hidden"
+    for j in IDS[6:]:
+        assert rep["screening_label"][j] == UNCREDITED and rep["final_label"][j] is None, j
+        it = rep["accounting"]["items"][j]
+        assert it["uncredited"] == "session_clock" and it["label"] is None and it["item_s"] is None, it
+        assert it["raw_label"] == "killed", "attempted work is never 'never run'"
+    assert _acc(rep) == (5, 0, 1, 0, 24), "batch 000 keeps its credit; batch 001 stays uncredited"
+    assert unc.get("jobs") == IDS[6:], "the invalidated membership is the call's own (from the returned state)"
+
+
+def test_R8a_the_invalidated_membership_never_falls_back_to_an_empty_set(tmp_path):
+    """_invalid_membership: the returned state's attempted ids; a malformed returned state falls back to the
+    validated call input (every item); with neither, _uncredit_batch withholds the whole sample - never {}."""
+    mem = _fn("_invalid_membership")
+    st = {"batch": IDS[:4], "labels": {IDS[0]: "killed", IDS[1]: "timeout"}, "results": {IDS[1]: {}},
+          "done": [IDS[0]], "quarantined": [IDS[1]]}
+    assert mem(st, IDS[:4]) == ([IDS[0], IDS[1]], "returned_state"), "unattempted members stay unattempted"
+    for bad in (None, {}, {"batch": "x"}, {"batch": [1, 2]}, {"batch": IDS[:5]}):
+        assert mem(bad, IDS[:4]) == (IDS[:4], "call_input"), bad
+    rep = {"calibration_batch": list(IDS), "uncredited": {"screening": {}, "completions": {}}}
+    _fn("_uncredit_batch")(rep, tmp_path, "003", "why", st=None, call_items=None)
+    rec = rep["uncredited"]["screening"]["003"]
+    assert rec["jobs"] == IDS and rec["membership"].startswith("unknown") and rec["raw_labels"] == {}
+    assert str(rec["state_sha256"]).startswith("unreadable"), "the missing evidence is recorded"
+    assert _fn("_uncredited_ids")(rep) == set(IDS)

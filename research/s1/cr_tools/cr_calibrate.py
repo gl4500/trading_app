@@ -1868,7 +1868,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
                                                    f"10800 s parent clock is never reset; no further work)"}
     try:
         (man,) = cr_coord.write_manifests(croot, [cal], _sha(inv_p))
-        admitted, n = [], 0
+        admitted, n, call_items = [], 0, list(cal)
         while True:
             bid = f"{n:03d}"
             if n > 0:                                       # fix round 5 (R6): before a continuation batch starts
@@ -1885,7 +1885,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
             bad = clock_guard.check(run_started=[st.get("session_started")])     # R6: the start this batch used
             if bad:
                 rep["stop"] = clock_stop(f"after batch {bid}", bad)
-                _uncredit_batch(rep, sroot, bid, rep["stop"]["detail"])   # fix round 6 (R8): kept, never credited
+                _uncredit_batch(rep, sroot, bid, rep["stop"]["detail"], st=st, call_items=call_items)  # R8 / R8a
                 _screening_views(rep, sroot, entry, diag_box["diag"])
                 break
             rep["session_clock"] = clock_guard.view()      # the original clock identity this session ran on
@@ -1917,6 +1917,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
                 break
             n += 1
             man = _continuation_manifest(croot, n, rec["pending_after"], ctx["inv_sha"])
+            call_items = list(rec["pending_after"])        # fix round 7 (R8a): this call's validated input
         labels = _merged(sroot, "labels")
         survivors = ([j for j in cal if labels.get(j) == "survived"] if shards else []) \
             if rep["stop"] is None else []                 # G7: the ordered, deduplicated survivor union
@@ -2061,10 +2062,34 @@ def _screening_views(rep: dict, sroot: Path, entry: dict, diag) -> None:
 UNCREDITED_LABEL = "uncredited:session_clock"           # fix round 6 (R8): a raw outcome withheld from all credit
 
 
-def _uncredit_batch(rep: dict, sroot: Path, bid: str, why: str) -> None:
+def _invalid_membership(st, call_items) -> tuple:
+    """Fix round 7 (Codex 87b0687 R8a): (job ids the clock check invalidates, source) from what the driver ALREADY
+    holds - the state run_manifest returned (its attempted ids: labels / results / done / quarantined, in batch
+    order) or else the validated call input (every item of the batch); never from a later best-effort re-read of the
+    evidence, so a failed read can never empty the invalidation set. Unattempted members stay unattempted (P)."""
+    items = [j for j in (call_items or []) if isinstance(j, str)]
+    try:
+        batch = st["batch"]
+        att = set(st.get("labels") or {}) | set(st.get("results") or {}) | set(st.get("done") or []) | \
+            set(st.get("quarantined") or [])
+        if type(batch) is list and all(isinstance(j, str) for j in batch) and (not items or set(batch) <= set(items)):
+            return [j for j in batch if j in att], "returned_state"
+    except (TypeError, KeyError, AttributeError):
+        pass
+    return list(items), "call_input"
+
+
+def _uncredit_batch(rep: dict, sroot: Path, bid: str, why: str, st=None, call_items=None) -> None:
     """Fix round 6 (Codex 9444a43 R8): the WHOLE output of batch ``bid`` is invalidated by the session clock check.
     Its raw evidence stays untouched on disk; the report records the batch, its state's bytes and every raw label it
-    holds, and the accounting withholds all credit from them (never 'never attempted', never K / S / T / clean)."""
+    holds, and the accounting withholds all credit from them (never 'never attempted', never K / S / T / clean).
+    Fix round 7 (R8a): the invalidated membership (``jobs``) comes from the returned state ``st`` / the call input
+    (_invalid_membership), independently of this best-effort evidence re-read; a read failure is recorded
+    (``state_sha256`` "unreadable: ...", empty ``raw_labels``) and never empties the exclusion. When no membership
+    can be established at all, every sample id is withheld (``membership`` "unknown"), never an empty set."""
+    jobs, source = _invalid_membership(st, call_items)
+    if not jobs and not call_items and not isinstance(st, dict):
+        jobs, source = list(rep.get("calibration_batch") or []), "unknown: the whole sample is withheld"
     p = Path(sroot) / f"batch_{bid}_state.json"
     try:
         raw = p.read_bytes()
@@ -2072,8 +2097,8 @@ def _uncredit_batch(rep: dict, sroot: Path, bid: str, why: str) -> None:
         sha = hashlib.sha256(raw).hexdigest()
     except (OSError, tp.StrictJSONError, AttributeError) as exc:
         labels, sha = {}, f"unreadable: {type(exc).__name__}"
-    rep["uncredited"]["screening"][bid] = {"by": "session_clock", "detail": why, "state": str(p),
-                                           "state_sha256": sha, "raw_labels": labels}
+    rep["uncredited"]["screening"][bid] = {"by": "session_clock", "detail": why, "jobs": jobs, "membership": source,
+                                           "state": str(p), "state_sha256": sha, "raw_labels": labels}
 
 
 def _uncredit_completion(rep: dict, job: str, why: str) -> None:
@@ -2087,9 +2112,10 @@ def _uncredit_completion(rep: dict, job: str, why: str) -> None:
 
 
 def _uncredited_ids(rep: dict) -> set:
-    """Every screening id whose raw outcome the session clock check invalidated (fix round 6, R8)."""
+    """Every screening id whose raw outcome the session clock check invalidated (fix round 6, R8), from the DURABLE
+    invalidated membership ``jobs`` (fix round 7, R8a) - never from the best-effort ``raw_labels`` evidence."""
     return {j for b in ((rep.get("uncredited") or {}).get("screening") or {}).values()
-            for j in (b.get("raw_labels") or {})}
+            for j in (b.get("jobs") or [])}
 
 
 def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
