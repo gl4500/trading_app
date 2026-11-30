@@ -21,7 +21,7 @@ def _run(code: str, log_dir) -> dict:
     """Run `code` in a fresh interpreter from backend/ with the override set (or removed)."""
     env = {k: v for k, v in os.environ.items() if k != _ENV}
     # run_tests.py adds backend/ and site-packages to sys.path, not PYTHONPATH: hand the child the same path.
-    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in sys.path if p)
     if log_dir is not None:
         env[_ENV] = log_dir
     out = subprocess.run([sys.executable, "-c", code], cwd=_BACKEND_DIR, env=env,
@@ -96,6 +96,57 @@ class TestTestSessionUsesTempLogDir(unittest.TestCase):
         self.assertIn(_ENV, os.environ, "tests/__init__.py must set the override")
         self.assertEqual(os.path.normcase(os.path.dirname(os.path.abspath(scanner_agent._SCANNER_RECS_LOG))),
                          os.path.normcase(os.path.abspath(os.environ[_ENV])))
+
+
+def _run_in(code: str, cwd: str, log_dir: str) -> dict:
+    """Like _run, but from an arbitrary cwd: backend/ is put on PYTHONPATH explicitly."""
+    env = {k: v for k, v in os.environ.items() if k != _ENV}
+    env[_ENV] = log_dir
+    env["PYTHONPATH"] = os.pathsep.join([_BACKEND_DIR] + [os.path.abspath(p) for p in sys.path if p])
+    out = subprocess.run([sys.executable, "-c", code], cwd=cwd, env=env,
+                         capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise AssertionError(f"child failed ({out.returncode}):\n{out.stderr}")
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+_TWO_IMPORTS = (
+    "import json, os, sys\n"
+    "import logging_setup as ls\n"
+    "{between}\n"
+    "from agents import scanner_agent as sa\n"
+    "print(json.dumps({{'dir': ls._LOG_DIR, 'shared': ls.log_dir(), "
+    "'paths': [ls._ERROR_LOG_PATH, ls._ERRORS_ONLY_LOG_PATH, ls._LIVE_LOG_PATH, ls._CRASH_LOG_PATH, "
+    "os.path.abspath(sa._SCANNER_RECS_LOG)]}}))\n"
+)
+
+
+class TestOneSharedLogDirSnapshot(unittest.TestCase):
+    """PR #129 review R1: all five log paths come from ONE import-time resolution (logging_setup's), so a
+    cwd or environment change between the logging_setup import and the scanner import cannot split them.
+    Changing TRADING_APP_LOG_DIR later needs a fresh process. Imports only: nothing writes a log file."""
+
+    def _assert_all_in(self, got: dict, want: str) -> None:
+        want = os.path.normcase(os.path.abspath(want))
+        self.assertEqual(os.path.normcase(got["dir"]), want)
+        self.assertEqual(os.path.normcase(got["shared"]), want)
+        for p in got["paths"]:
+            self.assertEqual(os.path.normcase(os.path.dirname(p)), want, p)
+
+    def test_cwd_change_between_imports_keeps_one_directory(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            got = _run_in(_TWO_IMPORTS.format(between=f"os.chdir({b!r})"), a, "rel_logs")
+            self._assert_all_in(got, os.path.join(a, "rel_logs"))
+            self.assertFalse(os.path.exists(os.path.join(a, "rel_logs")))
+            self.assertFalse(os.path.exists(os.path.join(b, "rel_logs")))
+
+    def test_env_change_between_imports_keeps_one_directory(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second, \
+                tempfile.TemporaryDirectory() as cwd:
+            got = _run_in(_TWO_IMPORTS.format(between=f"os.environ[{_ENV!r}] = {second!r}"), cwd, first)
+            self._assert_all_in(got, first)
+            self.assertEqual(os.listdir(first), [])
+            self.assertEqual(os.listdir(second), [])
 
 
 class TestBackendLogsUntouched(unittest.TestCase):

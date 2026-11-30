@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # TRADING_APP_LOG_DIR moves every log file this backend writes (crash.log, error.log, errors_only.log,
-# live.log, agents/scanner_agent's scanner_recs.jsonl). Unset or empty -> backend/logs. A relative value is
+# live.log, agents/scanner_agent's scanner_recs.jsonl via log_dir()). Unset or empty -> backend/logs. A relative value is
 # resolved against the current directory once, at import. The test package sets it to a temp dir so test
 # runs never append to the live backend/logs (TA-LOG-DIR-20261128).
 LOG_DIR_ENV = "TRADING_APP_LOG_DIR"
@@ -46,6 +46,13 @@ def resolve_log_dir() -> str:
 
 _LOG_DIR = resolve_log_dir()
 _CRASH_LOG_PATH = os.path.join(_LOG_DIR, "crash.log")
+
+
+def log_dir() -> str:
+    """The log directory resolved ONCE, when this module was imported. Every log path (the four here and
+    scanner_recs.jsonl) uses this one snapshot, so a later cwd or TRADING_APP_LOG_DIR change cannot split
+    them; changing the directory takes a fresh process."""
+    return _LOG_DIR
 
 
 def _write_crash(msg: str) -> None:
