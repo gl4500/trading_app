@@ -4109,3 +4109,147 @@ def test_R9_a_long_batch_is_checked_by_value():
     rec = _fn("admit")(ev)
     assert rec["result"] == "admitted", rec["checks"]
     assert rec["pending_after"] == ids[20:]
+
+
+# ====================================================================== round 10 (Codex review of 0e2936b)
+# R9-D1 / R9-D2: malformed-but-strict-JSON inputs and counts beyond the small-int cache are in the validators'
+# domain. The cases below compare by value / never raise where the round-9 survivors argued equivalence from
+# valid-campaign bounds or happy-path representatives.
+def test_R10_a_state_with_null_results_keeps_A1_and_refuses_on_A2():
+    """R9-D1(a): results null (labels, job directories, done and pending kept). A1 reads results-or-empty
+    consistently (attempts come from labels / directories), so A1 holds; A2 refuses the missing result record."""
+    for conv in (lambda x: x, _rt):
+        ev = evidence()
+        ev["states"]["000"]["results"] = None
+        rec = _fn("admit")(conv(ev))
+        assert rec["checks"]["A1"] == {"ok": True, "why": None}, rec["checks"]["A1"]
+        assert rec["result"] == "refused" and failed(rec) == {"A2"}, rec["checks"]
+
+
+MALFORMED_KEYLESS = [
+    {"source": "waiver", "count": 1, "key": None, "disposition": "retained_halt", "config_id": [], "batch_id": "000"},
+    {"source": "interrupted", "key": None, "disposition": "interrupted", "config_id": [], "batch_id": "000"},
+    {"source": "unadjudicated", "key": ["s1_a", None, None, None], "disposition": "unadjudicated_timeout",
+     "config_id": "s1_a", "batch_id": {}},
+    {"source": "waiver", "count": 1, "key": ["s1_a", "000", None, None], "disposition": "retained_halt",
+     "config_id": {"x": 1}, "batch_id": ["000"]},
+]
+
+
+@pytest.mark.parametrize("src", MALFORMED_KEYLESS, ids=["waiver_cfg_list", "interrupted_cfg_list",
+                                                        "unadjudicated_batch_record", "waiver_both_unhashable"])
+def test_R10_a_keyless_non_adjudication_source_with_unhashable_ids_is_uncertain_never_raises(src):
+    """R9-D2 / R9-D1(b): ledger_from_disk copies config_id / batch_id from parsed records into the sources and calls
+    event_ledger outside its read-error try; a malformed id must give an uncertain ledger (HALT), never an
+    exception. Only adjudications are fork candidates."""
+    for conv in (copy.deepcopy, _rt):
+        led = _fn("event_ledger")(conv([src]))
+        assert led["uncertain"] is not None and led["events"] == [] and led["admitted_by_config"] == {}, led
+        led = _fn("event_ledger")(conv([src, _src("adjudication", GOOD_KEY, "admitted")]))
+        assert led["uncertain"] is not None and led["events"] == [list(GOOD_KEY)], led
+
+
+def test_R10_same_never_treats_a_non_finite_key_as_its_text():
+    """_same is canonical STRICT JSON on both sides: a float NaN / Infinity key is not the string 'NaN'."""
+    same = _fn("_same")
+    assert same({float("nan"): 1}, {"NaN": 1}) is False
+    assert same({"NaN": 1}, {float("nan"): 1}) is False
+    assert same({float("inf"): 1}, {"Infinity": 1}) is False
+    assert same({"Infinity": 1}, {float("inf"): 1}) is False
+
+
+def test_R10_a_long_argv_ending_in_the_flag_records_the_missing_value():
+    """R9-D2 (4223fdf5): no argv length bound precedes A3; a 300-entry argv is compared by value."""
+    ev = _ev_with((f"{G}.argv", ["x"] * 300 + ["--deadline"]))
+    assert _why(ev, "A3") == "the --deadline value is not a finite number"
+    ev = _ev_with((f"{G}.argv", ["x"] * 300 + ["--deadline", "240"]))
+    assert _fn("admit")(ev)["result"] == "admitted"
+
+
+# --- long chains / snapshots: more than 256 batches (beyond CPython's small-int cache)
+LONG = [f"{n:032x}" for n in range(300)]
+
+
+def _long_state(b, items, timeout_job):
+    return _state(b, items, labels={}, timeout_job=timeout_job)
+
+
+def _long_chain(n_batches, *, last="terminal"):
+    """A valid chain over the 300-id sample LONG: batches 000..n-2 each time out on their first item, the last
+    batch either times out on the final sample id (``terminal``), runs the rest to completion (``complete``) or
+    times out with work pending and no next batch (``crash``). No survivors (killed done items only)."""
+    sample = LONG[:n_batches - 1] + ([LONG[-1]] if last == "terminal" else LONG[n_batches - 1:n_batches + 1])
+    states, adjs, cont = {}, {}, []
+    for n in range(n_batches):
+        b = f"{n:03d}"
+        items = sample[n:]
+        tj = items[0] if (n < n_batches - 1 or last in ("terminal", "crash")) else None
+        states[b] = _long_state(b, items, tj)
+        if tj is not None:
+            pend = sample[n + 1:]
+            sha = f"{n:064x}"
+            adjs[b] = ({"result": "admitted", "batch_id": b, "job_id": tj, "pending_after": pend,
+                        "terminal": pend == []}, sha)
+            cont.append({"batch_id": b, "adjudication_sha256": sha, "resolution_sha256": f"r{b}"})
+    labels, quarantined = {}, []
+    for b in sorted(states):
+        labels.update(states[b]["labels"])
+        quarantined += states[b]["quarantined"]
+    acc = _rt(_fn("accounting")(list(sample), labels, {}, quarantined=quarantined, import_invalid=[], shards=False))
+    end = {"kind": "terminal_timeout", "adjudication_sha256": adjs[f"{n_batches - 1:03d}"][1]} \
+        if last == "terminal" else {"kind": "complete"}
+    ident = {"config_id": CFG}
+    rep = {"stop": None, "policy_version": "a3-t15cp2-policy/2", "go_ref": "GO-1", "config_id": CFG,
+           "plan": {"sha256": "p" * 64}, "calibration_batch": list(sample), "continuations": cont,
+           "screening_end": end, "completions": {},
+           "screening_batches": {b: {"state_sha256": f"s{b}"} for b in states},
+           "driver_sha256": "d" * 64, "timeout_policy": {"sha256": "e" * 64}, "inventory_sha256": "i" * 64,
+           "manifest": {"sha256": "m" * 64}, "go_stage": {"sha256": "g" * 64}, "identity": dict(ident),
+           "accounting_v2": acc, "screening_label": copy.deepcopy(acc["screening_label"]),
+           "final_label": copy.deepcopy(acc["final_label"])}
+    return {"report": rep, "reports": ["report_session-000.json"], "states": states, "adjudications": adjs,
+            "resolutions": {b: {"state_sha256": f"s{b}"} for b in adjs},
+            "resolution_sha256": {b: f"r{b}" for b in adjs}, "state_sha256": {b: f"s{b}" for b in states},
+            "completion_records": {}, "batch_specs": {b: _spec(b, states[b]["batch"]) for b in states},
+            "completion_required": [], "pool_sha256": POOL_SHA, "sample": list(sample),
+            "current": {"policy_version": "a3-t15cp2-policy/2", "go_ref": "GO-1", "plan_sha256": "p" * 64,
+                        "config_id": CFG, "driver_sha256": "d" * 64, "timeout_policy_sha256": "e" * 64,
+                        "inventory_sha256": "i" * 64, "manifest_sha256": "m" * 64, "stage_b_sha256": "g" * 64,
+                        "identity": dict(ident)},
+            "shards": False}
+
+
+@pytest.mark.parametrize("last", ["terminal", "complete"])
+def test_R10_a_chain_of_more_than_256_batches_is_compared_by_value(last):
+    """R9-D2 (61d06f3a, bc859414, d5193a1a): _chain_facts reads every contiguous batch file before chain_problems
+    validates; no count bound precedes the comparisons. A valid 270-batch chain is accepted (by value)."""
+    c = _long_chain(270, last=last)
+    assert _cp(c) == []
+
+
+def test_R10_a_crash_after_more_than_256_batches_is_named_as_a_crash():
+    """R9-D2 (c439ce61): the crash row (last batch resolved with work pending, no next batch) beyond the cache."""
+    c = _long_chain(270, last="crash")
+    assert "batch 269: resolved with pending work and no next batch (a crash)" in _cp(c)
+
+
+def test_R10_more_than_256_earlier_admissions_are_compared_by_value():
+    """R9-D2 (488f5e5e): an admission at batch 258 after 258 earlier admitted timeouts, and with the last earlier
+    admission missing: the refusal names that earlier batch (no IndexError)."""
+    n = 259
+    sample = LONG[:n] + LONG[n:n + 2]
+    states = {}
+    for k in range(n):
+        b = f"{k:03d}"
+        states[b] = _state(b, sample[k:], labels={}, timeout_job=sample[k])
+    job = sample[n - 1]
+    ev = evidence(labels={})
+    ev.update(batch_id=f"{n - 1:03d}", sample=list(sample), states=states, job=_job_records(job=job),
+              job_dirs=list(sample[:n]), quarantine=list(sample[:n]), earlier_admitted=list(sample[:n - 1]),
+              adjudications=sorted(states)[:-1], resolutions=sorted(states)[:-1])
+    ev["ledger"] = {"uncertain": None, "events": [], "keyless": 0, "used": 0, "admitted_by_config": {}}
+    rec = _fn("admit")(ev)
+    assert failed(rec) == set(), rec["checks"]
+    ev["earlier_admitted"] = list(sample[:n - 2])
+    ev["quarantine"] = list(sample[:n - 2]) + [job]
+    assert _why(ev, "A7") == f"earlier batch {n - 2:03d} is not an admitted timeout"
