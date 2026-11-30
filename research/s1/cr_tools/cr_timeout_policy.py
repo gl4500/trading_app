@@ -49,6 +49,12 @@ CANON_ERROR = "label:error/error:collection"                         # cr_calibr
 LEDGER_SOURCES = ("waiver", "adjudication", "unadjudicated", "interrupted")
 TIMEOUT_REASON = re.compile(r"timeout: ([0-9a-f]{32})")
 DEADLINE_ARG = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+# fix round 4 (Codex 75542098 R4): what an accepted chain's records must look like, restated from the frozen harness
+COORD_SCHEMA = "a3-t15a-coord/1"                       # cr_coord.SCHEMA (batch states, manifests, completion records)
+SPEC_KEYS = frozenset({"schema", "batch_index", "inventory_sha256", "items"})       # cr_coord.write_manifests
+CONT_SPEC_KEYS = SPEC_KEYS | {"policy_version", "timeout_policy"}                   # cr_calibrate continuation manifest
+CLEAN_PAIRS = (("killed", "killed"), ("survived", "survived"))                      # cr_reconcile._CLEAN_PAIRS
+DONE_LABELS = ("killed", "survived")                   # a done screening item the policy let continue (+ import-invalid)
 
 # D1: the ONE legacy bridge (design v3 table). Every value is recomputed from disk at write time and at every check.
 LEGACY_BRIDGES = {
@@ -947,12 +953,144 @@ def acceptance_problems(rec, facts, *, file_config_id, dir_go_id, current_go, wo
 
 
 # ======================================================================== §4 i: lineage of a policy/2 config chain
+def _ids_ok(xs) -> bool:
+    """A duplicate-free JSON list of 32-hex job ids (exact types)."""
+    return type(xs) is list and all(type(j) is str and HEX32.fullmatch(j) for j in xs) and len(set(xs)) == len(xs)
+
+
+def _batch_problems(b: str, s, timeout_job) -> tuple:
+    """Fix round 4 (R4): (problems, attempted ids in batch order) of ONE batch state, checked as run_batch writes it.
+    ``timeout_job`` None: a complete batch - every item done, nothing pending or quarantined, not stopped. Otherwise
+    the batch stopped on that guard timeout: done is the batch prefix before it, it alone is quarantined, the rest is
+    pending. labels and results are exactly the attempted ids; every done item is a policy-continued kill / survivor
+    (or an import-invalid error with its disposition); the timed-out item keeps the raw label timeout."""
+    if not isinstance(s, dict):
+        return [f"batch {b}: the state is not a record"], []
+    out = []
+    for name in ("batch", "done", "pending", "quarantined"):
+        if not _ids_ok(s.get(name)):
+            out.append(f"batch {b}: {name} is not a duplicate-free list of job ids")
+    labels, results = s.get("labels"), s.get("results")
+    if type(labels) is not dict or type(results) is not dict:
+        out.append(f"batch {b}: labels / results are not records")
+    if out:
+        return out, []
+    if s.get("schema") != COORD_SCHEMA or s.get("batch_id") != b:
+        out.append(f"batch {b}: the state's schema / batch_id {s.get('schema')} / {s.get('batch_id')}")
+    batch = s["batch"]
+    if timeout_job is None:
+        attempted, want = list(batch), (list(batch), [], [])
+        if s.get("stopped") is not False or s.get("stop_reason") is not None:
+            out.append(f"batch {b}: a complete batch must be stopped False with no stop_reason")
+    elif timeout_job not in batch:
+        return out + [f"batch {b}: the timed-out job {timeout_job} is not in the batch"], []
+    else:
+        k = batch.index(timeout_job)
+        attempted, want = batch[:k + 1], (batch[:k], [timeout_job], batch[k + 1:])
+        if s.get("stopped") is not True:
+            out.append(f"batch {b}: a timeout stop must be stopped True")
+    for name, w in zip(("done", "quarantined", "pending"), want):
+        if s[name] != w:
+            out.append(f"batch {b}: {name} is not the exact partition of the batch (expected {len(w)} ids in order)")
+    if set(labels) != set(attempted) or set(results) != set(attempted):
+        out.append(f"batch {b}: labels / results are not exactly the {len(attempted)} attempted ids")
+    for j in attempted:
+        r, lab = results.get(j), labels.get(j)
+        if not isinstance(r, dict) or type(lab) is not str or r.get("label") != lab:
+            out.append(f"batch {b}: {j}'s label is missing or is not its result's")
+        elif j == timeout_job:
+            if lab != "timeout":
+                out.append(f"batch {b}: the timed-out {j} is labelled {lab!r}, not timeout")
+        elif not isinstance(r.get("policy"), dict) or r["policy"].get("halt") is not False:
+            out.append(f"batch {b}: done item {j} was not continued by the policy")
+        elif lab not in DONE_LABELS and not (lab == "error" and r.get("driver_disposition") == IMPORT_INVALID):
+            out.append(f"batch {b}: done item {j} has label {lab!r} (not a kill, a survivor or an import-invalid)")
+    return out, attempted
+
+
+def _spec_problems(b: str, sp, items, inventory_sha256) -> list:
+    """Fix round 4 (R4): the PARSED batch manifest of batch ``b`` - batch 000 is cr_coord's manifest, later batches
+    the driver's continuation manifests - is bound to its state's items and to the plan's inventory."""
+    keys = SPEC_KEYS if b == "000" else CONT_SPEC_KEYS
+    if not isinstance(sp, dict) or set(sp) != keys:
+        return [f"batch {b}: the batch spec is not a parsed manifest with exactly the keys {sorted(keys)}"]
+    out = []
+    if sp["schema"] != COORD_SCHEMA or not is_int(sp["batch_index"]) or sp["batch_index"] != int(b):
+        out.append(f"batch {b}: the spec's schema / batch_index")
+    if inventory_sha256 is None or sp["inventory_sha256"] != inventory_sha256:
+        out.append(f"batch {b}: the spec is bound to another inventory")
+    if sp["items"] != items:
+        out.append(f"batch {b}: the spec's items are not the batch the state ran")
+    if b != "000" and (sp["policy_version"] != POLICY_VERSION or sp["timeout_policy"] != TIMEOUT_POLICY):
+        out.append(f"batch {b}: the continuation spec is not policy/2's")
+    return out
+
+
+def _attempt_clean(a) -> bool:
+    """cr_reconcile.attempt_clean, restated: an attempt counts only if guard-clean."""
+    return (isinstance(a, dict) and a.get("stopped") is False and a.get("exec_status") == "ok"
+            and a.get("cleanup_verified") is True and (a.get("label"), a.get("guard_status")) in CLEAN_PAIRS)
+
+
+def _completion_problems(j: str, f, view, *, required, pool_sha256) -> list:
+    """Fix round 4 (R4): survivor ``j``'s completion is a clean outcome over the FULL frozen pool - recomputed from
+    the parsed record (the one named, bytes bound, contained), never a truthy flag or a non-null label: survived iff
+    every required shard ran once, in order, guard-clean survived; killed iff the last attempt is a guard-clean kill,
+    every attempt ran unstopped on the required shards in order and the rest were not run."""
+    w = f"completion of {j}"
+    if not isinstance(f, dict) or not f:
+        return [f"survivors without a completion record: [{j!r}] ({w})"]
+    if f.get("path_ok") is not True or f.get("sha256_ok") is not True or f.get("only_record") is not True:
+        return [f"{w}: the record is not the single contained record whose bytes the report binds"]
+    r = f.get("record")
+    if not isinstance(r, dict):
+        return [f"{w}: the record is not parseable"]
+    out = []
+    if r.get("schema") != COORD_SCHEMA or r.get("job_id") != j or r.get("screening_label") != "survived":
+        out.append(f"{w}: the record is not this survivor's")
+    if type(required) is not list or not required or r.get("required") != required:
+        out.append(f"{w}: the record's shards {r.get('required')} are not the module's full shard set")
+    if not isinstance(pool_sha256, str) or r.get("pool_sha256") != pool_sha256:
+        out.append(f"{w}: the record is not over the frozen full pool")
+    if r.get("refused") != [] or r.get("pending_shards") != []:
+        out.append(f"{w}: refused or pending shards")
+    atts = r.get("attempts")
+    if type(atts) is not list or not atts or not all(isinstance(a, dict) for a in atts):
+        return out + [f"{w}: no attempts"]
+    shards = [a.get("shard") for a in atts]
+    req = required if type(required) is list else []
+    if _attempt_clean(atts[-1]) and atts[-1].get("label") == "killed":
+        want = "killed"
+        if shards != req[:len(atts)] or any(a.get("stopped") is not False for a in atts) or \
+                r.get("not_run") != req[len(atts):]:
+            out.append(f"{w}: a kill must end an unstopped in-order run with the remaining shards not run")
+    elif all(_attempt_clean(a) and a.get("label") == "survived" for a in atts) and shards == req:
+        want = "survived"
+        if r.get("not_run") != []:
+            out.append(f"{w}: a survivor ran every shard (not_run must be empty)")
+    else:
+        want = None
+        out.append(f"{w}: the attempts are not a clean full-pool outcome (shards {shards})")
+    if r.get("label") != want or r.get("resolution") != want:
+        out.append(f"{w}: the recorded label {r.get('label')!r} is not the recomputed {want!r}")
+    if not isinstance(view, dict) or view.get("label") != r.get("label"):
+        out.append(f"{w}: the report's completion label is not the record's")
+    return out
+
+
 def chain_problems(c) -> list:
     """v2 §4 (i) + v3 D2: exactly one report, stop None, the current policy / GO / plan / config / sample; every
     continuation's adjudication (admitted, exact sha) and resolution (state sha) exist and are the batch's only ones,
     no orphans; batch states contiguous 000..n, each continuation batch exactly the earlier pending_after (recomputed
     independently), every attempted id once across states; the screening end is the last batch's (complete, or the
-    terminal timeout with that adjudication's sha and no further batch); every survivor's completion record."""
+    terminal timeout with that adjudication's sha and no further batch); every survivor's completion record.
+
+    Fix round 4 (Codex 75542098 R4): the lineage establishes EXACT sampled-work coverage. Batch 000's ordered items
+    are the frozen sample; every batch spec is the PARSED manifest, bound to its state's items and the inventory;
+    every batch's done / quarantined / pending partition and labels / results are exact (types, uniqueness, order);
+    only sample ids appear, each attempted once, and every sample id is attempted (a valid terminal timeout is
+    censored, not missing); every survivor's completion record is a recomputed clean full-pool outcome, and the
+    report's accounting is the recomputation from the batch states. The hashes stay as an additional check."""
     out = []
     try:
         rep, cur = c.get("report"), c.get("current") or {}
@@ -965,15 +1103,60 @@ def chain_problems(c) -> list:
                 out.append(f"report {k} {rep.get(k)} is not {cur.get(ck)}")
         if (rep.get("plan") or {}).get("sha256") != cur.get("plan_sha256"):
             out.append("the report's plan is not the current plan")
-        sample = c.get("sample") or []
+        sample = c.get("sample")
+        if not _ids_ok(sample) or not sample:
+            return out + ["the frozen sample is not a non-empty duplicate-free list of job ids"]
         if rep.get("calibration_batch") != sample:
             out.append("the report's sample is not the plan's")
         states, adjs, ress = c.get("states") or {}, c.get("adjudications") or {}, c.get("resolutions") or {}
         order = sorted(states)
         if not order or order != [f"{n:03d}" for n in range(len(order))]:
             return out + [f"batch states {order} are not contiguous from 000"]
-        if sorted(c.get("batch_specs") or []) != order:
-            out.append("batch specs and batch states differ")
+        # fix round 4 (R4): the initial batch is exactly the frozen sample, in order
+        if (states["000"] or {}).get("batch") != sample:
+            out.append("batch 000's ordered items are not exactly the frozen sample")
+        # fix round 4 (R4): every batch's exact partition, and coverage of the whole sample
+        attempted_by, timeout_of = {}, {}
+        for n, b in enumerate(order):
+            s = states[b] if isinstance(states[b], dict) else {}
+            m = TIMEOUT_REASON.fullmatch(str(s.get("stop_reason"))) if b in adjs else None
+            timeout_of[b] = m.group(1) if m else None
+            probs, attempted_by[b] = _batch_problems(b, states[b], timeout_of[b])
+            out += probs
+        # round 4b (ruling c33b0e84/R4.1 at predecessor-chain acceptance, not only at admission): every earlier
+        # import-invalid done item passes the SAME end-to-end lineage validation as at admission, from the driver's
+        # recomputed facts (eligible id of the plan, raw label, matched control / mutated records, binding hashes,
+        # policy/1 or policy/2 NONKILL qualification, no diagnosis halt) - never a disposition string alone
+        ii_facts = c.get("import_invalid") if isinstance(c.get("import_invalid"), dict) else {}
+        for b in order:
+            s = states[b] if isinstance(states[b], dict) else {}
+            res, labs = s.get("results") or {}, s.get("labels") or {}
+            for j in s.get("done") or []:
+                r = res.get(j) if isinstance(res, dict) else None
+                if (isinstance(labs, dict) and labs.get(j) == "error") or \
+                        (isinstance(r, dict) and r.get("driver_disposition") == IMPORT_INVALID):
+                    out += [f"batch {b}: import-invalid {j}: {p}" for p in import_invalid_problems(
+                        j, r, ii_facts.get(j), eligible=cur.get("eligible"), plan_sha256=cur.get("plan_sha256"),
+                        probe_sha256=cur.get("probe_sha256"))]
+        everyone = [j for b in order for j in attempted_by[b]]
+        listed = [j for b in order if isinstance(states[b], dict) and type(states[b].get("batch")) is list
+                  for j in states[b]["batch"]]
+        foreign = sorted({str(j) for j in listed if j not in set(sample)})
+        if foreign:
+            out.append(f"ids outside the frozen sample: {foreign}")
+        twice = sorted({j for j in everyone if everyone.count(j) > 1})
+        if twice:
+            out.append(f"ids attempted more than once across batches: {twice}")
+        missing = [j for j in sample if j not in set(everyone)]
+        if missing:
+            out.append(f"{len(missing)} sample ids never attempted (no complete accounting): {missing[:4]}")
+        # fix round 4 (R4): the PARSED batch specs (not just their names) - items and inventory binding
+        specs = c.get("batch_specs")
+        if not isinstance(specs, dict) or sorted(specs) != order:
+            out.append("batch specs and batch states differ (every batch needs its parsed spec)")
+        else:
+            for b in order:
+                out += _spec_problems(b, specs[b], (states[b] or {}).get("batch"), cur.get("inventory_sha256"))
         cont = rep.get("continuations")
         if not isinstance(cont, list):
             return out + ["no continuations list"]
@@ -1023,6 +1206,8 @@ def chain_problems(c) -> list:
                 if not isinstance(a, dict) or a.get("result") != "admitted":
                     out.append(f"batch {b}: the adjudication is not an admission")
                     continue
+                if a.get("job_id") != timeout_of[b]:
+                    out.append(f"batch {b}: the adjudication admits {a.get('job_id')}, not the batch's timeout")
                 if not terminal_consistent(a):
                     out.append(f"batch {b}: terminal / pending_after inconsistent")
                 want = pending_after(sample, {k: states[k] for k in order[:n + 1]})
@@ -1048,11 +1233,37 @@ def chain_problems(c) -> list:
                 out.append("screening_end does not name the terminal adjudication")
         elif end != {"kind": "complete"}:
             out.append(f"screening_end {end} is not complete")
+        # fix round 4 (R4): survivor credit only from a recomputed clean full-pool completion outcome
+        labels, quarantined, invalid = {}, [], []
+        for b in order:
+            labels.update(states[b].get("labels") or {})
+            quarantined += list(states[b].get("quarantined") or [])
+            res = states[b].get("results") or {}
+            invalid += [j for j in states[b].get("batch") or [] if isinstance(res.get(j), dict)
+                        and res[j].get("driver_disposition") == IMPORT_INVALID]
+        surv = [j for j in sample if labels.get(j) == "survived"]
+        comps = rep.get("completions")
+        if not isinstance(comps, dict):
+            out.append("the report has no completions record")
+            comps = {}
         if c.get("shards"):
-            surv = [j for j in sample if any((states[b].get("labels") or {}).get(j) == "survived" for b in order)]
-            missing = [j for j in surv if not (c.get("completion_records") or {}).get(j)]
-            if missing:
-                out.append(f"survivors without a completion record: {missing}")
+            if sorted(comps) != sorted(surv):
+                out.append(f"completion of {sorted(set(comps) ^ set(surv))}: the report's completions are not "
+                           f"exactly the screening survivors")
+            for j in surv:
+                out += _completion_problems(j, (c.get("completion_records") or {}).get(j), comps.get(j),
+                                            required=c.get("completion_required"), pool_sha256=c.get("pool_sha256"))
+        elif comps:
+            out.append("a whole-module selector config has no completions; the report names some")
+        # fix round 4 (R4): the report's accounting is the recomputation from the batch states and completions
+        final = {j: (v or {}).get("label") if isinstance(v, dict) else None for j, v in comps.items()}
+        acc = accounting(sample, labels, final, quarantined=quarantined, import_invalid=invalid,
+                         shards=bool(c.get("shards")))
+        if not _same(rep.get("accounting_v2"), acc):
+            out.append("the report's accounting_v2 is not the recomputation from the batch states")
+        if not _same(rep.get("screening_label"), acc["screening_label"]) or \
+                not _same(rep.get("final_label"), acc["final_label"]):
+            out.append("the report's screening_label / final_label are not the recomputation")
     except Exception as exc:                  # noqa: BLE001
         out.append(f"malformed chain: {type(exc).__name__}: {exc}")
     return out

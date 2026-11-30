@@ -1931,14 +1931,68 @@ def _tables(legacy=None, halts=None) -> dict:
             "halts": dict(tp.RETAINED_HALTS if halts is None else halts)}
 
 
-def _states(sroot: Path) -> dict:
-    """{batch id: parsed state} of a session root's screening batches (strict JSON)."""
+class _Capture:
+    """Fix round 4 (Codex 75542098 R5): ONE byte capture per snapshot. Each evidence file is read once into bytes;
+    its sha256 is of those bytes and every parse is a strict parse of the same buffer, so the facts a decision
+    evaluates and the hashes it binds are of the same bytes. ``changed()`` compares the current bytes of every
+    captured file (and the absence of every file seen absent) with the capture: any change after capture halts.
+    It covers exactly the files read through it, nothing else (``entries()`` lists them)."""
+
+    def __init__(self):
+        self._raw, self._absent = {}, {}
+
+    @staticmethod
+    def _key(p) -> str:
+        return str(Path(p).resolve())
+
+    def read(self, p) -> bytes:
+        k = self._key(p)
+        if k not in self._raw:
+            self._raw[k] = (Path(p), Path(p).read_bytes())
+        return self._raw[k][1]
+
+    def parse(self, p):
+        return tp.strict_loads(self.read(p))
+
+    def sha(self, p) -> str:
+        return hashlib.sha256(self.read(p)).hexdigest()
+
+    def is_file(self, p) -> bool:
+        """An existence check that is itself part of the capture (a file that appears later is a change)."""
+        if Path(p).is_file():
+            return True
+        self._absent.setdefault(self._key(p), Path(p))
+        return False
+
+    def entries(self) -> list:
+        return [{"path": str(p), "sha256": hashlib.sha256(raw).hexdigest()} for _, (p, raw) in sorted(self._raw.items())]
+
+    def changed(self) -> list:
+        out = []
+        for _, (p, raw) in sorted(self._raw.items()):
+            try:
+                if not p.is_file() or p.read_bytes() != raw:
+                    out.append(str(p))
+            except OSError:
+                out.append(str(p))
+        out += [f"{p} (appeared)" for _, p in sorted(self._absent.items()) if p.exists()]
+        return out
+
+
+def _states(sroot: Path, capture: "_Capture | None" = None) -> dict:
+    """{batch id: parsed state} of a session root's screening batches (strict JSON; with ``capture``, parsed from
+    the captured bytes - fix round 4, R5)."""
     out = {}
     for p in sorted(Path(sroot).glob("batch_*_state.json")):
         m = _STATE_RE.fullmatch(p.name)
         if m:
-            out[m.group(1)] = tp.read_strict(p)
+            out[m.group(1)] = _parse(p, capture)
     return out
+
+
+def _parse(p, capture: "_Capture | None" = None):
+    """A strict JSON read: from the capture's one buffer when one is given (fix round 4, R5)."""
+    return capture.parse(p) if capture is not None else tp.read_strict(p)
 
 
 def _merged(sroot: Path, key: str) -> dict:
@@ -2007,16 +2061,16 @@ def _continuation_manifest(croot: Path, n: int, items: list, inventory_sha256: s
     return p
 
 
-def _attempt_of(sroot: Path, job) -> str | None:
+def _attempt_of(sroot: Path, job, capture: "_Capture | None" = None) -> str | None:
     """The VERIFIED attempt id of ``job`` (ruling c33b0e84/R4.3): classification.json's guard_attempt for this job,
     equal to guard.json's attempt for this job, with that attempt directory present. Anything missing or disagreeing:
     None (no identity: the event count is uncertain)."""
     try:
         jd = Path(sroot) / "jobs" / str(job)
-        cl = tp.read_strict(jd / "classification.json")
+        cl = _parse(jd / "classification.json", capture)
         it = cl["items"][0]
         a = it["raw"]["guard_attempt"]
-        g = tp.read_strict(jd / "guard.json")
+        g = _parse(jd / "guard.json", capture)
         ok = (isinstance(a, str) and tp.HEX32.fullmatch(a) and it.get("job_id") == job and g.get("job_id") == job
               and g.get("attempt") == a and (jd / f"attempt-{a}").is_dir())
         return a if ok else None
@@ -2024,7 +2078,7 @@ def _attempt_of(sroot: Path, job) -> str | None:
         return None
 
 
-def ledger_from_disk(work_root, *, exclude) -> dict:
+def ledger_from_disk(work_root, *, exclude, capture: "_Capture | None" = None) -> dict:
     """D4: the persisted event sources under EVERY config root of the work root - waivers, adjudications (admitted
     or refused), interrupted attempts and stopped timeouts without an adjudication or waiver - counted by
     tp.event_ledger. ``exclude`` (config_id, batch_id) is the candidate. Any unreadable record: uncertain."""
@@ -2035,7 +2089,7 @@ def ledger_from_disk(work_root, *, exclude) -> dict:
             waived = set()
             wp = croot / "halt_waiver.json"
             if wp.exists():
-                w = tp.read_strict(wp)
+                w = _parse(wp, capture)
                 sources.append({"source": "waiver", "key": w.get("event_key"), "disposition": "retained_halt",
                                 "count": w.get("timeouts_counted"), "config_id": w.get("config_id"),
                                 "batch_id": w.get("batch_id")})
@@ -2047,14 +2101,14 @@ def ledger_from_disk(work_root, *, exclude) -> dict:
                     m = _ADJ_RE.fullmatch(p.name)
                     if not m:
                         return {"uncertain": f"stray adjudication file {p}", "used": None, "admitted_by_config": {}}
-                    a = tp.read_strict(p)
+                    a = _parse(p, capture)
                     if a.get("batch_id") != m.group(1):
                         return {"uncertain": f"{p} names batch {a.get('batch_id')}", "used": None,
                                 "admitted_by_config": {}}
                     sources.append({"source": "adjudication", "key": a.get("event_key"), "disposition": a.get("result"),
                                     "config_id": a.get("config_id"), "batch_id": a.get("batch_id")})
                     adjudicated.add(m.group(1))
-                for bid, s in _states(sroot).items():
+                for bid, s in _states(sroot, capture).items():
                     cfg = (s.get("config") or {}).get("config_id")
                     if exclude is not None and (cfg, bid) == tuple(exclude):
                         continue
@@ -2062,13 +2116,13 @@ def ledger_from_disk(work_root, *, exclude) -> dict:
                     if s.get("stopped") and m and bid not in adjudicated and not (sroot.name == "session-000"
                                                                                   and bid in waived):
                         sources.append({"source": "unadjudicated", "disposition": "unadjudicated_timeout",
-                                        "key": [cfg, bid, m.group(1), _attempt_of(sroot, m.group(1))]})
+                                        "key": [cfg, bid, m.group(1), _attempt_of(sroot, m.group(1), capture)]})
                     elif not s.get("stopped") and s.get("pending"):
                         jobs = {p.name for p in (sroot / "jobs").iterdir()} if (sroot / "jobs").is_dir() else set()
                         att = set(s.get("results") or {}) | set(s.get("labels") or {}) | jobs
                         for j in [j for j in s.get("batch") or [] if j in att and j not in (s.get("done") or [])]:
                             sources.append({"source": "interrupted", "disposition": "interrupted",
-                                            "key": [cfg, bid, j, _attempt_of(sroot, j)]})
+                                            "key": [cfg, bid, j, _attempt_of(sroot, j, capture)]})
     except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
         return {"uncertain": f"unreadable record: {type(exc).__name__}: {exc}", "used": None,
                 "admitted_by_config": {}}
@@ -2083,24 +2137,37 @@ def _binding(st: dict, job: str) -> dict:
 
 def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
     """v2 §3.3 step 1: read and hash every A1-A7 evidence file, recompute the binding and the ledger. Returns
-    (evidence for tp.admit, {name: (path, sha256)} for the recheck)."""
+    (evidence for tp.admit, {name: path} of the named evidence, the _Capture for the recheck).
+
+    Fix round 4 (Codex 75542098 R5): every evidence file is read ONCE into the snapshot's _Capture; its hash and
+    its parse come from that one buffer and every fact view below is derived from it. Captured (exactly): every
+    batch state of this session; the timed-out job's guard.json, classification.json, policy_result.json,
+    cr_exec_run.json and session.sqlite; the src_root hash manifest; the plan; and what the ledger and the
+    import-invalid lineage read - waivers, adjudications and batch states under every config root of the work root,
+    the guard / classification records behind each ledger key, and each earlier import-invalid item's disposition,
+    spec, diagnosis records and policy_result.json. NOT captured: directory listings (job dirs, quarantine, attempt
+    dirs, adjudication / resolution names), the copied source tree and harness files the binding recomputation
+    hashes (verify_manifest and the harness checks cover those), and session.json (the clock, read before)."""
     sroot, src_root = ctx["sroot"], ctx["src_root"]
-    states = _states(sroot)
+    cap = _Capture()
+    states = _states(sroot, cap)
     st = states.get(bid) or {}
     m = tp.TIMEOUT_REASON.fullmatch(str(st.get("stop_reason")))
     job = m.group(1) if m else None
     files = {"state": sroot / f"batch_{bid}_state.json", "manifest": Path(src_root) / MANIFEST_REL}
+    cap.read(files["state"])
+    cap.read(files["manifest"])
     rec = {"sha256": {}, "attempt_dirs": [], "attempt_dir_under_job": False}
     if job is not None:
         jd = sroot / "jobs" / job
         for name in JOB_FILES:
             p = jd / name
-            if p.is_file():
+            if cap.is_file(p):
                 files[name] = p
-                rec["sha256"][name] = _sha(p)
+                rec["sha256"][name] = cap.sha(p)
                 if name.endswith(".json"):
                     try:
-                        rec[name[:-5]] = tp.read_strict(p)
+                        rec[name[:-5]] = cap.parse(p)
                     except (OSError, tp.StrictJSONError) as exc:
                         rec[name[:-5]] = {"unreadable": str(exc)}
         rec["attempt_dirs"] = sorted(p.name for p in jd.iterdir() if p.is_dir() and p.name.startswith("attempt-")) \
@@ -2137,41 +2204,45 @@ def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
           "job_dirs": sorted(p.name for p in (sroot / "jobs").iterdir()) if (sroot / "jobs").is_dir() else [],
           "quarantine": quarantine, "quarantine_under_session": q_ok, "job": rec,
           "binding_drift": cr_coord._binding_drift(_binding(st, job), new) if job else ["no job"],
-          "manifest_verified": manifest_ok, "manifest_sha256": _sha(files["manifest"]),
+          "manifest_verified": manifest_ok, "manifest_sha256": cap.sha(files["manifest"]),
           "diagnosis_halts": sorted(str(p.relative_to(sroot)) for p in sroot.rglob("diagnosis_halt.json")),
-          "guard_deadline_s": cr_coord.BUDGETS["guard_inner_deadline_s"], "state_sha256": _sha(files["state"]),
+          "guard_deadline_s": cr_coord.BUDGETS["guard_inner_deadline_s"], "state_sha256": cap.sha(files["state"]),
           "earlier_admitted": list(admitted),
-          "ledger": ledger_from_disk(ctx["work_root"], exclude=(ctx["cfg_id"], bid)),
+          "ledger": ledger_from_disk(ctx["work_root"], exclude=(ctx["cfg_id"], bid), capture=cap),
           # fix round 3: the plan pins at this admission boundary (Plan binding) and the end-to-end facts of every
           # earlier import-invalid done item of this batch (ruling c33b0e84/R4.1), with what they must bind
-          "pin_problems": _admission_pin_problems(ctx), "eligible": list(ctx.get("eligible") or []),
+          "pin_problems": _admission_pin_problems(ctx, cap), "eligible": list(ctx.get("eligible") or []),
           "plan_sha256": ctx["plan_sha"], "probe_sha256": ctx.get("probe_sha"),
-          "import_invalid": {j: _import_invalid_facts(sroot, j) for j in (st.get("done") or [])
+          "import_invalid": {j: _import_invalid_facts(sroot, j, cap) for j in (st.get("done") or [])
                              if (st.get("labels") or {}).get(j) == "error"}}
-    return ev, {k: (p, _sha(p)) for k, p in files.items()}
+    return ev, files, cap
 
 
-def _admission_pin_problems(ctx: dict) -> list:
+def _admission_pin_problems(ctx: dict, capture: "_Capture | None" = None) -> list:
     """Fix round 3 (Plan binding): at execution admission the plan file must still be the validated bytes and its
-    pins (driver / probe / classifier / timeout-policy module) must still hold for the running code."""
+    pins (driver / probe / classifier / timeout-policy module) must still hold for the running code. Fix round 4
+    (R5): the hash and the parse are of one read (the snapshot's capture)."""
     try:
         p = Path(ctx["plan_path"])
-        if _sha(p) != ctx["plan_sha"]:
+        cap = capture if capture is not None else _Capture()
+        if cap.sha(p) != ctx["plan_sha"]:
             return [f"the plan {p} is not the bytes validated at session start"]
-        return plan_pin_problems(tp.read_strict(p))
+        return plan_pin_problems(cap.parse(p))
     except Exception as exc:                  # noqa: BLE001 - unreadable plan: no admission
         return [f"the plan pins cannot be re-checked: {type(exc).__name__}: {exc}"]
 
 
-def _import_invalid_facts(sroot: Path, job: str) -> dict:
+def _import_invalid_facts(sroot: Path, job: str, capture: "_Capture | None" = None) -> dict:
     """Ruling c33b0e84/R4.1: the driver's recomputation of one earlier import-invalid done item's diagnosis lineage
     (paths contained in its job's dg directory, recomputed hashes, parsed records) for tp.import_invalid_problems.
-    Never raises; a missing or unreadable part leaves its fact unset (the module refuses)."""
+    Never raises; a missing or unreadable part leaves its fact unset (the module refuses). Fix round 4 (R5): every
+    record is hashed and parsed from ONE read (the snapshot's capture)."""
+    cap = capture if capture is not None else _Capture()
     jd = Path(sroot) / "jobs" / str(job)
     dg = jd / "dg"
     f = {"disposition_path_ok": False, "disposition_sha256": None, "disposition": None, "spec": {}, "records": {},
-         "policy_result": None, "diagnosis_halt": (dg / "diagnosis_halt.json").exists() or
-         (jd / "diagnosis_halt.json").exists()}
+         "policy_result": None, "diagnosis_halt": cap.is_file(dg / "diagnosis_halt.json") or
+         cap.is_file(jd / "diagnosis_halt.json")}
 
     def inside(p) -> bool:
         try:
@@ -2180,26 +2251,26 @@ def _import_invalid_facts(sroot: Path, job: str) -> dict:
             return False
     try:
         st = {}
-        for s in _states(sroot).values():
+        for s in _states(sroot, cap).values():
             if job in (s.get("done") or []):
                 st = s
         res = (st.get("results") or {}).get(job) or {}
         named = Path(str((res.get("diagnosis") or {}).get("disposition")))
         dp = dg / "disposition.json"
         f["disposition_path_ok"] = dp.is_file() and inside(named) and named.resolve() == dp.resolve()
-        if dp.is_file():
-            f["disposition_sha256"] = _sha(dp)
-            f["disposition"] = tp.read_strict(dp)
+        if cap.is_file(dp):
+            f["disposition_sha256"] = cap.sha(dp)
+            f["disposition"] = cap.parse(dp)
         d = f["disposition"] if isinstance(f["disposition"], dict) else {}
         sp = (d.get("spec") or {}).get("path")
-        f["spec"] = {"path_ok": inside(sp), "sha256": _sha(sp) if inside(sp) else None}
+        f["spec"] = {"path_ok": inside(sp), "sha256": cap.sha(sp) if inside(sp) else None}
         for k in ("control", "mutated_preimport", "mutated"):
             rp = ((d.get("records") or {}).get(k) or {}).get("path")
             ok = inside(rp)
-            f["records"][k] = {"path_ok": ok, "sha256": _sha(rp) if ok else None,
-                               "body": tp.read_strict(Path(rp)) if ok else None}
-        if (jd / "policy_result.json").is_file():
-            f["policy_result"] = tp.read_strict(jd / "policy_result.json")
+            f["records"][k] = {"path_ok": ok, "sha256": cap.sha(rp) if ok else None,
+                               "body": cap.parse(rp) if ok else None}
+        if cap.is_file(jd / "policy_result.json"):
+            f["policy_result"] = cap.parse(jd / "policy_result.json")
     except Exception as exc:                  # noqa: BLE001 - the module refuses on what is missing
         f["error"] = f"{type(exc).__name__}: {exc}"
     return f
@@ -2207,14 +2278,18 @@ def _import_invalid_facts(sroot: Path, job: str) -> dict:
 
 def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
     """v2 §3.3 steps 1-4: snapshot, A1-A8 (the module decides), write-once adjudication (refusals too), recheck,
-    resolve. Returns {"rec", "sha", "entry", "stop"}; any refusal or mismatch is a stop (no resolution)."""
+    resolve. Returns {"rec", "sha", "entry", "stop"}; any refusal or mismatch is a stop (no resolution).
+    Fix round 4 (R5): the recheck compares the CURRENT bytes of every captured file with the snapshot's one capture
+    (not a later hash pass), so a change at any time after capture - including between parse and the old final
+    hash - halts with no resolution; the adjudication records the captured hashes (``snapshot``, ``captured``)."""
     sroot = ctx["sroot"]
-    ev, snap = _snapshot(ctx, bid, admitted)
+    ev, files, cap = _snapshot(ctx, bid, admitted)
     rec = tp.admit(ev)
     full = dict(rec, policy_version=POLICY_VERSION, timeout_policy=TIMEOUT_POLICY,
                 timeout_policy_sha256=_policy_module_sha(), driver_sha256=_sha(__file__), go_ref=ctx["go_ref"],
                 stage="B", plan_sha256=ctx["plan_sha"], written_at=_now(),
-                snapshot={k: {"path": str(p), "sha256": h} for k, (p, h) in snap.items()})
+                snapshot={k: {"path": str(p), "sha256": cap.sha(p)} for k, p in files.items()},
+                captured=cap.entries())
     ap = sroot / "adjudication" / f"timeout_{bid}.json"
     sha = tp.write_once(ap, full)
     if rec.get("result") != "admitted":
@@ -2223,11 +2298,12 @@ def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
                 "stop": {"kind": "timeout", "detail": f"timeout adjudication refused ({bad}) for batch {bid}: "
                                                       f"{(ev['states'].get(bid) or {}).get('stop_reason')}",
                          "adjudication": str(ap), "adjudication_sha256": sha}}
-    changed = [k for k, (p, h) in snap.items() if not p.is_file() or _sha(p) != h]
-    if changed:                                     # step 3: never resolve on evidence that moved
+    changed = cap.changed()
+    if changed:                                     # step 3: never resolve on evidence that moved after capture
         return {"rec": rec, "sha": sha, "entry": None,
                 "stop": {"kind": "timeout", "detail": f"timeout adjudication recheck failed for batch {bid}: "
-                                                      f"{changed} changed after the snapshot; not resolved"}}
+                                                      f"{changed} changed after the snapshot; not resolved",
+                         "adjudication": str(ap), "adjudication_sha256": sha}}
     res_p, res_sha = _resolve_admitted(sroot, bid, ctx["go_ref"], sha, ev["state_sha256"])
     entry = {"batch_id": bid, "job_id": rec["job_id"], "attempt_id": rec["attempt_id"],
              "adjudication": str(ap.relative_to(sroot)).replace("\\", "/"), "adjudication_sha256": sha,
@@ -2383,42 +2459,82 @@ def _identity_view(src_root: Path, cid: str) -> dict | None:
 
 
 def _chain_facts(src_root: Path, croot: Path, cid: str, sample: list, current: dict) -> dict:
-    """Everything tp.chain_problems needs for one earlier policy/2 config, read from disk (no mtime, no glob-first)."""
+    """Everything tp.chain_problems needs for one earlier policy/2 config, read from disk (no mtime, no glob-first).
+    Fix round 4 (Codex 75542098): R5 - every record is read ONCE (a _Capture): the hashes bound and the facts parsed
+    are of the same bytes; R4 - the batch specs are PARSED (items, inventory binding, not only their names), and each
+    completion record named by the report is parsed and handed over with its binding facts (contained in its job's
+    completion dir, the only record there, the bytes the report binds), plus the module's full shard set and the
+    frozen pool's identity, so the module can recompute the clean full-pool outcome. Round 4b: also the lineage
+    facts of every earlier import-invalid done item (_import_invalid_facts through the SAME capture)."""
+    cap = _Capture()
     sroot = croot / "session-000"
-    reports = sorted(p.name for p in croot.glob("report_session-*.json"))
-    rep = None
-    if len(reports) == 1:
+
+    def parsed(p):
         try:
-            rep = tp.read_strict(croot / reports[0])
+            return cap.parse(p)
         except (OSError, tp.StrictJSONError):
-            rep = None
-    states = _states(sroot) if sroot.is_dir() else {}
+            return None
+    reports = sorted(p.name for p in croot.glob("report_session-*.json"))
+    rep = parsed(croot / reports[0]) if len(reports) == 1 else None
+    states = _states(sroot, cap) if sroot.is_dir() else {}
     adjs, ress = {}, {}
     ad = sroot / "adjudication"
     for p in sorted(ad.iterdir()) if ad.is_dir() else []:
         m = _ADJ_RE.fullmatch(p.name)
-        try:
-            body = tp.read_strict(p)
-        except (OSError, tp.StrictJSONError):
-            body = None
-        adjs[m.group(1) if m else f"stray:{p.name}"] = (body, _sha(p))
+        adjs[m.group(1) if m else f"stray:{p.name}"] = (parsed(p), cap.sha(p))
     for p in sorted(sroot.glob("batch_*_resolution.json")):
         m = _RES_RE.fullmatch(p.name)
         if m:
-            ress[m.group(1)] = tp.read_strict(p)
+            ress[m.group(1)] = cap.parse(p)
+    specs = {}
+    for p in sorted(croot.glob("batch_*.json")):
+        m = _SPEC_RE.fullmatch(p.name)
+        if m:
+            specs[m.group(1)] = parsed(p)
     comps = {}
     for j, c in ((rep or {}).get("completions") or {}).items():
-        rp = Path(str((c or {}).get("record")))
-        comps[j] = rp.is_file() and _sha(rp) == (c or {}).get("record_sha256") and \
-            rp.resolve().is_relative_to((sroot / "completion" / j).resolve()) and c.get("label") is not None
+        c = c if isinstance(c, dict) else {}
+        rp, jd = Path(str(c.get("record"))), sroot / "completion" / str(j)
+        f = {"path_ok": False, "sha256_ok": False, "only_record": False, "sha256": None, "record": None}
+        try:
+            f["path_ok"] = rp.is_file() and rp.resolve().parent == jd.resolve()
+            if f["path_ok"]:
+                f["sha256"] = cap.sha(rp)
+                f["sha256_ok"] = f["sha256"] == c.get("record_sha256")
+                f["record"] = parsed(rp)
+                f["only_record"] = sorted(q.name for q in jd.glob("completion_record*.json")) == [rp.name]
+        except (OSError, ValueError):
+            pass
+        comps[j] = f
     module = cid.split("/")[0]
+    shard_specs, pool = _shards(src_root, module)
+    try:
+        pool_sha = cr_coord.pool_sha256(cr_coord.load_pool(pool)) if shard_specs else None
+    except _errors() + (OSError, ValueError):
+        pool_sha = None
     return {"report": rep, "reports": reports, "states": states, "adjudications": adjs, "resolutions": ress,
-            "state_sha256": {b: _sha(sroot / f"batch_{b}_state.json") for b in states},
-            "resolution_sha256": {b: _sha(sroot / f"batch_{b}_resolution.json") for b in ress},
-            "batch_specs": [m.group(1) for p in sorted(croot.glob("batch_*.json")) for m in [_SPEC_RE.fullmatch(p.name)]
-                            if m],
-            "completion_records": comps, "sample": list(sample), "current": current,
-            "shards": bool(_shards(src_root, module)[0])}
+            "state_sha256": {b: cap.sha(sroot / f"batch_{b}_state.json") for b in states},
+            "resolution_sha256": {b: cap.sha(sroot / f"batch_{b}_resolution.json") for b in ress},
+            "batch_specs": specs, "completion_records": comps, "sample": list(sample), "current": current,
+            "shards": bool(shard_specs), "completion_required": [s["name"] for s in shard_specs],
+            "pool_sha256": pool_sha,
+            # round 4b: every earlier import-invalid done item's lineage facts, through the SAME capture (R5)
+            "import_invalid": {j: _import_invalid_facts(sroot, j, cap) for j in _import_invalid_done(states)}}
+
+
+def _import_invalid_done(states: dict) -> list:
+    """Round 4b: the done items of ``states`` that claim import-invalid (label error or the disposition string);
+    each must then prove its lineage (tp.import_invalid_problems). Malformed parts are skipped here - the chain's
+    exact partition checks refuse them."""
+    out = []
+    for s in states.values():
+        if not isinstance(s, dict) or not isinstance(s.get("done"), list):
+            continue
+        labs = s.get("labels") if isinstance(s.get("labels"), dict) else {}
+        res = s.get("results") if isinstance(s.get("results"), dict) else {}
+        out += [j for j in s["done"] if isinstance(j, str) and (labs.get(j) == "error" or (
+            isinstance(res.get(j), dict) and res[j].get("driver_disposition") == DISPOSITION))]
+    return out
 
 
 def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: Path, plan_doc: dict,
@@ -2479,7 +2595,10 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
                    "driver_sha256": _sha(__file__), "timeout_policy_sha256": pinned_module,
                    "inventory_sha256": (plans.get(cid) or {}).get("inventory_sha256"),
                    "manifest_sha256": _sha(Path(src_root) / MANIFEST_REL),
-                   "stage_b_sha256": (stage or {}).get("sha256"), "identity": _identity_view(src_root, cid)}
+                   "stage_b_sha256": (stage or {}).get("sha256"), "identity": _identity_view(src_root, cid),
+                   # round 4b (ruling c33b0e84/R4.1 at chain acceptance): what an earlier import-invalid done
+                   # item's lineage must bind - the plan's eligible ids and the (plan-pinned) probe bytes
+                   "eligible": list((plans.get(cid) or {}).get("eligible") or []), "probe_sha256": _sha(PROBE_PATH)}
             sample = (plans.get(cid) or {}).get("calibration_batch") or []
             bad = tp.chain_problems(_chain_facts(src_root, croot, cid, sample, cur))
             if bad:

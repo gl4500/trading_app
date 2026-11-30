@@ -720,7 +720,7 @@
  "eligibility": "only these exact import-stratum SCREENING ids may get the import-invalid diagnosis; runtime-stratum ids and every completion-stage error halt as before",
  "driver": {
   "rel": "research/s1/cr_tools/cr_calibrate.py",
-  "sha256": "b158700de962e46299e112b49bf6cbb18020c183066d73d30ac84def4a39e6bf",
+  "sha256": "5bf49ec12dd54dcebf2b224020807ee8f94e368c9c11920664f1946de1bdd0d8",
   "policy_version": "a3-t15cp2-policy/2",
   "schema": "a3-t15ce-session/3"
  },
@@ -769,7 +769,7 @@
  "planned_root": "C:/cr15c/w2",
  "timeout_policy": {
   "rel": "research/s1/cr_tools/cr_timeout_policy.py",
-  "sha256": "70076f1c76c359dd5cafbbaf950d4d5b2178c940eb1bdbf345d5d7e6f906db6e",
+  "sha256": "d5920252ad011869b2d60f9a599ab17edd34fa220bc0e5cb6ca0407a8b64a63a",
   "version": "timeout-nonkill/1",
   "policy_version": "a3-t15cp2-policy/2"
  },

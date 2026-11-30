@@ -1062,7 +1062,7 @@ def test_P3_legacy_and_retained_halt_acceptances_bind_their_bridge_or_waiver():
 
 
 # ------------------------------------------------------------------------- lineage of a policy/2 chain (§4 i)
-def _chain(terminal=False):
+def _chain(terminal=False, shards=True):
     """A valid policy/2 chain: batch 000 timed out on JOB (admitted), batch 001 ran the rest (or terminal)."""
     b0 = _state("000", IDS, labels={IDS[2]: "survived"}, timeout_job=JOB)
     adj0 = {"result": "admitted", "batch_id": "000", "job_id": JOB, "pending_after": IDS[20:], "terminal": False}
@@ -1080,24 +1080,79 @@ def _chain(terminal=False):
         end = {"kind": "complete"}
     cont = [{"batch_id": b, "adjudication": f"adjudication/timeout_{b}.json", "adjudication_sha256": s,
              "resolution": f"batch_{b}_resolution.json", "resolution_sha256": f"r{b}"} for b, (_, s) in adjs.items()]
+    return _chain_doc(states, adjs, cont, end, survivors, shards=shards)
+
+
+# fix round 4 (Codex 75542098 R4): the chain facts carry the PARSED batch specs, the parsed completion records and
+# the report's completions / accounting, so the lineage can check exact sampled-work coverage, not names and hashes
+REQ = ["c1", "c2"]                                         # the module's completion shards, in order
+POOL_SHA = "f" * 64
+
+
+def _spec(b, items):
+    """A cr_coord batch manifest (batch 000) or a driver continuation manifest (later batches)."""
+    sp = {"schema": "a3-t15a-coord/1", "batch_index": int(b), "inventory_sha256": "i" * 64, "items": list(items)}
+    if b != "000":
+        sp.update(policy_version="a3-t15cp2-policy/2", timeout_policy="timeout-nonkill/1")
+    return sp
+
+
+def _comp_att(shard, label="survived", **over):
+    return dict({"shard": shard, "attempt_batch": shard, "label": label, "guard_status": label, "exec_status": "ok",
+                 "cleanup_verified": True, "stopped": False, "stop_reason": None, "state_sha256": "a" * 64}, **over)
+
+
+def _comp_rec(j, attempts=None, label="survived", not_run=()):
+    atts = [_comp_att(s) for s in REQ] if attempts is None else attempts
+    return {"schema": "a3-t15a-coord/1", "job_id": j, "screening_label": "survived", "required": list(REQ),
+            "pool": "P/pool.json", "pool_sha256": POOL_SHA, "attempts": atts, "refused": [], "not_run": list(not_run),
+            "pending_shards": [], "preflights": {}, "label": label, "resolution": label, "basis": {}}
+
+
+def _comp_facts(j, **rec_kw):
+    return {"path_ok": True, "sha256_ok": True, "only_record": True, "sha256": "e" * 64,
+            "record": _comp_rec(j, **rec_kw)}
+
+
+def _chain_doc(states, adjs, cont, end, survivors, *, shards=True):
     ident = {"config_id": CFG, "module_rel": "research/s1/s1_x.py", "test_command_sha256": "t" * 64,
              "cr_toml_sha256": "c" * 64}
+    comps = {j: {"label": "survived", "resolution": "survived", "record": f"R/{j}/completion_record.json",
+                 "record_sha256": "e" * 64} for j in survivors} if shards else {}
+    labels, quarantined = {}, []
+    for b in sorted(states):
+        labels.update(states[b]["labels"])
+        quarantined += states[b]["quarantined"]
+    acc = _fn("accounting")(list(IDS), labels, {j: v["label"] for j, v in comps.items()}, quarantined=quarantined,
+                            import_invalid=[], shards=shards)
+    acc = json.loads(json.dumps(acc))                     # the report is JSON on disk
     rep = {"stop": None, "policy_version": "a3-t15cp2-policy/2", "go_ref": "GO-1", "config_id": CFG,
            "plan": {"sha256": "p" * 64}, "calibration_batch": list(IDS), "continuations": cont,
-           "screening_end": end, "survivors": survivors,
+           "screening_end": end, "survivors": survivors, "completions": comps,
            "screening_batches": {b: {"state_sha256": f"s{b}"} for b in states},
            "driver_sha256": "d" * 64, "timeout_policy": {"sha256": "e" * 64}, "inventory_sha256": "i" * 64,
-           "manifest": {"sha256": "m" * 64}, "go_stage": {"sha256": "g" * 64}, "identity": dict(ident)}
+           "manifest": {"sha256": "m" * 64}, "go_stage": {"sha256": "g" * 64}, "identity": dict(ident),
+           "accounting_v2": acc, "screening_label": copy.deepcopy(acc["screening_label"]),
+           "final_label": copy.deepcopy(acc["final_label"])}
     return {"report": rep, "reports": ["report_session-000.json"], "states": states, "adjudications": adjs,
             "resolutions": {b: {"state_sha256": f"s{b}"} for b in adjs},
             "resolution_sha256": {b: f"r{b}" for b in adjs}, "state_sha256": {b: f"s{b}" for b in states},
-            "completion_records": {j: True for j in survivors}, "batch_specs": sorted(states),
+            "completion_records": {j: _comp_facts(j) for j in survivors} if shards else {},
+            "batch_specs": {b: _spec(b, states[b]["batch"]) for b in states},
+            "completion_required": list(REQ), "pool_sha256": POOL_SHA,
             "sample": list(IDS), "current": {"policy_version": "a3-t15cp2-policy/2", "go_ref": "GO-1",
                                              "plan_sha256": "p" * 64, "config_id": CFG, "driver_sha256": "d" * 64,
                                              "timeout_policy_sha256": "e" * 64, "inventory_sha256": "i" * 64,
                                              "manifest_sha256": "m" * 64, "stage_b_sha256": "g" * 64,
                                              "identity": dict(ident)},
-            "shards": True}
+            "shards": shards}
+
+
+def _flat(batch=None, labels=None):
+    """A valid one-batch chain: batch 000 ran the whole sample to completion (no continuation)."""
+    b0 = _state("000", IDS if batch is None else batch, labels=labels or {IDS[2]: "survived"})
+    surv = [j for j in IDS if b0["labels"].get(j) == "survived"]
+    return _chain_doc({"000": b0}, {}, [], {"kind": "complete"}, surv)
 
 
 @pytest.mark.parametrize("terminal", [False, True])
@@ -1184,9 +1239,8 @@ def test_P3_lineage_tells_a_terminal_chain_from_a_crash(case, mutate):
 
 
 def test_P3_a_whole_module_selector_chain_needs_no_completion_records():
-    c = _chain()
-    c["shards"] = False
-    c["completion_records"] = {}
+    c = _chain(shards=False)
+    assert c["completion_records"] == {} and c["report"]["completions"] == {}
     assert _fn("chain_problems")(c) == []
 
 
@@ -1489,3 +1543,364 @@ def test_R4_1_admission_validates_each_earlier_import_invalid_done_item():
     assert _fn("admit")(ev)["result"] == "admitted"
     ev["plan_sha256"] = "0" * 64
     assert failed(_fn("admit")(ev)) == {"A1"}, "the diagnosis is bound to the session's plan"
+
+
+# ===================================================================================== fix round 4 (Codex 75542098)
+# --- review R4: the lineage establishes EXACT sampled-work coverage (hashes stay, as an additional check)
+FOREIGN = "ff" * 16
+
+
+def _cp(c):
+    return _fn("chain_problems")(c)
+
+
+def _empty_state():
+    return {"schema": "a3-t15a-coord/1", "batch_id": "000", "batch": [], "done": [], "labels": {}, "results": {},
+            "quarantined": [], "stopped": False, "stop_reason": None, "pending": []}
+
+
+def test_R4_codex_static_counterexample_an_empty_complete_000_state_is_refused():
+    """Codex 75542098 R4: a 24-id sample with valid hashes and one empty batch 000 marked complete - no survivors,
+    so completion checking is vacuous. The old predicate had no rejection condition for these empty work records."""
+    c = _chain_doc({"000": _empty_state()}, {}, [], {"kind": "complete"}, [])
+    assert c["report"]["calibration_batch"] == IDS and c["state_sha256"] == {"000": "s000"}
+    bad = _cp(c)
+    assert any("batch 000" in p and "sample" in p for p in bad), bad
+    assert any("never attempted" in p for p in bad), bad
+
+
+def _relabel(c, fn):
+    """Apply ``fn`` to the batch 000 state and keep the spec items equal to its batch, so only the coverage /
+    partition checks can see it."""
+    fn(c["states"]["000"])
+    c["batch_specs"]["000"]["items"] = list(c["states"]["000"]["batch"])
+    return c
+
+
+def _reaccount(c):
+    """Re-derive the report's accounting / label views from the (mutated) states and completions, so a test case
+    isolates the coverage / partition / completion check and the accounting cross-check cannot see it."""
+    try:
+        labels, quarantined, invalid = {}, [], []
+        for b in sorted(c["states"]):
+            labels.update(c["states"][b].get("labels") or {})
+            quarantined += list(c["states"][b].get("quarantined") or [])
+            res = c["states"][b].get("results") or {}
+            invalid += [j for j in c["states"][b].get("batch") or [] if isinstance(res.get(j), dict)
+                        and res[j].get("driver_disposition") == "import-invalid-candidate"]
+        final = {j: (v or {}).get("label") for j, v in (c["report"].get("completions") or {}).items()}
+        acc = json.loads(json.dumps(_fn("accounting")(list(c["sample"]), labels, final, quarantined=quarantined,
+                                                      import_invalid=invalid, shards=bool(c["shards"]))))
+        c["report"].update(accounting_v2=acc, screening_label=copy.deepcopy(acc["screening_label"]),
+                           final_label=copy.deepcopy(acc["final_label"]))
+    except (TypeError, KeyError, AttributeError):
+        pass                                              # a malformed state: the chain check itself refuses
+    return c
+
+
+def _drop(s, j):
+    s["batch"].remove(j)
+    s["done"].remove(j)
+    s["labels"].pop(j)
+    s["results"].pop(j)
+
+
+def _swap_foreign(s, j):
+    for k in ("batch", "done"):
+        s[k] = [FOREIGN if x == j else x for x in s[k]]
+    s["labels"][FOREIGN] = s["labels"].pop(j)
+    s["results"][FOREIGN] = s["results"].pop(j)
+
+
+def _dup(s, j):
+    s["batch"].append(j)
+    s["done"].append(j)
+
+
+def _reverse(s):
+    s["batch"].reverse()
+    s["done"].reverse()
+
+
+def _unattempted(s):
+    s.update(done=[], labels={}, results={}, pending=[])
+
+
+COVERAGE_BAD = [
+    ("omitted_item", lambda s: _drop(s, IDS[0])),
+    ("reordered_items", _reverse),
+    ("foreign_item", lambda s: _swap_foreign(s, IDS[0])),
+    ("duplicate_item", lambda s: _dup(s, IDS[0])),
+    ("unattempted_complete", _unattempted),
+]
+
+
+@pytest.mark.parametrize("case,fn", COVERAGE_BAD, ids=[c[0] for c in COVERAGE_BAD])
+def test_R4_batch_000_must_be_exactly_the_frozen_sample(case, fn):
+    c = _reaccount(_relabel(_flat(), fn))
+    assert _cp(c), case
+
+
+def test_R4_a_valid_flat_chain_passes():
+    assert _cp(_flat()) == []
+
+
+def _put(path, value):
+    def f(c):
+        obj = c
+        for k in path[:-1]:
+            obj = obj[k]
+        obj[path[-1]] = value
+    return f
+
+
+PARTITION_BAD = [
+    ("done_not_batch_order", lambda c: c["states"]["001"]["done"].reverse()),
+    ("pending_left_on_complete", _put(("states", "001", "pending"), [IDS[23]])),
+    ("quarantine_on_complete", _put(("states", "001", "quarantined"), [IDS[23]])),
+    ("quarantine_not_the_timeout", _put(("states", "000", "quarantined"), [])),
+    ("timeout_pending_not_rest", lambda c: c["states"]["000"]["pending"].pop()),
+    ("timeout_done_not_prefix", lambda c: c["states"]["000"]["done"].pop()),
+    ("labels_extra", lambda c: c["states"]["001"]["labels"].update({FOREIGN: "killed"})),
+    ("results_missing", lambda c: c["states"]["001"]["results"].pop(IDS[22])),
+    ("label_result_mismatch", lambda c: c["states"]["001"]["results"][IDS[22]].update(label="survived")),
+    ("label_not_str", _put(("states", "001", "labels", IDS[22]), None)),
+    ("stopped_not_bool", _put(("states", "001", "stopped"), 0)),
+    ("stop_reason_on_complete", _put(("states", "001", "stop_reason"), "x")),
+    ("batch_not_list", _put(("states", "001", "batch"), "".join(IDS[20:]))),
+    ("done_duplicate", lambda c: c["states"]["001"]["done"].append(IDS[20])),
+    ("id_not_job_id", _put(("states", "001", "done"), [IDS[20], 7, IDS[22], IDS[23]])),
+    ("done_label_crash", lambda c: (c["states"]["001"]["labels"].update({IDS[22]: "crash"}),
+                                    c["states"]["001"]["results"][IDS[22]].update(label="crash"))),
+    ("done_policy_halt", lambda c: c["states"]["001"]["results"][IDS[22]]["policy"].update(halt=True)),
+    ("done_error_without_disposition", lambda c: (c["states"]["001"]["labels"].update({IDS[22]: "error"}),
+                                                  c["states"]["001"]["results"][IDS[22]].update(label="error"))),
+    ("timeout_label_other", lambda c: (c["states"]["000"]["labels"].update({JOB: "killed"}),
+                                       c["states"]["000"]["results"][JOB].update(label="killed"))),
+    ("state_schema", _put(("states", "001", "schema"), "x")),
+    ("state_batch_id", _put(("states", "001", "batch_id"), "000")),
+    ("adjudication_names_another_job", lambda c: c["adjudications"]["000"][0].update(job_id=IDS[0])),
+]
+
+
+@pytest.mark.parametrize("case,mutate", PARTITION_BAD, ids=[c[0] for c in PARTITION_BAD])
+def test_R4_each_batch_partition_is_exact(case, mutate):
+    c = _chain()
+    mutate(c)
+    _reaccount(c)
+    assert _cp(c), case
+
+
+SPEC_BAD = [
+    ("spec_missing", lambda c: c["batch_specs"].pop("001")),
+    ("spec_unparsed", _put(("batch_specs", "001"), None)),
+    ("spec_names_only", lambda c: c.update(batch_specs=sorted(c["states"]))),
+    ("spec_items_other", _put(("batch_specs", "001", "items"), IDS[21:])),
+    ("spec_000_items_other", _put(("batch_specs", "000", "items"), IDS[1:])),
+    ("spec_inventory_other", _put(("batch_specs", "001", "inventory_sha256"), "0" * 64)),
+    ("spec_000_inventory_other", _put(("batch_specs", "000", "inventory_sha256"), "0" * 64)),
+    ("spec_index_other", _put(("batch_specs", "001", "batch_index"), 2)),
+    ("spec_index_bool", _put(("batch_specs", "001", "batch_index"), True)),
+    ("spec_schema", _put(("batch_specs", "001", "schema"), "x")),
+    ("spec_extra_key", _put(("batch_specs", "000", "policy_version"), "a3-t15cp2-policy/2")),
+    ("continuation_spec_policy", _put(("batch_specs", "001", "policy_version"), "a3-t15cp2-policy/1")),
+    ("continuation_spec_timeout_policy", lambda c: c["batch_specs"]["001"].pop("timeout_policy")),
+]
+
+
+@pytest.mark.parametrize("case,mutate", SPEC_BAD, ids=[c[0] for c in SPEC_BAD])
+def test_R4_batch_specs_are_parsed_and_bound_not_just_named(case, mutate):
+    c = _chain()
+    mutate(c)
+    assert _cp(c), case
+
+
+def _foreign_in_001(c):
+    s = c["states"]["001"]
+    s["batch"][0] = s["done"][0] = FOREIGN
+    s["labels"][FOREIGN] = s["labels"].pop(IDS[20])
+    s["results"][FOREIGN] = s["results"].pop(IDS[20])
+    c["batch_specs"]["001"]["items"] = list(s["batch"])
+
+
+WHOLE_BAD = [
+    ("continuation_foreign_item", _foreign_in_001),
+    ("report_T_understated", lambda c: c["report"]["accounting_v2"].update(T=0)),
+    ("report_K_other", lambda c: c["report"]["accounting_v2"].update(K=24)),
+    ("report_screening_label_other", lambda c: c["report"]["screening_label"].update({JOB: "killed"})),
+    ("report_final_label_other", lambda c: c["report"]["final_label"].update({JOB: "killed"})),
+    ("report_accounting_missing", lambda c: c["report"].pop("accounting_v2")),
+    ("sample_has_duplicates", lambda c: c.update(sample=IDS + [IDS[0]])),
+]
+
+
+@pytest.mark.parametrize("case,mutate", WHOLE_BAD, ids=[c[0] for c in WHOLE_BAD])
+def test_R4_the_whole_chain_accounts_for_exactly_the_sample(case, mutate):
+    c = _chain()
+    mutate(c)
+    assert _cp(c), case
+
+
+def test_R4_a_valid_terminal_timeout_counts_as_censored_not_missing():
+    c = _chain(terminal=True)
+    assert _cp(c) == []
+    assert c["report"]["accounting_v2"]["T"] == 1 and c["report"]["accounting_v2"]["P"] == 0
+
+
+def _killed_by_c1(j):
+    return _comp_facts(j, attempts=[_comp_att("c1", "killed")], label="killed", not_run=["c2"])
+
+
+def _kill_view(c, j):
+    """Survivor ``j`` killed by completion shard c1 (c2 not run), with every report view re-derived by hand."""
+    c["completion_records"][j] = _killed_by_c1(j)
+    c["report"]["completions"][j].update(label="killed", resolution="killed")
+    c["report"]["final_label"][j] = "killed"
+    acc = c["report"]["accounting_v2"]
+    acc["final_label"][j] = "killed"
+    acc.update(K=acc["K"] + 1, S=acc["S"] - 1)
+    acc["censored_score"] = acc["K"] / (acc["K"] + acc["S"])
+    acc["lower_bound"] = acc["K"] / acc["N"]
+
+
+def test_R4_a_clean_completion_kill_passes():
+    c = _chain()
+    _kill_view(c, IDS[21])
+    assert _cp(c) == []
+
+
+def _rec(c, j=None):
+    return c["completion_records"][j or IDS[21]]["record"]
+
+
+COMPLETION_BAD = [
+    ("facts_path", lambda c: c["completion_records"][IDS[21]].update(path_ok=False)),
+    ("facts_sha", lambda c: c["completion_records"][IDS[21]].update(sha256_ok=False)),
+    ("facts_another_record", lambda c: c["completion_records"][IDS[21]].update(only_record=False)),
+    ("facts_truthy_only", _put(("completion_records", IDS[21]), True)),
+    ("record_unparsed", _put(("completion_records", IDS[21], "record"), None)),
+    ("record_other_job", lambda c: _rec(c).update(job_id=IDS[2])),
+    ("record_not_a_survivor", lambda c: _rec(c).update(screening_label="killed")),
+    ("record_shard_subset", lambda c: _rec(c).update(required=["c1"])),
+    ("record_pool_other", lambda c: _rec(c).update(pool_sha256="0" * 64)),
+    ("record_refused", lambda c: _rec(c).update(refused=[{"shard": "c2"}])),
+    ("record_pending_shards", lambda c: _rec(c).update(pending_shards=["c2"])),
+    ("record_one_shard_missing", lambda c: _rec(c)["attempts"].pop()),
+    ("record_shard_twice", lambda c: _rec(c)["attempts"].append(_comp_att("c2"))),
+    ("record_shards_reordered", lambda c: _rec(c)["attempts"].reverse()),
+    ("record_attempt_unclean", lambda c: _rec(c)["attempts"][1].update(cleanup_verified=False)),
+    ("record_attempt_stopped", lambda c: _rec(c)["attempts"][1].update(stopped=True)),
+    ("record_attempt_guard_mismatch", lambda c: _rec(c)["attempts"][1].update(guard_status="timeout")),
+    ("record_attempt_exec", lambda c: _rec(c)["attempts"][1].update(exec_status="policy_halt:x")),
+    ("record_attempt_foreign_shard", lambda c: _rec(c)["attempts"][1].update(shard="c9")),
+    ("record_label_deferred", lambda c: _rec(c).update(label="deferred", resolution="pending")),
+    ("record_label_null", lambda c: _rec(c).update(label=None)),
+    ("record_label_not_recomputed", lambda c: _rec(c).update(label="killed", resolution="killed")),
+    ("record_and_report_label_not_recomputed", lambda c: (_rec(c).update(label="killed", resolution="killed"),
+                                                          c["report"]["completions"][IDS[21]].update(label="killed"))),
+    ("record_not_run_nonempty", lambda c: _rec(c).update(not_run=["c2"])),
+    ("report_label_other", lambda c: c["report"]["completions"][IDS[21]].update(label="killed")),
+    ("report_completion_for_non_survivor", lambda c: c["report"]["completions"].update(
+        {IDS[0]: dict(c["report"]["completions"][IDS[21]])})),
+    ("report_completion_missing", lambda c: c["report"]["completions"].pop(IDS[21])),
+    ("required_unknown", lambda c: c.update(completion_required=None)),
+    ("pool_unknown", lambda c: c.update(pool_sha256=None)),
+]
+
+
+@pytest.mark.parametrize("case,mutate", COMPLETION_BAD, ids=[c[0] for c in COMPLETION_BAD])
+def test_R4_completion_records_must_show_a_clean_full_pool_outcome(case, mutate):
+    c = _chain()
+    mutate(c)
+    _reaccount(c)
+    assert _cp(c), case
+
+
+KILL_BAD = [
+    ("kill_unclean", lambda r: r["attempts"][0].update(cleanup_verified=False)),
+    ("kill_not_last", lambda r: r["attempts"].append(_comp_att("c2"))),
+    ("kill_not_run_missing", lambda r: r.update(not_run=[])),
+    ("kill_label_survived", lambda r: r.update(label="survived", resolution="survived")),
+]
+
+
+@pytest.mark.parametrize("case,mutate", KILL_BAD, ids=[c[0] for c in KILL_BAD])
+def test_R4_a_completion_kill_must_be_a_clean_kill_with_the_rest_not_run(case, mutate):
+    c = _chain()
+    _kill_view(c, IDS[21])
+    mutate(_rec(c))
+    _reaccount(c)
+    assert _cp(c), case
+
+
+def test_R4_a_whole_module_selector_chain_may_not_carry_completions():
+    c = _chain(shards=False)
+    c["report"]["completions"] = {IDS[2]: {"label": "survived"}}
+    assert _cp(c)
+
+
+def test_R4_the_restated_coordinator_constants_match_the_harness():
+    import cr_coord
+    import cr_reconcile
+    assert _fn("COORD_SCHEMA") == cr_coord.SCHEMA
+    assert set(_fn("CLEAN_PAIRS")) == set(cr_reconcile._CLEAN_PAIRS)
+
+
+@pytest.mark.parametrize("xs,ok", [(list(IDS), True), ([], True), (IDS + [IDS[0]], False), ([IDS[0].upper()], False),
+                                   ([IDS[0][:31]], False), ([7], False), (tuple(IDS), False), ("".join(IDS), False),
+                                   (None, False)])
+def test_R4_chain_ids_are_duplicate_free_lists_of_32_hex_job_ids(xs, ok):
+    assert _fn("_ids_ok")(xs) is ok
+
+
+# --- round 4b (coordinator, ruling c33b0e84/R4.1 at predecessor-chain acceptance): an import-invalid done item in an
+# accepted chain must pass the SAME end-to-end lineage validation as at admission, never a disposition string alone
+def _ii_chain():
+    """A valid chain whose batch 000 carries the verified import-invalid done item II (made-up hashes)."""
+    c = _chain()
+    res, facts = _ii()
+    s = c["states"]["000"]
+    s["labels"][II], s["results"][II] = "error", res
+    c["import_invalid"] = {II: facts}
+    c["current"].update(plan_sha256=PLAN_SHA, eligible=[II], probe_sha256=PROBE_SHA)
+    c["report"]["plan"]["sha256"] = PLAN_SHA
+    return _reaccount(c)
+
+
+def test_R4b_a_chain_with_a_verified_import_invalid_done_item_passes():
+    c = _ii_chain()
+    assert _cp(c) == []
+    acc = c["report"]["accounting_v2"]
+    assert acc["import_invalid"] == 1 and acc["final_label"][II] is None, "import_invalid, never K / S / T"
+
+
+def _ii_facts(c):
+    return c["import_invalid"][II]
+
+
+CHAIN_II_BAD = [
+    ("disposition_string_alone", lambda c: c.pop("import_invalid")),
+    ("facts_without_disposition", lambda c: _ii_facts(c).update(disposition=None)),
+    ("control_removed", lambda c: _ii_facts(c)["records"]["control"].update(path_ok=False, sha256=None, body=None)),
+    ("control_tampered", lambda c: _ii_facts(c)["records"]["control"].update(sha256="0" * 64)),
+    ("control_not_imported", lambda c: _ii_facts(c)["records"]["control"]["body"].update(imported=False)),
+    ("mutated_removed", lambda c: _ii_facts(c)["records"]["mutated"].update(path_ok=False, sha256=None, body=None)),
+    ("mutated_tampered", lambda c: _ii_facts(c)["records"]["mutated"].update(sha256="0" * 64)),
+    ("binding_hash", lambda c: _ii_facts(c).update(disposition_sha256="0" * 64)),
+    ("raw_label", lambda c: c["states"]["000"]["results"][II].update(guard_status="error:other")),
+    ("not_eligible", lambda c: c["current"].update(eligible=[])),
+    ("eligibility_unknown", lambda c: c["current"].pop("eligible")),
+    ("diagnosis_halt_present", lambda c: _ii_facts(c).update(diagnosis_halt=True)),
+    ("plan_binding_other", lambda c: _ii_facts(c)["disposition"]["plan"].update(sha256="0" * 64)),
+    ("probe_binding_other", lambda c: c["current"].update(probe_sha256="0" * 64)),
+    ("not_nonkill", lambda c: _ii_facts(c)["disposition"].update(nonkill=False)),
+]
+
+
+@pytest.mark.parametrize("case,mutate", CHAIN_II_BAD, ids=[c[0] for c in CHAIN_II_BAD])
+def test_R4b_an_import_invalid_done_item_in_a_chain_needs_its_full_lineage(case, mutate):
+    c = _ii_chain()
+    mutate(c)
+    _reaccount(c)
+    bad = _cp(c)
+    assert any("import-invalid" in p for p in bad), (case, bad)

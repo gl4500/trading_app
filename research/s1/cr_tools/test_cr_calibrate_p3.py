@@ -1464,3 +1464,418 @@ def test_FR3_diagnoser_fence_refuses_an_invalid_or_reversed_clock(tmp_path, star
 def test_FR3_diagnoser_fence_still_admits_a_valid_clock(tmp_path):
     d = _diagnoser(tmp_path, 0.0, 100.0)
     assert d._need("control", 1.0) == float(_fn("SESSION_LENGTH_S")) - 100.0
+
+
+# ===================================================================================== fix round 4 (Codex 75542098)
+# --- review R4 at the driver: progression past config a needs exact sampled-work coverage, not names and hashes
+FOREIGN = "ff" * 16
+
+
+def _rewrite(p, obj):
+    Path(p).write_text(json.dumps(obj, indent=1, sort_keys=True), encoding="utf-8")
+
+
+def _forge_000(tmp_path, fn):
+    """Rewrite config a's batch 000 state with ``fn`` and re-derive EVERY bound view consistently - the batch 000
+    manifest's items, the report's state hashes, its accounting / labels (recomputed by the module's own accounting
+    over the forged states) - then re-accept the new report bytes. Only a coverage / partition check can refuse."""
+    s, croot = sroot(tmp_path), tmp_path / "work" / "s1_x__a"
+    p = s / "batch_000_state.json"
+    st = read(p)
+    fn(st)
+    _rewrite(p, st)
+    spec = read(croot / "batch_000.json")
+    spec["items"] = list(st["batch"])
+    _rewrite(croot / "batch_000.json", spec)
+    rp = croot / "report_session-000.json"
+    rep = read(rp)
+    rep["screening_batches"]["000"]["state_sha256"] = sha(p)
+    rep["screening"]["state_sha256"] = sha(p)
+    invalid = [j for j in st["batch"] if isinstance(st["results"].get(j), dict)
+               and st["results"][j].get("driver_disposition") == "import-invalid-candidate"]
+    acc = _tp().accounting(rep["calibration_batch"], st["labels"], {}, quarantined=st["quarantined"],
+                           import_invalid=invalid, shards=False)
+    rep["accounting_v2"] = json.loads(json.dumps(acc))
+    rep["screening_label"], rep["final_label"] = acc["screening_label"], acc["final_label"]
+    _rewrite(rp, rep)
+    _acceptance(tmp_path, "s1_x/a", "accepted_clean")
+
+
+def _empty(st):
+    st.update(batch=[], done=[], pending=[], labels={}, results={}, quarantined=[], stopped=False, stop_reason=None)
+
+
+def _omit(st):
+    j = st["batch"][0]
+    st["batch"].remove(j)
+    st["done"].remove(j)
+    st["labels"].pop(j)
+    st["results"].pop(j)
+
+
+def _reorder(st):
+    st["batch"].reverse()
+    st["done"].reverse()
+
+
+def _foreign(st):
+    j = st["batch"][0]
+    st["batch"][0] = st["done"][0] = FOREIGN
+    st["labels"][FOREIGN] = st["labels"].pop(j)
+    st["results"][FOREIGN] = st["results"].pop(j)
+
+
+def _duplicate(st):
+    st["batch"].append(st["batch"][0])
+    st["done"].append(st["done"][0])
+
+
+def _unattempted_complete(st):
+    st.update(done=[], pending=[], labels={}, results={})
+
+
+DRIVER_COVERAGE = [("codex_empty_complete_000", _empty, r"batch 000.*sample"),
+                   ("omitted", _omit, r"batch 000.*sample"),
+                   ("reordered", _reorder, r"batch 000.*sample"),
+                   ("foreign", _foreign, r"batch 000.*sample"),
+                   ("duplicate", _duplicate, r"batch 000"),
+                   ("unattempted_complete", _unattempted_complete, r"batch 000")]
+
+
+@pytest.mark.parametrize("case,fn,why", DRIVER_COVERAGE, ids=[c[0] for c in DRIVER_COVERAGE])
+def test_R4_driver_refuses_progression_past_a_chain_without_exact_sample_coverage(tmp_path, case, fn, why):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    assert run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())["stop"] is None
+    _forge_000(tmp_path, fn)
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*lineage refused.*" + why):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory(calls=calls))
+    assert calls == [], "nothing of config b ran"
+
+
+def test_R4_driver_passes_the_genuine_chain_the_forgeries_start_from(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
+    _forge_000(tmp_path, lambda st: None)                  # the same rewrite path, no change of content
+    assert run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())["stop"] is None
+
+
+def test_R4_driver_refuses_a_continuation_spec_whose_items_are_not_its_batch(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    run(root, tmp_path, "s1_x/a", _test_exec_factory=tfactory([IDS[5]]))
+    p = tmp_path / "work/s1_x__a/batch_001.json"
+    spec = read(p)
+    spec["items"] = spec["items"][1:]
+    _rewrite(p, spec)
+    _acceptance(tmp_path, "s1_x/a", "accepted_censored")
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*spec"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+
+
+def _comp_setup(short_tmp):
+    root, _ = toy(short_tmp, items=items(), completion=True, screens=("a", "b"))
+    rep = run(root, short_tmp, "s1_x/a", _test_exec_factory=factory(screen={IDS[3]: CLEAN_SURV}))
+    assert rep["stop"] is None and rep["final_label"][IDS[3]] == "survived", rep["stop"]
+    return root
+
+
+def _forge_completion(short_tmp, fn_rec=None, fn_view=None):
+    """Rewrite survivor IDS[3]'s completion record and / or the report's completion view, re-bind the record's
+    sha256 in the report and re-accept the new report bytes."""
+    croot = short_tmp / "work" / "s1_x__a"
+    rp = croot / "report_session-000.json"
+    rep = read(rp)
+    cp = Path(rep["completions"][IDS[3]]["record"])
+    if fn_rec is not None:
+        rec = read(cp)
+        fn_rec(rec)
+        _rewrite(cp, rec)
+    rep["completions"][IDS[3]]["record_sha256"] = sha(cp)
+    if fn_view is not None:
+        fn_view(rep)
+    _rewrite(rp, rep)
+    _acceptance(short_tmp, "s1_x/a", "accepted_clean")
+
+
+def test_R4_driver_passes_a_genuine_chain_with_a_completed_survivor(short_tmp):
+    root = _comp_setup(short_tmp)
+    _forge_completion(short_tmp)                           # same bytes, re-accepted
+    assert run(root, short_tmp, "s1_x/b", _test_exec_factory=factory())["stop"] is None
+
+
+DRIVER_COMPLETION = [
+    ("incomplete_record", lambda r: r["attempts"].pop(), None),
+    ("deferred_record", lambda r: r.update(label="deferred", resolution="pending"), None),
+    ("subset_of_the_pool", lambda r: r.update(required=r["required"][:1]), None),
+    ("record_names_another_job", lambda r: r.update(job_id=IDS[4]), None),
+    ("record_over_another_pool", lambda r: r.update(pool_sha256="0" * 64), None),
+    ("report_label_mismatch", None, lambda rep: rep["completions"][IDS[3]].update(label="killed")),
+]
+
+
+@pytest.mark.parametrize("case,fn_rec,fn_view", DRIVER_COMPLETION, ids=[c[0] for c in DRIVER_COMPLETION])
+def test_R4_driver_refuses_an_incomplete_or_mismatched_completion_record(short_tmp, case, fn_rec, fn_view):
+    root = _comp_setup(short_tmp)
+    _forge_completion(short_tmp, fn_rec, fn_view)
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*completion"):
+        run(root, short_tmp, "s1_x/b", _test_exec_factory=factory())
+
+
+def test_R4_driver_refuses_a_second_completion_record_for_a_survivor(short_tmp):
+    root = _comp_setup(short_tmp)
+    d = short_tmp / "work/s1_x__a/session-000/completion" / IDS[3]
+    (d / "completion_record_1.json").write_bytes((d / "completion_record.json").read_bytes())
+    _acceptance(short_tmp, "s1_x/a", "accepted_clean")
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*completion"):
+        run(root, short_tmp, "s1_x/b", _test_exec_factory=factory())
+
+
+# --- review R5: one byte capture per snapshot
+def test_R5_evidence_mutated_between_parse_and_the_old_final_hash_pass_halts(tmp_path, monkeypatch):
+    """The isolating toy: the state and policy_result.json change AFTER the snapshot parsed them but BEFORE the
+    old final-hash pass (inside the binding recomputation). No resolution, no next batch, the original evidence
+    hashes kept in the adjudication, the refusal in the report."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    s = sroot(tmp_path)
+    st_p, pr_p = s / "batch_000_state.json", s / "jobs" / IDS[5] / "policy_result.json"
+    seen = {}
+    real = cr_coord._binding_drift
+
+    def drift_then_mutate(*a, **k):
+        if not seen and pr_p.is_file():
+            seen["state"], seen["policy_result"] = sha(st_p), sha(pr_p)
+            st = read(st_p)
+            st["labels"][IDS[0]] = st["results"][IDS[0]]["label"] = "survived"
+            _rewrite(st_p, st)
+            pr = read(pr_p)
+            pr["reason"] = "edited after the snapshot parse"
+            _rewrite(pr_p, pr)
+            seen["state_after"], seen["policy_result_after"] = sha(st_p), sha(pr_p)
+        return real(*a, **k)
+    monkeypatch.setattr(cr_coord, "_binding_drift", drift_then_mutate)
+    calls = []
+    rep = run(root, tmp_path, _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    assert seen, "the mutation ran inside the snapshot"
+    assert not (s / "batch_000_resolution.json").exists(), "no resolution"
+    assert not (tmp_path / "work/s1_x__a/batch_001.json").exists() and screen_calls(calls) == IDS[:6], "no batch"
+    assert rep["stop"]["kind"] == "timeout" and "changed after" in rep["stop"]["detail"], rep["stop"]
+    on_disk = read(tmp_path / "work/s1_x__a/report_session-000.json")
+    assert on_disk["stop"] == rep["stop"], "the refusal is in the report"
+    a = adj(tmp_path, "000")
+    assert a["snapshot"]["state"]["sha256"] == seen["state"], "the ORIGINAL captured bytes are what is recorded"
+    assert a["snapshot"]["policy_result.json"]["sha256"] == seen["policy_result"]
+    assert sha(st_p) == seen["state_after"] and sha(pr_p) == seen["policy_result_after"], "evidence not rewritten"
+
+
+def test_R5_the_snapshot_reads_each_evidence_file_once(tmp_path, monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    s = sroot(tmp_path)
+    watched = {s / "batch_000_state.json": 0, s / "jobs" / IDS[5] / "policy_result.json": 0,
+               s / "jobs" / IDS[5] / "guard.json": 0}
+    real_rb = Path.read_bytes
+    real_snap = _drv()._snapshot
+    inside = []
+
+    def read_bytes(self):
+        if inside and Path(self) in watched:
+            watched[Path(self)] += 1
+        return real_rb(self)
+
+    def snap(*a, **k):
+        inside.append(1)
+        try:
+            return real_snap(*a, **k)
+        finally:
+            inside.clear()
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(_drv(), "_snapshot", snap)
+    rep = run(root, tmp_path, _test_exec_factory=tfactory([IDS[5]]))
+    assert rep["stop"] is None, rep["stop"]
+    assert all(n == 1 for n in watched.values()), {p.name: n for p, n in watched.items()}
+
+
+def test_R5_the_adjudication_names_exactly_the_captured_evidence(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    run(root, tmp_path, _test_exec_factory=tfactory([IDS[5]]))
+    s = sroot(tmp_path)
+    a = adj(tmp_path, "000")
+    cap = {Path(e["path"]).resolve(): e["sha256"] for e in _need(a, "captured")["captured"]}
+    jd = s / "jobs" / IDS[5]
+    want = {s / "batch_000_state.json", root / "research/s1/s1_evidence/a3/t15c_prep_hashes.txt",
+            tmp_path / "plan.json"} | {jd / n for n in ("guard.json", "classification.json", "policy_result.json",
+                                                         "cr_exec_run.json", "session.sqlite")}
+    assert {p.resolve() for p in want} == set(cap), sorted(str(p) for p in cap)
+    for p, h in cap.items():
+        assert sha(p) == h, p
+
+
+def test_R5_chain_facts_hash_and_parse_the_same_bytes(tmp_path, monkeypatch):
+    """The same defect class in the lineage facts: a state parsed from one read and hashed from another. Here the
+    FIRST read of config a's batch 001 state returns forged bytes (an extra field) and later reads the genuine ones."""
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    run(root, tmp_path, "s1_x/a", _test_exec_factory=tfactory([IDS[5]]))
+    _acceptance(tmp_path, "s1_x/a", "accepted_censored")
+    p = (sroot(tmp_path) / "batch_001_state.json").resolve()
+    good = p.read_bytes()
+    st = json.loads(good)
+    st["forged_after_acceptance"] = True                   # no accounting / partition effect: only the bytes differ
+    forged = json.dumps(st).encode("utf-8")
+    real = Path.read_bytes
+    n = []
+
+    def read_bytes(self):
+        if Path(self).resolve() == p:
+            n.append(1)
+            return forged if len(n) == 1 else good
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*(state|batch 001)"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+
+
+def test_R4_driver_refuses_a_completion_record_whose_bytes_the_report_does_not_bind(short_tmp):
+    root = _comp_setup(short_tmp)
+    rep = read(short_tmp / "work/s1_x__a/report_session-000.json")
+    cp = Path(rep["completions"][IDS[3]]["record"])
+    cp.write_bytes(cp.read_bytes() + b"\n")                  # same content, other bytes; the report is not re-bound
+    _acceptance(short_tmp, "s1_x/a", "accepted_clean")
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*completion"):
+        run(root, short_tmp, "s1_x/b", _test_exec_factory=factory())
+
+
+def test_R5_the_capture_halts_on_any_change_after_capture(tmp_path):
+    cap = _fn("_Capture")()
+    a, b, gone, later = (tmp_path / n for n in ("a.json", "b.json", "gone.json", "later.json"))
+    a.write_text('{"x": 1}', encoding="utf-8")
+    b.write_text('{"y": 2}', encoding="utf-8")
+    gone.write_text("{}", encoding="utf-8")
+    assert cap.parse(a) == {"x": 1} and cap.sha(a) == sha(a) and cap.parse(b) == {"y": 2} and cap.read(gone)
+    assert cap.is_file(later) is False
+    assert cap.changed() == [], "nothing moved"
+    a.write_text('{"x": 2}', encoding="utf-8")
+    assert cap.parse(a) == {"x": 1}, "the capture keeps the first bytes (one read per file)"
+    gone.unlink()
+    later.write_text("{}", encoding="utf-8")
+    moved = cap.changed()
+    assert str(a) in moved and str(gone) in moved and any(str(later) in m for m in moved) and str(b) not in moved
+    assert {e["path"] for e in cap.entries()} == {str(a), str(b), str(gone)}, "only what was read is captured"
+
+
+# --- round 4b (coordinator, ruling c33b0e84/R4.1 at predecessor-chain acceptance), through the driver
+def _ii_chain_setup(tmp_path):
+    """Config a (screens a, b) runs clean with REAL contained diagnosis children: its eligible item ii is a verified
+    import-invalid done item; the report is accepted (T == 0)."""
+    from test_cr_calibrate_p2 import GENUINE, GENUINE_ITEM, RUNTIME_TAIL, cr_factory, genuine_items, runner_spy
+    hx = {f"j{i:02d}": f"{i:02d}" + "e" * 30 for i in range(24)}
+    its = genuine_items(special={"j05": dict(GENUINE_ITEM)})
+    for it in its:
+        it["job_id"] = hx[it["job_id"]]
+    root, _ = toy(tmp_path, items=its, module_src=GENUINE + RUNTIME_TAIL, completion=False, screens=("a", "b"))
+    ii = hx["j05"]
+    rep = run(root, tmp_path, "s1_x/a", _test_exec_factory=cr_factory({ii: {}}, []), _test_diag_runner=runner_spy([]))
+    st = read(sroot(tmp_path) / "batch_000_state.json")
+    assert rep["stop"] is None and st["results"][ii]["driver_disposition"] == "import-invalid-candidate", rep["stop"]
+    assert rep["accounting_v2"]["import_invalid"] == 1 and rep["final_label"][ii] is None
+    _acceptance(tmp_path, "s1_x/a", "accepted_clean")
+    return root, ii
+
+
+def _touch(p):
+    p.write_bytes(p.read_bytes() + b" ")
+
+
+def _raw_label(tmp_path, ii):
+    def fn(st):
+        st["results"][ii]["guard_status"] = "error:other"
+    _forge_000(tmp_path, fn)
+
+
+DRIVER_II_BAD = [
+    ("control_removed", lambda t, ii: (sroot(t) / "jobs" / ii / "dg" / "control.json").unlink()),
+    ("control_tampered", lambda t, ii: _touch(sroot(t) / "jobs" / ii / "dg" / "control.json")),
+    ("mutated_tampered", lambda t, ii: _touch(sroot(t) / "jobs" / ii / "dg" / "mutated.json")),
+    ("binding_hash", lambda t, ii: _touch(sroot(t) / "jobs" / ii / "dg" / "disposition.json")),
+    ("disposition_removed", lambda t, ii: (sroot(t) / "jobs" / ii / "dg" / "disposition.json").unlink()),
+    ("diagnosis_halt_present", lambda t, ii: (sroot(t) / "jobs" / ii / "dg" / "diagnosis_halt.json").write_text(
+        "{}", encoding="utf-8")),
+    ("raw_label", _raw_label),
+]
+
+
+def test_R4b_driver_passes_a_chain_with_a_verified_import_invalid_done_item(tmp_path):
+    root, ii = _ii_chain_setup(tmp_path)
+    assert run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())["stop"] is None
+
+
+@pytest.mark.parametrize("case,tamper", DRIVER_II_BAD, ids=[c[0] for c in DRIVER_II_BAD])
+def test_R4b_driver_refuses_a_chain_whose_import_invalid_item_lineage_is_broken(tmp_path, case, tamper):
+    root, ii = _ii_chain_setup(tmp_path)
+    tamper(tmp_path, ii)
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*import-invalid"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory(calls=calls))
+    assert calls == [], "nothing of config b ran"
+
+
+def test_R4b_driver_refuses_an_import_invalid_item_that_is_not_an_eligible_id_of_the_plan(tmp_path, monkeypatch):
+    """Eligibility is the PLAN's (pinned, so it cannot be edited on disk without a pin refusal): here the driver's
+    chain facts are handed a plan entry without ii's eligibility, and the chain must refuse."""
+    root, ii = _ii_chain_setup(tmp_path)
+    real = _drv()._chain_facts
+
+    def facts(*a, **k):
+        f = real(*a, **k)
+        entry = next(e for e in json.loads((tmp_path / "plan.json").read_text(encoding="utf-8"))["configs"]
+                     if e["config"] == "s1_x/a")
+        assert f["current"].get("eligible") == entry["eligible"] and ii in entry["eligible"], \
+            "the driver passes exactly the plan entry's eligible ids"
+        f["current"]["eligible"] = [j for j in f["current"]["eligible"] if j != ii]
+        return f
+    monkeypatch.setattr(_drv(), "_chain_facts", facts)
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*import-invalid"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+
+
+def test_R4b_the_chain_lineage_facts_come_from_the_same_single_capture(tmp_path, monkeypatch):
+    """R5 discipline: the first read of ii's control record returns forged bytes, later reads the genuine ones; the
+    chain must see the forged bytes' hash (one read), so it refuses."""
+    root, ii = _ii_chain_setup(tmp_path)
+    p = (sroot(tmp_path) / "jobs" / ii / "dg" / "control.json").resolve()
+    good = p.read_bytes()
+    real = Path.read_bytes
+    n = []
+
+    def read_bytes(self):
+        if Path(self).resolve() == p:
+            n.append(1)
+            return good + b" " if len(n) == 1 else good
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*import-invalid"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+    assert len(n) == 1, f"the control record was read {len(n)} times"
+
+
+def test_R4b_the_chain_and_its_lineage_facts_share_one_capture(tmp_path, monkeypatch):
+    """One capture for the chain AND the import-invalid lineage: inside _chain_facts the batch state (which both
+    read) is read exactly once, and the positive chain still passes."""
+    root, ii = _ii_chain_setup(tmp_path)
+    p = (sroot(tmp_path) / "batch_000_state.json").resolve()
+    real_rb, real_cf = Path.read_bytes, _drv()._chain_facts
+    inside, n = [], []
+
+    def read_bytes(self):
+        if inside and Path(self).resolve() == p:
+            n.append(1)
+        return real_rb(self)
+
+    def chain_facts(*a, **k):
+        inside.append(1)
+        try:
+            return real_cf(*a, **k)
+        finally:
+            inside.clear()
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(_drv(), "_chain_facts", chain_facts)
+    assert run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())["stop"] is None
+    assert len(n) == 1, f"batch_000_state.json was read {len(n)} times inside _chain_facts"
