@@ -224,6 +224,11 @@ def _sorted_batches(states: dict) -> list:
     return sorted(states)
 
 
+def _list_or_none(v):
+    """A copy of a list, [] for an absent value (None), None (refused by the caller's check) for anything else."""
+    return list(v) if isinstance(v, list) else [] if v is None else None
+
+
 def pending_after(sample: list, states: dict) -> list:
     """D2: the plan's sample order minus every id with an attempt record in any of ``states``."""
     att = set()
@@ -271,13 +276,16 @@ def admit(ev: dict) -> dict:
     job_rec = ev.get("job") if isinstance(ev.get("job"), dict) else {}
     job, attempt = _identity(ev)
     cfg = ev.get("config_id")
-    sample = list(ev.get("sample") or [])
-    earlier_admitted = list(ev.get("earlier_admitted") or [])
-    order = _sorted_batches(states)
+    # round 11 (findings 1-2): malformed inputs are refused by A1 / A7, never raised here (absent means empty)
+    sample = _list_or_none(ev.get("sample"))
+    earlier_admitted = _list_or_none(ev.get("earlier_admitted"))
+    order = _sorted_batches(states) if all(isinstance(b, str) for b in states) else None
     pend = None
 
     def a1():
         nonlocal pend
+        _need(sample is not None, "the sample is not a list of job ids")
+        _need(order is not None, "the batch state ids are not strings")
         _need(st is not None, "no batch state")
         _need(BATCH_ID.fullmatch(str(bid)) is not None, f"batch id {bid!r}")
         _need(st.get("stopped") is True, "the batch did not stop")
@@ -413,6 +421,8 @@ def admit(ev: dict) -> dict:
         _need(ev.get("pin_problems") == [], f"plan pins: {ev.get('pin_problems')}")
 
     def a7():
+        _need(earlier_admitted is not None, "the earlier admissions are not a list of job ids")
+        _need(order is not None, "the batch state ids are not strings")
         for b in order:
             s = states[b]
             for j, r in (s.get("results") or {}).items():
@@ -507,9 +517,7 @@ def event_ledger(sources) -> dict:
             if key is None or (isinstance(key, list) and any(k is None for k in key)):
                 keyless += 1                  # diagnostic, non-authoritative
             uncertain = uncertain or f"{src}: missing or invalid event identity ({why}): the count is uncertain"
-            if src == "adjudication":
-                forks.setdefault((s.get("config_id"), s.get("batch_id")), []).append(None)
-            continue
+            continue                          # round 11 (finding 5): its unvalidated ids are never hashed (no fork)
         t = tuple(key)
         if src == "adjudication":
             forks.setdefault((key[0], key[1]), []).append(t)
@@ -840,7 +848,9 @@ def import_invalid_problems(job, res, facts, *, eligible, plan_sha256, probe_sha
             out.append("the disposition is not this job's NONKILL import-invalid candidate")
         if d.get("policy_version") not in (POLICY_VERSION, LEGACY_POLICY_VERSION):
             out.append(f"the disposition's policy {d.get('policy_version')!r} is not a reviewed policy/1 or policy/2")
-        if d.get("canonical") != {"label": "error", "guard_status": "error:collection", "raw_unchanged": True}:
+        # round 11 (finding 3): type-exact (canonical JSON), so raw_unchanged 1 is not True
+        if not _same(d.get("canonical"), {"label": "error", "guard_status": "error:collection",
+                                          "raw_unchanged": True}):
             out.append("the disposition does not keep the canonical label")
         if (d.get("plan") or {}).get("sha256") != plan_sha256 or not HEX64.fullmatch(str(plan_sha256)):
             out.append("the diagnosis is bound to another plan")

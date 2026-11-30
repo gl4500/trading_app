@@ -4253,3 +4253,127 @@ def test_R10_more_than_256_earlier_admissions_are_compared_by_value():
     ev["earlier_admitted"] = list(sample[:n - 2])
     ev["quarantine"] = list(sample[:n - 2]) + [job]
     assert _why(ev, "A7") == f"earlier batch {n - 2:03d} is not an admitted timeout"
+
+
+# ====================================================================== round 11 (module findings 1-5, RED first)
+# TA-s1-tp-module-findings-20261130 and the deferred pair TA-s1-tp-r10-D1 (Codex ruling on 9541596): the module's
+# never-raise / exact-value contracts on malformed-but-strict-JSON (and driver-built) inputs.
+@pytest.mark.parametrize("value", [5, 1.5, True, "abc", {"x": 1}, 0, False])
+def test_R11_F1_a_sample_that_is_not_a_list_is_refused_never_raised(value):
+    """Finding 1: admit's sample must be a list (absent is empty); anything else is a structured A1 refusal."""
+    ev = evidence()
+    ev["sample"] = value
+    for conv in (copy.deepcopy, _rt):
+        rec = _fn("admit")(conv(ev))
+        assert rec["result"] == "refused" and "A1" in failed(rec), rec["checks"]
+        assert rec["checks"]["A1"]["why"] == "the sample is not a list of job ids"
+        assert rec["disposition"] is None and rec["terminal"] is False
+
+
+@pytest.mark.parametrize("value", [5, 1.5, True, "abc", {"x": 1}, 0, False])
+def test_R11_F1_earlier_admissions_that_are_not_a_list_are_refused_never_raised(value):
+    ev = _cont_evidence()
+    ev["earlier_admitted"] = value
+    for conv in (copy.deepcopy, _rt):
+        rec = _fn("admit")(conv(ev))
+        assert rec["result"] == "refused" and "A7" in failed(rec), rec["checks"]
+        assert rec["checks"]["A7"]["why"] == "the earlier admissions are not a list of job ids"
+
+
+def test_R11_F1_absent_sample_and_earlier_admissions_keep_their_meaning():
+    ev = evidence()
+    ev.pop("earlier_admitted", None)
+    assert _fn("admit")(ev)["result"] == "admitted", "no earlier admission is an empty list"
+    ev = _cont_evidence()
+    ev["earlier_admitted"] = None
+    assert failed(_fn("admit")(ev)) == {"A7"}, "absent earlier admissions on a continuation: refused on A7"
+    ev = evidence()
+    ev["sample"] = None
+    rec = _fn("admit")(ev)
+    assert rec["result"] == "refused" and "A1" in failed(rec)
+
+
+@pytest.mark.parametrize("extra", [{1: {}}, {None: {}}, {("0", "0", "1"): {}}, {1.5: {}}])
+def test_R11_F2_batch_state_ids_that_are_not_strings_are_refused_never_raised(extra):
+    """Finding 2: mixed / non-string state ids (a driver-built map) refuse on A1 instead of raising in sorted()."""
+    ev = evidence()
+    ev["states"].update(extra)
+    rec = _fn("admit")(ev)
+    assert rec["result"] == "refused" and "A1" in failed(rec), rec["checks"]
+    assert rec["checks"]["A1"]["why"] == "the batch state ids are not strings"
+    assert rec["terminal"] is False
+
+
+@pytest.mark.parametrize("field,value", [("raw_unchanged", 1), ("raw_unchanged", 1.0), ("label", "error "),
+                                         ("guard_status", ["error:collection"])])
+def test_R11_F3_the_canonical_label_record_is_compared_type_exactly(field, value):
+    """Finding 3: the disposition's canonical record must be EXACTLY {label error, guard_status error:collection,
+    raw_unchanged True}; 1 is not True."""
+    for conv in (copy.deepcopy, _rt):
+        res, facts = _ii()
+        facts["disposition"]["canonical"][field] = value
+        bad = _iip(conv(res), conv(facts))
+        assert "the disposition does not keep the canonical label" in bad, bad
+
+
+def test_R11_F3_the_exact_canonical_record_still_passes_literal_and_parsed():
+    res, facts = _ii()
+    assert _iip(res, facts) == [] and _iip(_rt(res), _rt(facts)) == []
+
+
+MALFORMED_IDS = [[], {}, ["s1_a"], {"x": 1}, [[]], 5, 1.5, True, None, "", "s1 a"]
+
+
+@pytest.mark.parametrize("cfg_id", MALFORMED_IDS, ids=[repr(v) for v in MALFORMED_IDS])
+@pytest.mark.parametrize("key", [None, ["s1_a", "000", None, None], [[], "000", "1" * 32, "2" * 32]],
+                         ids=["keyless", "partial", "invalid"])
+def test_R11_F5_a_keyless_or_invalid_adjudication_with_any_id_is_uncertain_never_raises(cfg_id, key):
+    """Finding 5 / TA-s1-tp-r10-D1: an adjudication source without a valid key is UNCERTAIN whatever its
+    config_id / batch_id (never hashed, never raised); the keyless diagnostic counts only missing identities."""
+    for where in ("config_id", "batch_id"):
+        src = {"source": "adjudication", "key": copy.deepcopy(key), "disposition": "refused", "config_id": "s1_a",
+               "batch_id": "000"}
+        src[where] = copy.deepcopy(cfg_id)
+        for conv in (copy.deepcopy, _rt):
+            led = _fn("event_ledger")(conv([src]))
+            assert led["uncertain"] is not None and led["events"] == [] and led["admitted_by_config"] == {}, led
+            assert led["keyless"] == (0 if key and None not in key else 1) and led["used"] == led["keyless"]
+            assert _fn("within_bounds")(led, "s1_a") is False and _fn("within_bounds")(led, CFG) is False
+
+
+def test_R11_F5_valid_sources_around_a_malformed_adjudication_are_still_counted():
+    bad = {"source": "adjudication", "key": None, "disposition": "refused", "config_id": [], "batch_id": {}}
+    a = _src("adjudication", ["s1_a", "000", "1" * 32, "2" * 32], "admitted")
+    b = _src("adjudication", ["s1_a", "001", "3" * 32, "4" * 32], "admitted")
+    for conv in (copy.deepcopy, _rt):
+        led = _fn("event_ledger")(conv([a, bad, b]))
+        assert led["uncertain"].startswith("adjudication: missing or invalid event identity"), led
+        assert led["events"] == [a["key"], b["key"]] and led["admitted_by_config"] == {"s1_a": 2}
+        assert led["keyless"] == 1 and led["used"] == 3
+        dup = _fn("event_ledger")(conv([a, dict(a), bad]))
+        assert dup["uncertain"] is not None and dup["events"] == [a["key"]] and dup["used"] == 2
+        fork = _fn("event_ledger")(conv([a, _src("adjudication", ["s1_a", "000", "5" * 32, "6" * 32], "refused"),
+                                         bad]))
+        assert fork["uncertain"] is not None and len(fork["events"]) == 2, fork
+        clash = _fn("event_ledger")(conv([a, _src("interrupted", a["key"], "interrupted"), bad]))
+        assert clash["uncertain"].startswith("event ['s1_a', '000',"), clash
+    ok = _fn("event_ledger")([a, b])
+    assert ok["uncertain"] is None and ok["used"] == 2 and ok["admitted_by_config"] == {"s1_a": 2}
+
+
+@settings(derandomize=True, database=None, max_examples=200, suppress_health_check=[HealthCheck.too_slow])
+@given(st.sampled_from([k for k, _ in SOURCE_KINDS]),
+       st.recursive(st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False) | st.text(max_size=4),
+                    lambda c: st.lists(c, max_size=3) | st.dictionaries(st.text(max_size=3), c, max_size=2),
+                    max_leaves=5),
+       st.recursive(st.none() | st.booleans() | st.integers() | st.text(max_size=4),
+                    lambda c: st.lists(c, max_size=3) | st.dictionaries(st.text(max_size=3), c, max_size=2),
+                    max_leaves=5),
+       st.sampled_from([None, ["s1_a", "000", None, None], ["s1_a", "0", "1" * 32, "2" * 32], "x", 5]))
+def test_R11_F5_generated_malformed_ids_never_raise_and_never_give_capacity(kind, cfg_id, batch_id, key):
+    src = {"source": kind, "key": key, "disposition": "d", "count": 1, "config_id": cfg_id, "batch_id": batch_id}
+    good = _src("adjudication", GOOD_KEY, "admitted")
+    for srcs in ([src], [good, src], [src, good]):
+        led = _fn("event_ledger")(copy.deepcopy(srcs))
+        assert led["uncertain"] is not None and _fn("within_bounds")(led, "s1_a") is False
+        assert led["events"] == ([list(GOOD_KEY)] if good in srcs else [])

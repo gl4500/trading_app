@@ -2146,6 +2146,11 @@ def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
                 if acc["T"] > 0 else "no timeout: the timing summary is not censored")
     except Exception as exc:                  # noqa: BLE001
         rep["accounting_v2"] = {"error": f"{type(exc).__name__}: {exc}"}
+        # round 11 (finding 4): an unaccounted session is never clean - a recorded stop (the CLI exits non-zero)
+        if rep.get("stop") is None:
+            rep["stop"] = {"kind": "accounting_error", "detail": f"accounting_v2 failed: {type(exc).__name__}: {exc}"}
+        else:
+            rep["stop"]["accounting_error"] = f"{type(exc).__name__}: {exc}"
 
 
 _UNSET = object()

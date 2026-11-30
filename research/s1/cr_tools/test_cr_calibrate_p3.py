@@ -2346,3 +2346,64 @@ def test_R8a_the_invalidated_membership_never_falls_back_to_an_empty_set(tmp_pat
     assert rec["jobs"] == IDS and rec["membership"].startswith("unknown") and rec["raw_labels"] == {}
     assert str(rec["state_sha256"]).startswith("unreadable"), "the missing evidence is recorded"
     assert _fn("_uncredited_ids")(rep) == set(IDS)
+
+
+# ===================================================================== round 11 (module findings 4 and 5, connected)
+def test_R11_F4_an_accounting_failure_is_a_recorded_stop_never_a_clean_session(tmp_path, monkeypatch):
+    """Finding 4: when the module's accounting raises, the report is still written WITH a stop (accounting_error),
+    so the session is never reported clean (the CLI exits non-zero on any stop) and no clean acceptance follows."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+
+    def broken(*a, **k):
+        raise RuntimeError("synthetic accounting failure")
+    monkeypatch.setattr(_tp(), "accounting", broken)
+    rep = run(root, tmp_path, _test_exec_factory=factory())
+    assert rep["stop"] == {"kind": "accounting_error",
+                           "detail": "accounting_v2 failed: RuntimeError: synthetic accounting failure"}, rep["stop"]
+    assert rep["accounting_v2"] == {"error": "RuntimeError: synthetic accounting failure"}
+    disk = read(tmp_path / "work/s1_x__a/report_session-000.json")
+    assert disk["stop"] == rep["stop"] and disk["accounting_v2"] == rep["accounting_v2"]
+    assert disk["screening_end"] == {"kind": "complete"}, "the screening outcome itself is kept"
+
+
+def test_R11_F4_an_accounting_failure_after_another_stop_keeps_the_first_stop(tmp_path, monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    monkeypatch.setattr(_tp(), "accounting", lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
+    rep = run(root, tmp_path, go=None, _test_exec_factory=tfactory([IDS[5]]))
+    assert rep["stop"]["kind"] == "timeout" and rep["stop"]["accounting_error"] == "ValueError: x", rep["stop"]
+
+
+def test_R11_F4_the_cli_exits_non_zero_on_an_accounting_stop(tmp_path, monkeypatch):
+    drv = _drv()
+    monkeypatch.setattr(drv, "load_harness", lambda src, *, fresh, **kw: None)
+    monkeypatch.setattr(drv, "session", lambda s, w, c, **kw: {"stop": {"kind": "accounting_error", "detail": "x"},
+                                                               "config_root": "R"})
+    assert drv.main(["session", "--src-root", str(tmp_path), "--work-root", str(tmp_path / "w"), "--config",
+                     "s1_x/a"]) == 1
+
+
+@pytest.mark.parametrize("cfg_id", [[], {"x": 1}, [[]], ["s1_zz"]], ids=["list", "record", "nested", "one_item"])
+def test_R11_F5_a_malformed_adjudication_on_disk_halts_with_the_refusal_recorded(tmp_path, cfg_id):
+    """Finding 5 / TA-s1-tp-r10-D1, connected (no stub ledger): another config root holds a KEYLESS adjudication
+    whose config_id is not an identifier (ledger_from_disk copies it into the source and calls event_ledger outside
+    its read-error try). The ledger must be UNCERTAIN, never an exception: the timeout is adjudicated and REFUSED
+    on A8 with the reason written, nothing is resolved, no continuation is written and no disposition credited."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    other = tmp_path / "work" / "s1_zz" / "session-000" / "adjudication"
+    other.mkdir(parents=True)
+    (other / "timeout_000.json").write_text(json.dumps({"result": "refused", "event_key": None, "config_id": cfg_id,
+                                                        "batch_id": "000"}), encoding="utf-8")
+    led = _fn("ledger_from_disk")(tmp_path / "work", exclude=None)
+    assert led["uncertain"] is not None and _tp().within_bounds(led, "s1_x/a") is False, led
+    calls = []
+    rep = run(root, tmp_path, _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    assert rep["stop"]["kind"] == "timeout", rep["stop"]
+    a = adj(tmp_path, "000")
+    assert a["result"] == "refused" and {k for k, v in a["checks"].items() if not v["ok"]} == {"A8"}, a["checks"]
+    assert a["checks"]["A8"]["why"].startswith("event count uncertain: adjudication: missing or invalid event "
+                                               "identity"), a["checks"]["A8"]
+    assert rep["stop"]["adjudication_sha256"] == sha(sroot(tmp_path) / "adjudication" / "timeout_000.json")
+    assert not (sroot(tmp_path) / "batch_000_resolution.json").exists()
+    assert not (tmp_path / "work/s1_x__a/batch_001.json").exists()
+    assert rep["continuations"] == [] and rep["dispositions"] == {}
+    assert screen_calls(calls) == IDS[:6], "no further screening work after the refusal"
