@@ -35,6 +35,7 @@ table in the same change that adds or retires a test module.
 | `main.py` endpoints | `test_main_endpoints.py` | ✅ covered |
 | security surface (headers, CORS, SQL, secrets) | `test_security.py` | ✅ covered |
 | `scripts/hooks/pre-commit` step 2 (secret patterns) | `test_pre_commit_hook.py` | ✅ covered (skips without git + bash) |
+| `logging_setup.py` log dir (`TRADING_APP_LOG_DIR`) + `tests/__init__.py` test-session override | `test_log_dir_override.py` | ✅ covered |
 | `data/regime_detector.py` | `test_regime_detector.py` | ✅ covered |
 | `trading/portfolio.py` (Kelly sizing) | `test_portfolio.py::TestKellyFraction` | ✅ covered |
 | `trading/portfolio.py` (Bayesian confidence) | `test_portfolio.py::TestBayesianConfidence` | ✅ covered |

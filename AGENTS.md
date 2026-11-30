@@ -163,6 +163,7 @@ backend/
 - **No live API calls** — mock `anthropic`, `openai`, `alpaca`, `yfinance`, `httpx`
 - **No real DB writes** — use `tempfile.mkstemp()` for database tests
 - **No real file I/O** — mock `learning.json`, `agent_picks.json`, `scan_cache.json`
+- **No writes to the live `backend/logs`** — `tests/__init__.py` sets `TRADING_APP_LOG_DIR` to a per-run temp dir before any test module loads; `logging_setup.resolve_log_dir()` honors it (unset → `backend/logs`). Don't hardcode a log path elsewhere
 - Shared fixtures live in `tests/conftest.py` — don't duplicate setup across files
 - One test file per module: `agents/foo.py` → `tests/test_foo.py`
 

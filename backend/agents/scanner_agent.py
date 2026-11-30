@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from database import save_token_log, get_daily_token_total
+from logging_setup import resolve_log_dir
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +45,7 @@ _CACHE_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "scan_cache.
 # offline Claude-vs-Ollama overlap analysis + per-scanner value attribution
 # (link each recommendation to subsequent trades). One line per scanner
 # call. Created lazily on first write.
-_SCANNER_RECS_LOG = os.path.join(
-    os.path.dirname(__file__), "..", "logs", "scanner_recs.jsonl",
-)
+_SCANNER_RECS_LOG = os.path.join(resolve_log_dir(), "scanner_recs.jsonl")  # TRADING_APP_LOG_DIR or backend/logs
 
 
 def _append_scanner_recs_log(
@@ -55,7 +54,7 @@ def _append_scanner_recs_log(
     candidates: List[Dict],
     recommendations: List[Dict],
 ) -> None:
-    """Append one JSONL row to backend/logs/scanner_recs.jsonl.
+    """Append one JSONL row to <log dir>/scanner_recs.jsonl (see logging_setup.resolve_log_dir).
 
     scanner             — "Claude" | "Ollama" | "OpenAI" | "Gemini"
     model               — exact model id used (claude-opus-4-6, llama3.1:8b, etc)
