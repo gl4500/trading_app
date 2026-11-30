@@ -1701,8 +1701,9 @@ def test_R5_the_adjudication_names_exactly_the_captured_evidence(tmp_path):
     a = adj(tmp_path, "000")
     cap = {Path(e["path"]).resolve(): e["sha256"] for e in _need(a, "captured")["captured"]}
     jd = s / "jobs" / IDS[5]
+    # fix round 5 (R6): the session clock record session.json is captured evidence too
     want = {s / "batch_000_state.json", root / "research/s1/s1_evidence/a3/t15c_prep_hashes.txt",
-            tmp_path / "plan.json"} | {jd / n for n in ("guard.json", "classification.json", "policy_result.json",
+            tmp_path / "plan.json", s / "session.json"} | {jd / n for n in ("guard.json", "classification.json", "policy_result.json",
                                                          "cr_exec_run.json", "session.sqlite")}
     assert {p.resolve() for p in want} == set(cap), sorted(str(p) for p in cap)
     for p, h in cap.items():
@@ -1879,3 +1880,289 @@ def test_R4b_the_chain_and_its_lineage_facts_share_one_capture(tmp_path, monkeyp
     monkeypatch.setattr(_drv(), "_chain_facts", chain_facts)
     assert run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())["stop"] is None
     assert len(n) == 1, f"batch_000_state.json was read {len(n)} times inside _chain_facts"
+
+
+# ===================================================================================== fix round 5 (Codex c5b5ca7)
+# --- review R6: the shared session clock's identity (session.json) is decision-critical evidence
+def _ticking(start=1000.0, step=1.0):
+    t = [start]
+
+    def clock():
+        t[0] += step
+        return t[0]
+    return clock
+
+
+def _session_json(tmp_path, cfg="s1_x__a"):
+    return sroot(tmp_path, cfg) / "session.json"
+
+
+def _shift_start(tmp_path, delta):
+    """Rewrite ONLY session.json: the same record with ``started`` moved by ``delta`` (finite, still before now)."""
+    p = _session_json(tmp_path)
+    rec = json.loads(p.read_text(encoding="utf-8"))
+    rec["started"] = rec["started"] + delta
+    p.write_text(json.dumps(rec), encoding="utf-8")
+    return sha(p)
+
+
+@pytest.mark.parametrize("delta", [3.0, -50.0], ids=["later_start_budget_reset", "earlier_start"])
+@pytest.mark.parametrize("when", ["after_time_precheck", "during_adjudication", "before_continuation"])
+def test_R6_session_json_changed_mid_session_halts_with_no_resolution_and_no_next_batch(tmp_path, monkeypatch,
+                                                                                         when, delta):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    seen = {}
+    drv = _drv()
+    if when == "after_time_precheck":
+        real = drv._remaining
+
+        def hook(*a, **k):
+            out = real(*a, **k)
+            seen.setdefault("after", _shift_start(tmp_path, delta))
+            return out
+        monkeypatch.setattr(drv, "_remaining", hook)
+    elif when == "during_adjudication":
+        real = drv.tp.admit
+
+        def hook(*a, **k):
+            seen.setdefault("after", _shift_start(tmp_path, delta))
+            return real(*a, **k)
+        monkeypatch.setattr(drv.tp, "admit", hook)
+    else:
+        real = drv._continuation_manifest
+
+        def hook(*a, **k):
+            seen.setdefault("after", _shift_start(tmp_path, delta))
+            return real(*a, **k)
+        monkeypatch.setattr(drv, "_continuation_manifest", hook)
+    calls = []
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    assert seen, "the session clock record was changed"
+    s = sroot(tmp_path)
+    assert rep["stop"] is not None and "session" in rep["stop"]["detail"] and "clock" in rep["stop"]["detail"], \
+        rep["stop"]
+    assert not (s / "batch_001_state.json").exists() and screen_calls(calls) == IDS[:6], "no next batch ran"
+    if when != "before_continuation":
+        assert not (s / "batch_000_resolution.json").exists(), "no resolution"
+        assert not (tmp_path / "work/s1_x__a/batch_001.json").exists()
+    if when == "after_time_precheck":
+        assert not (s / "adjudication" / "timeout_000.json").exists(), "a moved clock is not even adjudicated"
+    assert sha(_session_json(tmp_path)) == seen["after"], "the clock record is never reset or rewritten"
+
+
+def test_R6_a_later_start_record_present_before_capture_conflicts_with_batch_000s_original_start(tmp_path,
+                                                                                                 monkeypatch):
+    """session.json is replaced by a LATER (finite) start right after the harness first wrote it - before the
+    driver ever observed it. Batch 000's state keeps the original session_started: the conflict halts, and no
+    continuation can read the later start."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    real = cr_coord._session_start
+    seen = []
+
+    def start(work_root, clock):
+        out = real(work_root, clock)
+        if not seen and Path(work_root).name == "session-000":
+            p = Path(work_root) / "session.json"
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec["started"] = out + 2.0                        # later, still before now on the ticking clock
+            p.write_text(json.dumps(rec), encoding="utf-8")
+            seen.append(out)
+        return out
+    monkeypatch.setattr(cr_coord, "_session_start", start)
+    calls = []
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    assert seen
+    s = sroot(tmp_path)
+    assert read(s / "batch_000_state.json")["session_started"] == seen[0]
+    assert rep["stop"] is not None, "a conflicting clock record halts"
+    assert not (s / "batch_000_resolution.json").exists() and not (s / "batch_001_state.json").exists()
+    assert screen_calls(calls) == [], "no eligible item starts on a clock record that conflicts with batch 000"
+
+
+def test_R6_the_clock_guard_binds_schema_length_and_start_to_batch_000(tmp_path):
+    g = _fn("_ClockGuard")(tmp_path)
+    st0 = {"session_started": 1000.0}
+    (tmp_path / "batch_000_state.json").write_text(json.dumps(st0), encoding="utf-8")
+    good = {"schema": cr_coord.SCHEMA, "started": 1000.0, "session_length_s": 10800}
+    p = tmp_path / "session.json"
+    for bad in [None, b"{not json", {"schema": cr_coord.SCHEMA, "started": 1000.0},
+                dict(good, schema="x"), dict(good, session_length_s=99999), dict(good, session_length_s=True),
+                dict(good, started=1005.0), dict(good, started=None), dict(good, started="1000.0"),
+                dict(good, extra=1)]:
+        if bad is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(bad if isinstance(bad, bytes) else json.dumps(bad).encode("utf-8"))
+        assert g.check(), bad
+        assert g.origin is None, "a bad record is never adopted as the original"
+    p.write_text(json.dumps(good), encoding="utf-8")
+    raw = p.read_bytes()
+    assert g.check() == [] and g.origin == raw and g.started == 1000.0
+    p.write_text(json.dumps(good, indent=1), encoding="utf-8")              # same values, other bytes
+    assert g.check(), "the identity is the original bytes, not just a valid-looking record"
+    p.write_bytes(raw)
+    assert g.check() == [] and g.check(run_started=[1000.0]) == [] and g.check(run_started=[999.0])
+    p.write_text(json.dumps(dict(good, started=float("nan")), allow_nan=True), encoding="utf-8")
+    assert g.check()
+
+
+@pytest.mark.parametrize("when", ["during_last_screening_item", "after_screening_before_completion"])
+def test_R6_a_changed_clock_before_completion_runs_no_completion(short_tmp, monkeypatch, when):
+    root, _ = toy(short_tmp, items=items(), completion=True)
+    calls = []
+
+    def on_call(kind, job):
+        if when == "during_last_screening_item" and kind == "screen" and job == IDS[23]:
+            _shift_start(short_tmp, 1.0)
+    if when == "after_screening_before_completion":          # after the post-batch check: only the pre-completion
+        real = _drv()._merged                                 # check can see it
+
+        def merged(*a, **k):
+            _shift_start(short_tmp, 1.0)
+            return real(*a, **k)
+        monkeypatch.setattr(_drv(), "_merged", merged)
+    rep = run(root, short_tmp, clock=_ticking(),
+              _test_exec_factory=factory(screen={IDS[3]: CLEAN_SURV}, calls=calls, on_call=on_call))
+    assert [c for c in calls if c[0] != "screen"] == [], "no completion attempt starts on a changed clock"
+    assert rep["stop"] is not None and "clock" in rep["stop"]["detail"], rep["stop"]
+    assert rep["final_label"][IDS[3]] is None
+
+
+def test_R6_the_report_records_the_original_session_clock(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]]))
+    assert rep["stop"] is None, rep["stop"]
+    sc = _need(rep, "session_clock")["session_clock"]
+    p = _session_json(tmp_path)
+    assert sc["sha256"] == sha(p) and sc["started"] == read(p)["started"] == read(
+        sroot(tmp_path) / "batch_001_state.json")["session_started"]
+    a = adj(tmp_path, "000")
+    assert str(p.resolve()) in {str(Path(e["path"]).resolve()) for e in a["captured"]}, "the clock is captured"
+
+
+# --- ruling: a chain's diagnoses bind the CURRENT plan-pinned probe only when the report's probe is that probe
+def test_R6r_an_earlier_report_claiming_another_probe_is_refused(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
+    rp = tmp_path / "work/s1_x__a/report_session-000.json"
+    rep = read(rp)
+    rep["probe_sha256"] = "0" * 64
+    _rewrite(rp, rep)
+    _acceptance(tmp_path, "s1_x/a", "accepted_clean")
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*probe"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+
+
+# --- review R7: an isolating driver regression for the eligible-source selection (DN3)
+def _r7_setup(tmp_path, target):
+    """Config a (screens a, b; 2 runtime-stratum items j22 / j23 - sampled, NOT eligible) runs with REAL contained
+    diagnosis children: j05 ends as a verified import-invalid item. Its whole lineage is then TRANSPLANTED onto
+    ``target`` (a sampled item that ran as a clean kill): disposition (job id, contained paths, recomputed sha),
+    policy_result.json and the state result, with every hash and the report's views re-bound and re-accepted. The
+    one thing that differs between an eligible and an ineligible ``target`` is the plan's eligibility."""
+    import shutil
+    from test_cr_calibrate_p2 import GENUINE, GENUINE_ITEM, RUNTIME_TAIL, cr_factory, genuine_items, runner_spy
+    hx = {f"j{i:02d}": f"{i:02d}" + "e" * 30 for i in range(24)}
+    its = genuine_items(special={"j05": dict(GENUINE_ITEM)}, runtime=2)
+    for it in its:
+        it["job_id"] = hx[it["job_id"]]
+    root, _ = toy(tmp_path, items=its, module_src=GENUINE + RUNTIME_TAIL, completion=False, screens=("a", "b"))
+    entry = next(e for e in read(tmp_path / "plan.json")["configs"] if e["config"] == "s1_x/a")
+    src, dst = hx["j05"], hx[target]
+    assert dst in entry["calibration_batch"] and src in entry["eligible"]
+    assert set(entry["eligible"]) < set(entry["calibration_batch"]), "a proper eligible subset"
+    rep = run(root, tmp_path, "s1_x/a", _test_exec_factory=cr_factory({src: {}}, []),
+              _test_diag_runner=runner_spy([]))
+    assert rep["stop"] is None, rep["stop"]
+    s = sroot(tmp_path)
+    sd, dd = s / "jobs" / src, s / "jobs" / dst
+    shutil.copytree(sd / "dg", dd / "dg")
+    disp = read(dd / "dg" / "disposition.json")
+
+    def moved(p):
+        return str(dd / "dg" / Path(p).name)
+    disp["job_id"] = dst
+    disp["spec"]["path"] = moved(disp["spec"]["path"])
+    for k in disp["records"]:
+        disp["records"][k]["path"] = moved(disp["records"][k]["path"])
+    (dd / "dg" / "disposition.json").unlink()
+    _rewrite(dd / "dg" / "disposition.json", disp)
+    dsha = sha(dd / "dg" / "disposition.json")
+    pr = read(sd / "policy_result.json")
+    pr["job_id"] = dst
+    pr["diagnosis"] = dict(pr["diagnosis"], sha256=dsha,
+                           **({"record": str(dd / "dg" / "disposition.json")} if "record" in pr["diagnosis"] else {}))
+    (dd / "policy_result.json").unlink()
+    _rewrite(dd / "policy_result.json", pr)
+
+    def fn(st):
+        res = json.loads(json.dumps(st["results"][src]))
+        res["diagnosis"] = dict(res["diagnosis"], disposition=str(dd / "dg" / "disposition.json"),
+                                disposition_sha256=dsha)
+        st["results"][dst], st["labels"][dst] = res, "error"
+    _forge_000(tmp_path, fn)
+    assert read(tmp_path / "work/s1_x__a/report_session-000.json")["accounting_v2"]["import_invalid"] == 2
+    return root, dst, entry
+
+
+def test_R7_positive_control_the_transplanted_lineage_on_an_eligible_item_passes(tmp_path):
+    root, dst, entry = _r7_setup(tmp_path, "j10")
+    assert dst in entry["eligible"]
+    assert run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())["stop"] is None
+
+
+def test_R7_a_sampled_but_ineligible_import_invalid_item_is_refused_at_progression(tmp_path):
+    root, dst, entry = _r7_setup(tmp_path, "j23")
+    assert dst not in entry["eligible"]
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*import-invalid.*eligible"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+def _reread_window(monkeypatch, nth, delta):
+    """Simulate a change in the window between the driver's pre-call check and the harness's own re-read: on the
+    ``nth`` call of cr_coord._session_start the record is changed just before the harness reads it and restored
+    right after, so the driver's next byte check sees the ORIGINAL bytes - only the start the run persisted differs."""
+    real = cr_coord._session_start
+    n, seen = [0], {}
+
+    def start(work_root, clock):
+        n[0] += 1
+        p = Path(work_root) / "session.json"
+        if n[0] != nth or not p.is_file():
+            return real(work_root, clock)
+        good = p.read_bytes()
+        rec = json.loads(good)
+        rec["started"] = rec["started"] + delta
+        p.write_text(json.dumps(rec), encoding="utf-8")
+        try:
+            out = real(work_root, clock)
+        finally:
+            p.write_bytes(good)
+        seen["used"] = out
+        return out
+    monkeypatch.setattr(cr_coord, "_session_start", start)
+    return seen
+
+
+def test_R6_a_continuation_that_read_another_start_is_caught_by_its_persisted_session_started(tmp_path,
+                                                                                               monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    seen = _reread_window(monkeypatch, 2, 3.0)               # call 2: the continuation batch 001
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]]))
+    st1 = read(sroot(tmp_path) / "batch_001_state.json")
+    assert seen and st1["session_started"] == seen["used"] != read(_session_json(tmp_path))["started"]
+    assert rep["stop"] is not None and rep["stop"]["kind"] == "session_clock", rep["stop"]
+    assert rep["screening_end"] is None, "a batch run on another start is never a complete screening"
+
+
+def test_R6_a_completion_that_read_another_start_is_caught_before_its_credit_counts(short_tmp, monkeypatch):
+    root, _ = toy(short_tmp, items=items(), completion=True)
+    seen = _reread_window(monkeypatch, 2, 3.0)               # call 2: the first completion shard of the survivor
+    calls = []
+    rep = run(root, short_tmp, clock=_ticking(), _test_exec_factory=factory(screen={IDS[3]: CLEAN_SURV},
+                                                                            calls=calls))
+    assert seen, "the completion shard read the changed start"
+    assert rep["stop"] is not None and rep["stop"]["kind"] == "session_clock", rep["stop"]
+    assert rep["stop"].get("job") == IDS[3]

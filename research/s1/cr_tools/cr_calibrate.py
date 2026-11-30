@@ -1214,8 +1214,12 @@ class Diagnoser:
     def remaining(self) -> float:
         """Seconds left; -inf (the fence halts) for an unreadable, non-finite, bool, non-numeric or reversed clock.
         Fix round 3 (coordinator, same weakness as _remaining): float() accepted NaN / numeric strings / bools, and a
-        NaN never compares below the need, so it read as 'enough time'."""
+        NaN never compares below the need, so it read as 'enough time'. Fix round 5 (R6): with the session's
+        clock guard attached (``clock_guard``), the record must also be the original clock identity."""
         try:
+            guard = getattr(self, "clock_guard", None)
+            if guard is not None and guard.check():
+                return float("-inf")
             started = json.loads((self.sroot / "session.json").read_text(encoding="utf-8"))["started"]
             now = self.clock()
         except Exception:                     # noqa: BLE001 - unreadable / raising clock: no admission
@@ -1827,6 +1831,8 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
     diag_box["diag"] = Diagnoser(eligible=entry["eligible"], clock=clock, session_root=sroot, src_root=src_root,
                                  copy_paths=cp, cfg=cfg, pin=pin, plan_summary=plan_sum, probe_sha=probe_sha,
                                  runner=_test_diag_runner, protected=protected["paths"])
+    clock_guard = _ClockGuard(sroot)                   # fix round 5 (R6): the session clock's original identity
+    diag_box["diag"].clock_guard = clock_guard
     rep = {"schema": SCHEMA, "kind": "calibration", "config_id": cfg_id, "src_root": str(src_root),
            "work_root": str(work_root), "config_root": str(croot), "session_root": str(sroot),
            "manifest": harness["manifest"], "src_root_verified": harness["src_root_verified"],
@@ -1839,7 +1845,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
            "identity": {k: identity[k] for k in ("config_id", "module_rel", "test_command_sha256", "cr_toml_sha256")},
            "calibration_batch": cal, "screening": None, "screening_batches": {}, "completions": {}, "stop": None,
            "continuations": [], "dispositions": {}, "screening_end": None, "screening_label": {}, "final_label": {},
-           "accounting_v2": None,
+           "accounting_v2": None, "session_clock": None,
            "path_budget": budget, "host": host, "order": order,
            "policy": POLICY_DOC, "protocol": PROTOCOL,
            "completion_stage": (f"{len(shards)} shards: {[s['name'] for s in shards]}" if shards
@@ -1848,18 +1854,32 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
     ctx = {"src_root": src_root, "work_root": work_root, "croot": croot, "sroot": sroot, "cfg_id": cfg_id,
            "sample": cal, "cp": cp, "identity": identity, "inv": inv, "inv_sha": _sha(inv_p), "go_ref": go_ref,
            "plan_sha": plan_sum["sha256"], "plan_path": Path(plan), "eligible": list(entry["eligible"]),
-           "probe_sha": probe_sha, "clock": clock}
+           "probe_sha": probe_sha, "clock": clock, "clock_guard": clock_guard}
+
+    def clock_stop(where: str, bad: list) -> dict:
+        return {"kind": "session_clock", "detail": f"session clock identity refused {where}: {bad} (the original "
+                                                   f"10800 s parent clock is never reset; no further work)"}
     try:
         (man,) = cr_coord.write_manifests(croot, [cal], _sha(inv_p))
         admitted, n = [], 0
         while True:
+            bid = f"{n:03d}"
+            if n > 0:                                       # fix round 5 (R6): before a continuation batch starts
+                bad = clock_guard.check()
+                if bad:
+                    rep["stop"] = clock_stop(f"before continuation batch {bid}", bad)
+                    break
             try:
                 st = cr_coord.run_manifest(man, inv_p, src_root=src_root, copy_paths=cp, work_root=sroot,
                                            exec_seam=screen_factory(cfg), clock=clock, config=identity, cfg=cfg,
                                            preflight_dir=conf["dir"] / "preflight")
             finally:
                 _screening_views(rep, sroot, entry, diag_box["diag"])
-            bid = f"{n:03d}"
+            bad = clock_guard.check(run_started=[st.get("session_started")])     # R6: the start this batch used
+            if bad:
+                rep["stop"] = clock_stop(f"after batch {bid}", bad)
+                break
+            rep["session_clock"] = clock_guard.view()      # the original clock identity this session ran on
             if not st.get("stopped"):
                 rep["screening_end"] = {"kind": "complete"}
                 break
@@ -1869,7 +1889,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
                 rep["stop"] = {"kind": _kind(reason), "detail": f"{where} stopped: {reason}"}
                 break
             if st.get("pending"):                           # v2 §5: a continuation needs its admission reservation
-                left, need = _remaining(sroot, clock), continuation_reserve_s()
+                left, need = _remaining(sroot, clock, clock_guard), continuation_reserve_s()
                 if left is None or left < need:
                     rep["stop"] = {"kind": "fence", "detail": f"session_budget: a continuation batch needs {need} s "
                                                               f"of the session clock, {left} s left ({reason})"}
@@ -1892,9 +1912,18 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
         survivors = ([j for j in cal if labels.get(j) == "survived"] if shards else []) \
             if rep["stop"] is None else []                 # G7: the ordered, deduplicated survivor union
         for job in survivors:                 # a whole-module selector: the screening label is final (t15c_prep.md)
+            bad = clock_guard.check()                       # fix round 5 (R6): before any completion work
+            if bad:
+                rep["stop"] = dict(clock_stop(f"before the completion of {job}", bad), job=job)
+                break
             rec = cr_coord.run_completion(job, items_by_id, shards, pool_path=pool, src_root=src_root, work_root=sroot,
                                           exec_factory=factory, session_root=sroot, source_sha256=pin, clock=clock)
             rep["completions"][job] = _completion_view(rec, sroot / "completion" / job)
+            bad = clock_guard.check(run_started=_run_starts(sorted((sroot / "completion" / job).glob(
+                "*/batch_*_state.json"))))
+            if bad:                                         # R6: the start every completion shard state used
+                rep["stop"] = dict(clock_stop(f"after the completion of {job}", bad), job=job)
+                break
             stop = _completion_stop(rec)
             if stop:
                 rep["stop"] = dict(stop, job=job)
@@ -2039,11 +2068,93 @@ def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
         rep["accounting_v2"] = {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def _remaining(sroot: Path, clock) -> float | None:
+_UNSET = object()
+CLOCK_KEYS = frozenset({"schema", "started", "session_length_s"})     # cr_coord._session_start's record
+
+
+class _ClockGuard:
+    """Fix round 5 (Codex c5b5ca7 R6): the IDENTITY of the shared session clock record <session root>/session.json
+    (written once by the frozen harness, cr_coord._session_start, which every later run_batch of the session -
+    continuation batches, completion shards - re-reads for its start). A record is valid only if it strict-parses
+    to exactly {schema, started, session_length_s} with the harness schema, this driver's SESSION_LENGTH_S and a
+    finite start EQUAL to batch 000's persisted session_started (the start the harness actually used first). The
+    first valid record seen is the ORIGINAL (its exact bytes); every later check requires those same bytes, and a
+    run's persisted session_started must equal the original start. Absent / malformed / mismatched / non-finite /
+    changed: problems (the caller halts). The driver never writes, resets or repairs the record.
+
+    How the harness's own re-read is covered: the driver checks the record (bytes == original) immediately BEFORE
+    every run_manifest / run_completion call, and immediately AFTER it checks that every batch state the call wrote
+    persisted session_started == the original start (the harness records the start it used). A change in the
+    window between the check and the harness's read is therefore detected right after the call and halts before
+    any resolution, continuation or completion credit; within that one call the harness's own fences apply. This is
+    fail-closed validation under the cooperative one-writer contract, not proof of authenticity."""
+
+    def __init__(self, sroot):
+        self.path = Path(sroot) / "session.json"
+        self.state0 = Path(sroot) / "batch_000_state.json"
+        self.origin, self.started = None, None
+
+    def check(self, raw=None, *, started0=_UNSET, run_started=()) -> list:
+        """Problems of the current (or given ``raw``) clock record; [] when it is the original identity."""
+        try:
+            raw = self.path.read_bytes() if raw is None else raw
+        except OSError as exc:
+            return [f"session clock {self.path} unreadable: {type(exc).__name__}"]
+        try:
+            rec = tp.strict_loads(raw)
+        except tp.StrictJSONError as exc:
+            return [f"session clock {self.path} is not strict JSON: {exc}"]
+        if not isinstance(rec, dict) or set(rec) != CLOCK_KEYS:
+            return [f"session clock {self.path} keys are not exactly {sorted(CLOCK_KEYS)}"]
+        out = []
+        if rec["schema"] != cr_coord.SCHEMA:
+            out.append(f"session clock schema {rec['schema']!r}")
+        if not tp.is_finite(rec["session_length_s"]) or rec["session_length_s"] != SESSION_LENGTH_S:
+            out.append(f"session clock length {rec['session_length_s']!r} is not {SESSION_LENGTH_S}")
+        if not tp.is_finite(rec["started"]):
+            out.append(f"session clock start {rec['started']!r} is not finite")
+        if started0 is _UNSET:
+            try:
+                started0 = tp.read_strict(self.state0).get("session_started")
+            except (OSError, tp.StrictJSONError, AttributeError):
+                started0 = None
+        if not tp.is_finite(started0) or started0 != rec["started"]:
+            out.append(f"session clock start {rec['started']!r} is not batch 000's original session_started "
+                       f"{started0!r}")
+        for s in run_started:
+            if not tp.is_finite(s) or s != rec["started"]:
+                out.append(f"a run used session_started {s!r}, not the original session clock start")
+        if self.origin is None:
+            if not out:
+                self.origin, self.started = bytes(raw), rec["started"]
+        elif bytes(raw) != self.origin:
+            out.append(f"session clock {self.path} is not the original record (changed after it was first seen)")
+        return out
+
+    def view(self) -> dict | None:
+        return None if self.origin is None else {"path": str(self.path), "started": self.started,
+                                                 "sha256": hashlib.sha256(self.origin).hexdigest()}
+
+
+def _run_starts(paths) -> list:
+    """The persisted session_started of every batch state in ``paths`` (unreadable: None, which refuses)."""
+    out = []
+    for p in paths:
+        try:
+            out.append(tp.read_strict(p).get("session_started"))
+        except (OSError, tp.StrictJSONError, AttributeError):
+            out.append(None)
+    return out
+
+
+def _remaining(sroot: Path, clock, guard: "_ClockGuard | None" = None) -> float | None:
     """Seconds left on the session clock (session.json, the clock run_batch uses); None when invalid. Fix round 3
     (ruling c33b0e84/R3): a non-finite, bool or non-numeric clock or start, a clock that raises, or a reversed clock
-    is invalid (no continuation) - a NaN never compares as 'enough time'."""
+    is invalid (no continuation) - a NaN never compares as 'enough time'. Fix round 5 (R6): with ``guard``, the
+    record must also be the original clock identity (else None)."""
     try:
+        if guard is not None and guard.check():
+            return None
         started = tp.read_strict(Path(sroot) / "session.json")["started"]
         now = clock()
     except Exception:                         # noqa: BLE001 - unreadable / raising: no continuation
@@ -2142,12 +2253,15 @@ def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
     Fix round 4 (Codex 75542098 R5): every evidence file is read ONCE into the snapshot's _Capture; its hash and
     its parse come from that one buffer and every fact view below is derived from it. Captured (exactly): every
     batch state of this session; the timed-out job's guard.json, classification.json, policy_result.json,
-    cr_exec_run.json and session.sqlite; the src_root hash manifest; the plan; and what the ledger and the
+    cr_exec_run.json and session.sqlite; the src_root hash manifest; the plan; the session clock record
+    session.json (fix round 5, R6: bound by _ClockGuard to the original identity); and what the ledger and the
     import-invalid lineage read - waivers, adjudications and batch states under every config root of the work root,
     the guard / classification records behind each ledger key, and each earlier import-invalid item's disposition,
     spec, diagnosis records and policy_result.json. NOT captured: directory listings (job dirs, quarantine, attempt
     dirs, adjudication / resolution names), the copied source tree and harness files the binding recomputation
-    hashes (verify_manifest and the harness checks cover those), and session.json (the clock, read before)."""
+    hashes (verify_manifest and the harness checks cover those). The capture is fail-closed validation under the
+    cooperative one-writer contract (any change after capture halts), not a transactional snapshot or proof of
+    authenticity."""
     sroot, src_root = ctx["sroot"], ctx["src_root"]
     cap = _Capture()
     states = _states(sroot, cap)
@@ -2157,6 +2271,9 @@ def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
     files = {"state": sroot / f"batch_{bid}_state.json", "manifest": Path(src_root) / MANIFEST_REL}
     cap.read(files["state"])
     cap.read(files["manifest"])
+    if cap.is_file(sroot / "session.json"):        # fix round 5 (R6): the clock record is evidence too
+        files["session"] = sroot / "session.json"
+        cap.read(files["session"])
     rec = {"sha256": {}, "attempt_dirs": [], "attempt_dir_under_job": False}
     if job is not None:
         jd = sroot / "jobs" / job
@@ -2214,7 +2331,12 @@ def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
           "pin_problems": _admission_pin_problems(ctx, cap), "eligible": list(ctx.get("eligible") or []),
           "plan_sha256": ctx["plan_sha"], "probe_sha256": ctx.get("probe_sha"),
           "import_invalid": {j: _import_invalid_facts(sroot, j, cap) for j in (st.get("done") or [])
-                             if (st.get("labels") or {}).get(j) == "error"}}
+                             if (st.get("labels") or {}).get(j) == "error"},
+          # fix round 5 (R6): the session clock record, captured with the rest, must be the original identity
+          "clock_problems": ([] if not ctx.get("clock_guard") else
+                             ["session clock record absent"] if "session" not in files else
+                             ctx["clock_guard"].check(cap.read(files["session"]),
+                                                      started0=(states.get("000") or {}).get("session_started")))}
     return ev, files, cap
 
 
@@ -2284,6 +2406,10 @@ def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
     hash - halts with no resolution; the adjudication records the captured hashes (``snapshot``, ``captured``)."""
     sroot = ctx["sroot"]
     ev, files, cap = _snapshot(ctx, bid, admitted)
+    if ev.get("clock_problems"):                    # fix round 5 (R6): no admission on a moved session clock
+        return {"rec": None, "sha": None, "entry": None,
+                "stop": {"kind": "session_clock", "detail": f"session clock identity refused at the snapshot of batch "
+                                                            f"{bid}: {ev['clock_problems']}; not adjudicated, not resolved"}}
     rec = tp.admit(ev)
     full = dict(rec, policy_version=POLICY_VERSION, timeout_policy=TIMEOUT_POLICY,
                 timeout_policy_sha256=_policy_module_sha(), driver_sha256=_sha(__file__), go_ref=ctx["go_ref"],
@@ -2298,7 +2424,11 @@ def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
                 "stop": {"kind": "timeout", "detail": f"timeout adjudication refused ({bad}) for batch {bid}: "
                                                       f"{(ev['states'].get(bid) or {}).get('stop_reason')}",
                          "adjudication": str(ap), "adjudication_sha256": sha}}
-    changed = cap.changed()
+    changed = [f"session clock record {p}" if Path(p.split(" (")[0]).name == "session.json" else p
+               for p in cap.changed()]
+    guard = ctx.get("clock_guard")
+    if not changed and guard is not None:               # fix round 5 (R6): the clock identity, again, before resolving
+        changed = [f"session clock: {p}" for p in guard.check()]
     if changed:                                     # step 3: never resolve on evidence that moved after capture
         return {"rec": rec, "sha": sha, "entry": None,
                 "stop": {"kind": "timeout", "detail": f"timeout adjudication recheck failed for batch {bid}: "
@@ -2542,7 +2672,10 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
     """C1 / C7 under policy/2 (design v2 §4 as amended by v3 D1 / D4): one config at a time in discover order, and
     every earlier screening config must pass EXACTLY one verified lineage - (i) a policy/2 chain, (ii) the legacy
     bridge, (iii) the retained-halt waiver - AND the reviewer acceptance record for it under the current GO. The
-    report and record files are named explicitly; nothing is chosen by modification time or a free-text reference."""
+    report and record files are named explicitly; nothing is chosen by modification time or a free-text reference.
+    Fix rounds 4-5: the exact-coverage, completion, accounting-equality, import-invalid lineage, probe and
+    captured-bytes checks are FAIL-CLOSED VALIDATION of cooperative records (any mismatch refuses), not proof of
+    their authenticity."""
     mods = list(cr_preflight.MODULES) if conf["module"] in cr_preflight.MODULES else [conf["module"]]
     screens = [c for c in cr_preflight.discover(src_root, mods) if c["kind"] == "screening"]
     earlier = screens[:[c["rel"] for c in screens].index(conf["rel"])]
@@ -2600,7 +2733,16 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
                    # item's lineage must bind - the plan's eligible ids and the (plan-pinned) probe bytes
                    "eligible": list((plans.get(cid) or {}).get("eligible") or []), "probe_sha256": _sha(PROBE_PATH)}
             sample = (plans.get(cid) or {}).get("calibration_batch") or []
-            bad = tp.chain_problems(_chain_facts(src_root, croot, cid, sample, cur))
+            cf = _chain_facts(src_root, croot, cid, sample, cur)
+            bad = tp.chain_problems(cf)
+            # fix round 5 (ruling, Codex c5b5ca7): a chain's diagnoses are bound to the CURRENT plan-pinned probe
+            # (cur["probe_sha256"]), which is acceptable only because the plan pins were verified above and the
+            # report's plan / driver / module identities are verified equal by chain_problems; a report that claims
+            # another actual probe is probe drift and is refused, never silently relabelled.
+            rep_probe = (cf.get("report") or {}).get("probe_sha256") if isinstance(cf.get("report"), dict) else None
+            if rep_probe != cur["probe_sha256"]:
+                bad = [f"the report's probe_sha256 {rep_probe} is not the current plan-pinned probe "
+                       f"{cur['probe_sha256']} (probe drift)"] + list(bad)
             if bad:
                 _refuse(f"earlier config {cid} has no clean calibration report chain under {work_root}: lineage "
                         f"refused: {bad[:4]}")
