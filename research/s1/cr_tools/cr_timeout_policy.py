@@ -43,6 +43,10 @@ STAGE_B_ACCEPTANCES = ("s1_journal", "s1_locks")       # 9f68eb98: stage B binds
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 BATCH_ID = re.compile(r"[0-9]{3}")
+CONFIG_ID = re.compile(r"[A-Za-z0-9_]+(?:/[A-Za-z0-9_.-]+)*")      # s1_journal, s1_x/a (a config id, never a path)
+CANON_ERROR = "label:error/error:collection"                         # cr_calibrate.CANON_ERROR (15c-P2), restated
+# fix round 3 (review R1): the only ledger source kinds; anything else makes the count uncertain
+LEDGER_SOURCES = ("waiver", "adjudication", "unadjudicated", "interrupted")
 TIMEOUT_REASON = re.compile(r"timeout: ([0-9a-f]{32})")
 DEADLINE_ARG = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
@@ -57,12 +61,12 @@ LEGACY_BRIDGES = {
         "batch_spec_rel": "s1_journal/batch_000.json",
         "batch_spec_sha256": "94a627ac2f18a1034b1e368ef6bf63654fe166e28b3a93f5abb18025ea9497b5",
         "policy_version": LEGACY_POLICY_VERSION,
-        # the policy/1 plan's bytes are kept at this path (the reviewed plans/sampling_v2.json is rebuilt for policy/2)
-        "plan_path": str(Path(__file__).resolve().parent / "plans" / "sampling_v2_policy1.json"),
-        "plan_sha256": "89457cfac0f80560b5dd670318f6eb3de9210eb03df5c57f844032efa8a39d8c",
         "driver_sha256": "eefb7592b8b7bbc2e21bd3c14f202b1e8168abd9b79798ae193ffa669e060f25",
         "source_manifest_sha256": "819ca0fe9a42107d65d45dee9a75a8647dd340ff9932c1dea16b2763bc18f4bc",
         "src_root": "C:/cr15c/src",
+        # fix round 3 (review R2): the historically referenced plan at its ORIGINAL path and blob (7ddcaf5)
+        "plan_path": str(Path(__file__).resolve().parent / "plans" / "sampling_v2.json"),
+        "plan_sha256": "89457cfac0f80560b5dd670318f6eb3de9210eb03df5c57f844032efa8a39d8c",
         "old_go_path": "C:/Users/gl450/.coordination/trading_app/t15cp2fix_00117de_review_20261117/"
                        "REVIEW_AND_V2_GO.txt",
         "old_go_sha256": "163e0233669b817749c912d370e2c52572f58e3e1c4931109f788569a9f056c6",
@@ -96,6 +100,7 @@ RETAINED_HALTS = {
         "batch_id": "000", "job_id": "cbbe2311dcd24a479af1cb2b21244e53",
         "attempt_id": "6b38c4bb1e39425f8adaeefa0480a11b",
         "counts": {"K": 17, "S": 2, "T": 1, "P": 4, "Q": 1},
+        "src_root": "C:/cr15c/src",           # fix round 3 (review R3): the stage A record binds this canonical root
     },
 }
 WAIVER_REFS = {"codex_rulings": ["2d0d63b3", "eb4339a7", "7c574a86", "9f68eb98"],
@@ -107,9 +112,24 @@ ACCEPTANCE_KEYS = frozenset({"schema", "reviewer", "config_id", "work_root", "re
                              "disposition", "source_manifest_sha256", "plan_sha256", "driver_sha256",
                              "policy_version", "go_ref", "decision_ref"})
 DISPOSITIONS = ("accepted_clean", "accepted_censored", "accepted_retained_halt", "accepted_legacy_clean")
-GO_KEYS = frozenset({"schema", "go_ref", "stage", "driver_sha256", "timeout_policy_sha256", "plan_sha256",
-                     "operator_ref", "authorizes"})
-GO_AUTHORIZES = {"A": ["bridge-legacy", "waive-halt"], "B": ["session"]}
+# fix round 3 (review R3, ruling c33b0e84/R1): the s1-t15c-go-stage/1 record binds the canonical roots, the exact
+# driver / policy-module / plan bytes, the inventory and source-manifest identities, the explicit operations, config
+# ids and bounds, and the reviewer decision / operator authorization references (free text: recorded, never authority)
+GO_KEYS = frozenset({"schema", "go_ref", "stage", "roots", "driver_sha256", "timeout_policy_sha256", "plan_sha256",
+                     "inventory_sha256", "source_manifest_sha256", "operations", "configs", "bounds",
+                     "reviewer_decision_ref", "operator_authorization_ref"})
+GO_STAGE_B_KEYS = frozenset({"stage_a_sha256", "bridge_sha256", "waiver_sha256", "acceptance_sha256"})
+GO_OPERATIONS = {"A": ["bridge-legacy", "waive-halt"], "B": ["session"]}
+GO_AUTHORIZES = GO_OPERATIONS                          # the pre-round-3 name, kept as an alias
+GO_ROOTS = ("work_root", "src_root", "coord_root")
+STAGE_A_BOUNDS = {"sampled_jobs": 0, "completions": 0}  # stage A: only the two named writes, zero sampled jobs
+
+
+def stage_b_bounds(continuation_reserve_s) -> dict:
+    """The bounds a stage B record binds: the D4 event limits, the A3 guard window and the driver's read-only
+    continuation reserve (645 admission + 405 fence = 1050 s; ruling c33b0e84/R3)."""
+    return {"max_events": MAX_EVENTS, "max_cfg_admitted": MAX_CFG_ADMITTED, "guard_deadline_s": GUARD_DEADLINE_S,
+            "elapsed_slack_s": ELAPSED_SLACK_S, "continuation_reserve_s": float(continuation_reserve_s)}
 
 
 # ============================================================================================ small pure helpers
@@ -267,11 +287,18 @@ def admit(ev: dict) -> dict:
         _need((st.get("labels") or {}).get(job) == "timeout", "the raw label of the job is not timeout")
         _need(st.get("quarantined") == [job], f"quarantined {st.get('quarantined')} is not [{job}]")
         _need(ev.get("quarantine_under_session") is True, "the quarantine is not under the session root")
+        ii = ev.get("import_invalid") if isinstance(ev.get("import_invalid"), dict) else {}
         for j in done:
             lab = (st.get("labels") or {}).get(j)
-            res = (st.get("results") or {}).get(j) or {}
-            _need(lab in ("killed", "survived") or (lab == "error" and res.get("driver_disposition") ==
-                                                    IMPORT_INVALID), f"done item {j} is labelled {lab!r}")
+            if lab in ("killed", "survived"):
+                continue
+            _need(lab == "error", f"done item {j} is labelled {lab!r}")
+            # fix round 3 (ruling c33b0e84/R4.1): a disposition string alone is no evidence - the diagnosis lineage
+            # of the earlier import-invalid done item must verify end to end
+            bad = import_invalid_problems(j, (st.get("results") or {}).get(j), ii.get(j),
+                                          eligible=ev.get("eligible"), plan_sha256=ev.get("plan_sha256"),
+                                          probe_sha256=ev.get("probe_sha256"))
+            _need(not bad, f"done item {j}: the import-invalid diagnosis lineage does not verify: {bad[:3]}")
         pending = st.get("pending")
         _need(isinstance(pending, list), "pending is not a list")
         for j in pending:
@@ -308,6 +335,19 @@ def admit(ev: dict) -> dict:
         for k in ("label", "guard_status", "exec_status", "cleanup_verified", "raw_timeout"):
             _need(res.get(k) == raw.get(k) and type(res.get(k)) is type(raw.get(k)),
                   f"the state result {k} differs from policy_result.json")
+        # fix round 3 (ruling c33b0e84/R4.2): the trusted job / attempt / result binding and SEMANTIC equivalence -
+        # the state result is exactly the persisted raw result plus run_batch's policy view, not an echo of 5 fields
+        pol = res.get("policy") if isinstance(res.get("policy"), dict) else {}
+        _need(pr.get("halt") is True and pol.get("halt") is True, "the halt is not recorded in both records")
+        _need(isinstance(pr.get("reason"), str) and pr.get("reason") == pol.get("reason"),
+              f"policy_result.json reason {pr.get('reason')!r} is not the state's {pol.get('reason')!r}")
+        _need(pol.get("original_exec_status") == raw.get("exec_status") and
+              pr.get("returned_exec_status") == res.get("exec_status"), "the exec_status views disagree")
+        _need(_same({k: v for k, v in res.items() if k != "policy"}, raw),
+              "the state result is not the policy_result.json raw record")
+        rr = raw.get("raw") if isinstance(raw.get("raw"), dict) else {}
+        _need(attempt is not None and rr.get("guard_attempt") == attempt,
+              "policy_result.json is not this attempt's record (guard_attempt)")
 
     def a3():
         g = job_rec.get("guard")
@@ -362,6 +402,9 @@ def admit(ev: dict) -> dict:
     def a6():
         _need(ev.get("binding_drift") == [], f"binding drift {ev.get('binding_drift')}")
         _need(ev.get("manifest_verified") is True, "the src_root manifest does not re-verify")
+        # fix round 3 (Plan binding): the plan's driver / probe / classifier / timeout-policy-module pins, re-checked
+        # by the driver at this admission boundary
+        _need(ev.get("pin_problems") == [], f"plan pins: {ev.get('pin_problems')}")
 
     def a7():
         for b in order:
@@ -427,28 +470,39 @@ def event_ledger(sources) -> dict:
     """D4: one event per (config_id, batch_id, job_id, attempt_id), whatever the number of sources that show it.
     Sources: waivers (count = timeouts_counted, exactly int 1), adjudications (admitted / refused), interrupted
     attempts and unadjudicated timeouts. A disagreeing duplicate, a fork (two adjudications for one batch), a
-    missing / bool / wrong count, or a malformed key makes the count UNCERTAIN (the driver HALTs). A source without
-    a valid key takes its own slot (missing identity is never free capacity)."""
+    missing / bool / wrong count, or a malformed key makes the count UNCERTAIN (the driver HALTs).
+
+    Fix round 3 (review R1, ruling c33b0e84/R2): a source WITHOUT a complete, well-formed key (key None, or any of
+    config / batch / job / attempt None or of the wrong type / format) makes the count UNCERTAIN - never "one known
+    slot", since the number and the deduplication cannot be established. ``keyless`` stays as a diagnostic lower
+    bound only: it never supplies capacity. A non-list ``sources``, a non-record source or an unknown source kind is
+    uncertain too (never an empty authoritative ledger); only an explicit empty list is the authoritative zero."""
     events, keyless, uncertain = {}, 0, None
     forks = {}
+    if not isinstance(sources, list):
+        uncertain = f"the ledger sources are not a list ({type(sources).__name__})"
     for s in sources if isinstance(sources, list) else []:
         if not isinstance(s, dict):
             uncertain = uncertain or "a ledger source is not a record"
             continue
         src, key, disp = s.get("source"), s.get("key"), s.get("disposition")
+        if src not in LEDGER_SOURCES:
+            uncertain = uncertain or f"unknown ledger source kind {src!r}"
+            continue
+        if not isinstance(disp, str) or not disp:
+            uncertain = uncertain or f"ledger source {src} has no disposition"
+            continue
         if src == "waiver":
             if not is_int(s.get("count")) or s.get("count") != 1:
                 uncertain = uncertain or f"waiver timeouts_counted {s.get('count')!r} is not exactly 1"
                 continue
-        if key is None:
-            keyless += 1
+        why = event_key_problem(key)
+        if why is not None:
+            if key is None or (isinstance(key, list) and any(k is None for k in key)):
+                keyless += 1                  # diagnostic, non-authoritative
+            uncertain = uncertain or f"{src}: missing or invalid event identity ({why}): the count is uncertain"
             if src == "adjudication":
-                fk = (s.get("config_id"), s.get("batch_id"))
-                forks.setdefault(fk, []).append(None)
-            continue
-        if not (isinstance(key, list) and len(key) == 4 and all(k is None or isinstance(k, str) for k in key)
-                and isinstance(key[0], str) and isinstance(key[1], str) and isinstance(key[2], str)):
-            uncertain = uncertain or f"malformed event key {key!r}"
+                forks.setdefault((s.get("config_id"), s.get("batch_id")), []).append(None)
             continue
         t = tuple(key)
         if src == "adjudication":
@@ -464,13 +518,35 @@ def event_ledger(sources) -> dict:
         if disp == "admitted":
             adm[t[0]] = adm.get(t[0], 0) + 1
     return {"uncertain": uncertain, "events": [list(t) for t in events], "keyless": keyless,
-            "used": len(events) + keyless, "admitted_by_config": adm}
+            "used": len(events) + keyless, "admitted_by_config": adm,
+            "keyless_note": "keyless is a diagnostic lower bound only; any keyless source makes the count uncertain"}
+
+
+def event_key_problem(key) -> str | None:
+    """None for a complete event key [config_id, batch_id, job_id, attempt_id] of the exact types / formats; else
+    why not (fix round 3, review R1)."""
+    if not isinstance(key, list) or len(key) != 4:
+        return f"not a 4-element list: {key!r}"
+    cfg, bid, job, att = key
+    if not isinstance(cfg, str) or not CONFIG_ID.fullmatch(cfg):
+        return f"config id {cfg!r}"
+    if not isinstance(bid, str) or not BATCH_ID.fullmatch(bid):
+        return f"batch id {bid!r}"
+    if not isinstance(job, str) or not HEX32.fullmatch(job):
+        return f"job id {job!r}"
+    if not isinstance(att, str) or not HEX32.fullmatch(att):
+        return f"attempt id {att!r}"
+    return None
 
 
 def within_bounds(led, config_id) -> bool:
     """D4: admit only if used + 1 <= MAX_EVENTS and cfg_admitted + 1 <= MAX_CFG_ADMITTED (the PROPOSED count after
-    admission); an uncertain ledger or a missing / bool count refuses."""
+    admission); an uncertain ledger or a missing / bool count refuses. Fix round 3 (review R1): False whenever the
+    ledger is uncertain or carries any keyless source, however much nominal capacity is left."""
     if not isinstance(led, dict) or led.get("uncertain") is not None:
+        return False
+    kl = led.get("keyless", 0)
+    if not is_int(kl) or kl != 0:
         return False
     used, by = led.get("used"), led.get("admitted_by_config")
     if not is_int(used) or not isinstance(by, dict):
@@ -632,36 +708,169 @@ def verify_waiver(rec, facts, identity, *, go_ref, allowed=tuple(RETAINED_HALTS)
 
 
 # ============================================================================================== two-stage GO
+def _hex_map(m) -> bool:
+    return isinstance(m, dict) and all(isinstance(k, str) and isinstance(v, str) and HEX64.fullmatch(v)
+                                       for k, v in m.items())
+
+
 def go_stage_problems(rec, *, go_ref, stage, action, current, required_acceptances=STAGE_B_ACCEPTANCES) -> list:
-    """Codex 9f68eb98: ONE stable go_ref, stage A and stage B named separately. Stage A authorizes only the
-    bridge-legacy and waive-halt writes; stage B ("session") binds the acceptance record hashes. A stage record binds
-    the exact driver / policy module / plan bytes; it never names its own bytes."""
+    """Codex 9f68eb98 + fix round 3 (review R3, ruling c33b0e84/R1): ONE stable go_ref, stage A and stage B named
+    separately, schema s1-t15c-go-stage/1. Every bound value is compared with ``current``, the DRIVER's own
+    recomputation at the gate (roots, code / plan bytes, plan inventory map, src_root manifest, the allowlisted
+    configs, the bounds, and for stage B the actual stage A record bytes and bridge / waiver bytes) - a record never
+    supplies its own comparison values.
+
+     * Stage A: operations exactly [bridge-legacy, waive-halt]; configs {operation: [config ids]} exactly the
+       identity tables' (the ONE legacy bridge, the ONE retained halt); bounds exactly zero sampled jobs and zero
+       completions. ``action`` (when given) must be one of them, for ``current["config"]`` in its list.
+     * Stage B: operations exactly [session]; configs exactly the plan's configs after the bridged / waived prefix,
+       in order (configs 3-12 for the real plan); the session's ``current["config"]`` must be one of them; it binds
+       stage A's record sha256 (another A record is refused), the bridge / waiver hashes and the acceptance hashes.
+       Stage A never names stage B bytes; no record names its own bytes.
+
+    The reviewer_decision_ref and operator_authorization_ref are FREE TEXT: they must be nonempty strings so that
+    they are recorded, but their content is never authority and is never checked as evidence that a scoped operator
+    authorization or a reviewer decision exists (ruling c33b0e84/R1: not authority)."""
     out = []
     if not isinstance(rec, dict):
         return ["the GO stage record is not a record"]
-    keys = set(GO_KEYS) | ({"acceptance_sha256"} if stage == "B" else set())
-    if set(rec) != keys:
-        out.append(f"GO stage keys {sorted(rec)} are not {sorted(keys)}")
-    if rec.get("schema") != GO_SCHEMA:
-        out.append("GO stage schema")
-    if rec.get("go_ref") != go_ref or not isinstance(go_ref, str) or not go_ref:
-        out.append(f"GO stage go_ref {rec.get('go_ref')!r} is not {go_ref!r}")
-    if stage not in GO_AUTHORIZES or rec.get("stage") != stage:
-        out.append(f"the record is stage {rec.get('stage')!r}, not stage {stage}")
-    if rec.get("authorizes") != GO_AUTHORIZES.get(stage):
-        out.append(f"stage {stage} authorizes exactly {GO_AUTHORIZES.get(stage)}")
-    if action not in (rec.get("authorizes") or []) or action not in GO_AUTHORIZES.get(stage, []):
-        out.append(f"stage {stage} does not authorize {action}")
-    if not isinstance(rec.get("operator_ref"), str) or not rec.get("operator_ref"):
-        out.append("no operator_ref")
-    for k in ("driver_sha256", "timeout_policy_sha256", "plan_sha256"):
-        if rec.get(k) != (current or {}).get(k):
-            out.append(f"the GO binds another {k}")
-    if stage == "B":
-        acc = rec.get("acceptance_sha256")
-        if not isinstance(acc, dict) or set(acc) != set(required_acceptances) or \
-                not all(isinstance(v, str) and HEX64.fullmatch(v) for v in acc.values()):
-            out.append(f"stage B must bind the acceptance sha256 of exactly {list(required_acceptances)}")
+    cur = current if isinstance(current, dict) else {}
+    try:
+        keys = set(GO_KEYS) | (set(GO_STAGE_B_KEYS) if stage == "B" else set())
+        if set(rec) != keys:
+            out.append(f"GO stage keys {sorted(rec)} are not {sorted(keys)}")
+        if rec.get("schema") != GO_SCHEMA:
+            out.append("GO stage schema")
+        if rec.get("go_ref") != go_ref or not isinstance(go_ref, str) or not go_ref:
+            out.append(f"GO stage go_ref {rec.get('go_ref')!r} is not {go_ref!r}")
+        if stage not in GO_OPERATIONS or rec.get("stage") != stage:
+            out.append(f"the record is stage {rec.get('stage')!r}, not stage {stage}")
+        ops = GO_OPERATIONS.get(stage)
+        if rec.get("operations") != ops:
+            out.append(f"stage {stage} allows exactly the operations {ops}")
+        if action is not None and (action not in (rec.get("operations") or []) or action not in (ops or [])):
+            out.append(f"stage {stage} does not authorize {action}")
+        roots, croots = rec.get("roots"), cur.get("roots")
+        if not isinstance(roots, dict) or set(roots) != set(GO_ROOTS) or not isinstance(croots, dict) or \
+                any(not isinstance(croots.get(k), str) or not croots.get(k) or not isinstance(roots.get(k), str)
+                    or _norm(roots.get(k)) != _norm(croots.get(k)) for k in GO_ROOTS):
+            out.append(f"the GO binds other canonical roots {roots} (current {croots})")
+        for k in ("driver_sha256", "timeout_policy_sha256", "plan_sha256", "source_manifest_sha256"):
+            if not HEX64.fullmatch(str(rec.get(k))) or rec.get(k) != cur.get(k):
+                out.append(f"the GO binds another {k}")
+        inv = rec.get("inventory_sha256")
+        if not _hex_map(inv) or not inv or not _same(inv, cur.get("inventory_sha256")):
+            out.append("the GO binds another plan inventory identity (inventory_sha256)")
+        for k in ("reviewer_decision_ref", "operator_authorization_ref"):
+            if not isinstance(rec.get(k), str) or not rec.get(k).strip():
+                out.append(f"no {k} (a free-text reference is recorded, never treated as authority)")
+        cfgs = rec.get("configs")
+        if stage == "A":
+            if not _same(rec.get("bounds"), STAGE_A_BOUNDS) or not _same(cur.get("bounds"), STAGE_A_BOUNDS):
+                out.append(f"stage A bounds must be exactly {STAGE_A_BOUNDS} (zero sampled jobs)")
+            want = cur.get("configs")
+            if not isinstance(cfgs, dict) or set(cfgs) != set(GO_OPERATIONS["A"]) or not isinstance(want, dict) or \
+                    not _same(cfgs, want):
+                out.append(f"stage A configs {cfgs} are not the named writes {want}")
+            elif action is not None and cur.get("config") not in (cfgs.get(action) or []):
+                out.append(f"stage A does not authorize {action} for {cur.get('config')!r}")
+        elif stage == "B":
+            want_b = stage_b_bounds((cur.get("bounds") or {}).get("continuation_reserve_s", float("nan"))) \
+                if isinstance(cur.get("bounds"), dict) else None
+            if want_b is None or not _same(rec.get("bounds"), cur.get("bounds")) or \
+                    not _same(rec.get("bounds"), want_b):
+                out.append(f"stage B bounds {rec.get('bounds')} are not {cur.get('bounds')}")
+            want = cur.get("configs")
+            if not isinstance(cfgs, list) or len(set(map(str, cfgs))) != len(cfgs) or not isinstance(want, list) or \
+                    cfgs != want or set(cfgs) & set(required_acceptances):
+                out.append(f"stage B configs {cfgs} are not the allowlist {want} (in order)")
+            elif action is not None and cur.get("config") not in cfgs:
+                out.append(f"stage B does not authorize a session of {cur.get('config')!r} (allowlist {cfgs})")
+            sa = rec.get("stage_a_sha256")
+            if not HEX64.fullmatch(str(sa)) or sa != cur.get("stage_a_sha256"):
+                out.append("stage B binds another stage A record (stage_a_sha256)")
+            for k in ("bridge_sha256", "waiver_sha256"):
+                if not _hex_map(rec.get(k)) or not _same(rec.get(k), cur.get(k)) or \
+                        not set(rec.get(k)) <= set(required_acceptances):
+                    out.append(f"stage B binds other {k} {rec.get(k)} (current {cur.get(k)})")
+            acc = rec.get("acceptance_sha256")
+            if not isinstance(acc, dict) or set(acc) != set(required_acceptances) or not _hex_map(acc):
+                out.append(f"stage B must bind the acceptance sha256 of exactly {list(required_acceptances)}")
+    except Exception as exc:                  # noqa: BLE001 - a malformed record refuses, never raises
+        out.append(f"malformed GO stage record: {type(exc).__name__}: {exc}")
+    return out
+
+
+# ============================================================ ruling c33b0e84/R4.1: prior import-invalid done items
+def import_invalid_problems(job, res, facts, *, eligible, plan_sha256, probe_sha256) -> list:
+    """Ruling c33b0e84/R4.1: an earlier done item labelled error passes an admission only when its import-invalid
+    diagnosis lineage validates END TO END from the driver's recomputed ``facts`` (never from a status field or a
+    disposition string alone): an eligible sampled id of the plan; the original raw label (error / error:collection)
+    kept; the disposition record at its job's dg directory with the recomputed sha the state names, for this job,
+    policy/1 or policy/2, NONKILL, bound to this session's plan and probe bytes; the matched control / mutated
+    pre-import / mutated records and the spec with recomputed hashes (control imported with its source unchanged,
+    the pre-import validation ok, the mutation applied); policy_result.json for this job not halted, naming that
+    disposition, with the same raw result; and no diagnosis halt. It stays import_invalid (never K / S / T)."""
+    out = []
+    try:
+        r = res if isinstance(res, dict) else None
+        f = facts if isinstance(facts, dict) else None
+        if r is None or not f or not isinstance(f.get("disposition"), dict):
+            return [f"{job}: no verified diagnosis lineage (a disposition string alone is not evidence)"]
+        if not isinstance(eligible, (list, tuple)) or job not in eligible:
+            out.append(f"{job} is not an eligible screening id of the plan")
+        if r.get("label") != "error" or r.get("guard_status") != "error:collection" or r.get("exec_status") != "ok":
+            out.append("the original raw label is not error / error:collection")
+        pol = r.get("policy") if isinstance(r.get("policy"), dict) else {}
+        if r.get("driver_disposition") != IMPORT_INVALID or pol.get("canonical_reason") != CANON_ERROR or \
+                pol.get("halt") is not False:
+            out.append("the state result is not an admitted import-invalid candidate")
+        dsha = f.get("disposition_sha256")
+        if f.get("disposition_path_ok") is not True or not HEX64.fullmatch(str(dsha)) or \
+                (r.get("diagnosis") or {}).get("disposition_sha256") != dsha:
+            out.append("the disposition record is not the one the state names (path / recomputed sha256)")
+        d = f["disposition"]
+        if d.get("driver_disposition") != IMPORT_INVALID or d.get("job_id") != job or d.get("nonkill") is not True:
+            out.append("the disposition is not this job's NONKILL import-invalid candidate")
+        if d.get("policy_version") not in (POLICY_VERSION, LEGACY_POLICY_VERSION):
+            out.append(f"the disposition's policy {d.get('policy_version')!r} is not a reviewed policy/1 or policy/2")
+        if d.get("canonical") != {"label": "error", "guard_status": "error:collection", "raw_unchanged": True}:
+            out.append("the disposition does not keep the canonical label")
+        if (d.get("plan") or {}).get("sha256") != plan_sha256 or not HEX64.fullmatch(str(plan_sha256)):
+            out.append("the diagnosis is bound to another plan")
+        if (d.get("probe") or {}).get("sha256") != probe_sha256 or not HEX64.fullmatch(str(probe_sha256)):
+            out.append("the diagnosis is bound to another probe")
+        sp = f.get("spec") or {}
+        if sp.get("path_ok") is not True or (d.get("spec") or {}).get("sha256") != sp.get("sha256") or \
+                not HEX64.fullmatch(str(sp.get("sha256"))):
+            out.append("the diagnosis spec does not recompute")
+        recs = f.get("records") if isinstance(f.get("records"), dict) else {}
+        for k in ("control", "mutated_preimport", "mutated"):
+            x = recs.get(k) if isinstance(recs.get(k), dict) else {}
+            if x.get("path_ok") is not True or not HEX64.fullmatch(str(x.get("sha256"))) or \
+                    ((d.get("records") or {}).get(k) or {}).get("sha256") != x.get("sha256"):
+                out.append(f"the diagnosis {k} record does not recompute")
+        body = {k: (recs.get(k) or {}).get("body") if isinstance(recs.get(k), dict) else None for k in recs}
+        ctl, pre, mut = (body.get(k) if isinstance(body.get(k), dict) else {} for k in
+                         ("control", "mutated_preimport", "mutated"))
+        if ctl.get("imported") is not True or (ctl.get("source") or {}).get("unchanged") is not True:
+            out.append("the unmutated control did not import with its source unchanged")
+        if (pre.get("validation") or {}).get("ok") is not True:
+            out.append("the mutated pre-import validation is not ok")
+        if (mut.get("mutation") or {}).get("applied") is not True:
+            out.append("the mutation was not applied in the mutated child")
+        pr = f.get("policy_result") if isinstance(f.get("policy_result"), dict) else {}
+        dg = pr.get("diagnosis") if isinstance(pr.get("diagnosis"), dict) else {}
+        if pr.get("job_id") != job or pr.get("halt") is not False or pr.get("reason") is not None or \
+                dg.get("disposition") != IMPORT_INVALID or dg.get("sha256") != dsha:
+            out.append("policy_result.json does not record this job's admitted diagnosis")
+        if not _same({k: v for k, v in r.items() if k not in ("driver_disposition", "diagnosis", "policy")},
+                     pr.get("raw")):
+            out.append("the state result is not policy_result.json's raw result")
+        if f.get("diagnosis_halt") is not False:
+            out.append("a diagnosis halt record exists for this job")
+    except Exception as exc:                  # noqa: BLE001 - malformed facts refuse, never raise
+        out.append(f"malformed import-invalid facts: {type(exc).__name__}: {exc}")
     return out
 
 
@@ -887,7 +1096,7 @@ def accounting(sample, screening, final, *, quarantined, import_invalid, shards)
 PURE_FUNCTIONS = ("strict_loads", "is_int", "is_finite", "pending_after", "terminal_consistent", "admit",
                   "event_ledger", "within_bounds", "bridge_problems", "bridge_record", "verify_bridge",
                   "waiver_problems", "waiver_record", "verify_waiver", "go_stage_problems", "acceptance_problems",
-                  "chain_problems", "accounting")
+                  "chain_problems", "accounting", "event_key_problem", "stage_b_bounds", "import_invalid_problems")
 
 
 # ================================================================================================ thin IO layer

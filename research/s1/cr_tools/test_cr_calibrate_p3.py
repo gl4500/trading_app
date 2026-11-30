@@ -122,16 +122,57 @@ def coord(tmp_path) -> Path:
     return tmp_path / "coord"
 
 
-def write_stage(tmp_path, root, stage, *, acceptances=None, go=GO, **over):
+def _toy_tables(tmp_path):
+    """The identity tables of this toy tree (written by _retained_setup), else the module's real tables."""
+    p = tmp_path / "toy_tables.json"
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return {"legacy": dict(_tp().LEGACY_BRIDGES), "halts": dict(_tp().RETAINED_HALTS)}
+
+
+def stage_rec(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, **over):
+    """Fix round 3 (review R3): an s1-t15c-go-stage/1 record built from the toy's OWN files (roots, plan, inventory,
+    manifest, stage A bytes, bridge / waiver bytes) - written by the test as the reviewer / operator would."""
+    plan = Path(root).parent / "plan.json"
+    pd = json.loads(plan.read_text(encoding="utf-8"))
+    names = [c["config"] for c in pd["configs"]]
+    tables = _toy_tables(tmp_path)
+    work = tmp_path / "work"
+    rec = {"schema": "s1-t15c-go-stage/1", "go_ref": go, "stage": stage,
+           "roots": {"work_root": str(work.resolve()), "src_root": str(Path(root).resolve()),
+                     "coord_root": str(coord(tmp_path).resolve())},
+           "driver_sha256": sha(_drv().__file__), "timeout_policy_sha256": sha(_tp().__file__),
+           "plan_sha256": sha(plan), "inventory_sha256": {c["config"]: c["inventory_sha256"] for c in pd["configs"]},
+           "source_manifest_sha256": sha(Path(root) / "research/s1/s1_evidence/a3/t15c_prep_hashes.txt"),
+           "reviewer_decision_ref": "codex-toy-decision", "operator_authorization_ref": "operator-toy"}
+    if stage == "A":
+        rec.update(operations=["bridge-legacy", "waive-halt"],
+                   configs={"bridge-legacy": sorted(tables["legacy"]), "waive-halt": sorted(tables["halts"])},
+                   bounds={"sampled_jobs": 0, "completions": 0})
+    else:
+        req = list(acceptances or {}) if required is None else list(required)
+        a = coord(tmp_path) / "s1_t15c_policy2_go" / go / "stage_A.json"
+        rec.update(operations=["session"], configs=names[len(req):],
+                   bounds={"max_events": 4, "max_cfg_admitted": 2, "guard_deadline_s": 240, "elapsed_slack_s": 45,
+                           "continuation_reserve_s": 1050.0},
+                   stage_a_sha256=sha(a) if a.is_file() else None,
+                   bridge_sha256={c: sha(work / c.replace("/", "__") / "legacy_bridge.json") for c in req
+                                  if c in tables["legacy"]},
+                   waiver_sha256={c: sha(work / c.replace("/", "__") / "halt_waiver.json") for c in req
+                                  if c in tables["halts"]},
+                   acceptance_sha256=acceptances or {})
+    rec.update(over)
+    return rec
+
+
+def write_stage(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, **over):
+    """Writes (or OVERWRITES, to simulate an out-of-band re-issue) a stage record; stage B first writes a missing
+    stage A, whose bytes it binds."""
     d = coord(tmp_path) / "s1_t15c_policy2_go" / go
     d.mkdir(parents=True, exist_ok=True)
-    rec = {"schema": "s1-t15c-go-stage/1", "go_ref": go, "stage": stage, "driver_sha256": sha(_drv().__file__),
-           "timeout_policy_sha256": sha(_tp().__file__), "plan_sha256": sha(Path(root).parent / "plan.json"),
-           "operator_ref": "operator-toy", "authorizes": ["bridge-legacy", "waive-halt"] if stage == "A" else
-           ["session"]}
-    if stage == "B":
-        rec["acceptance_sha256"] = acceptances or {}
-    rec.update(over)
+    if stage == "B" and not (d / "stage_A.json").exists():
+        write_stage(tmp_path, root, "A", go=go)
+    rec = stage_rec(tmp_path, root, stage, acceptances=acceptances, go=go, required=required, **over)
     p = d / f"stage_{stage}.json"
     if p.exists():
         p.unlink()
@@ -143,7 +184,7 @@ def run(root, tmp_path, config="s1_x/a", *, go=GO, required=(), **kw):
     kw.setdefault("_test_coord_root", coord(tmp_path))
     kw.setdefault("_test_stage_b_required", required)
     if go is not None and not (coord(tmp_path) / "s1_t15c_policy2_go" / go / "stage_B.json").exists():
-        write_stage(tmp_path, root, "B", go=go)
+        write_stage(tmp_path, root, "B", go=go, required=required)
     rep = _run(root, tmp_path / "work", config, go_ref=go, **kw)
     return _need(rep, *REPORT_KEYS)
 
@@ -511,7 +552,9 @@ def _retained_setup(tmp_path, monkeypatch, state_elsewhere=False):
         "report_sha256": sha(work / "s1_x__b/report_session-000.json"),
         "state_rel": "s1_x__b/session-000/batch_000_state.json",
         "state_sha256": sha(work / "s1_x__b/session-000/batch_000_state.json"), "batch_id": "000",
-        "job_id": IDS[19], "attempt_id": att(IDS[19]), "counts": {"K": k, "S": 0, "T": 1, "P": 4, "Q": 1}}}
+        "job_id": IDS[19], "attempt_id": att(IDS[19]), "counts": {"K": k, "S": 0, "T": 1, "P": 4, "Q": 1},
+        "src_root": str(root)}}
+    (tmp_path / "toy_tables.json").write_text(json.dumps({"legacy": legacy, "halts": halts}), encoding="utf-8")
     return root, legacy, halts
 
 
@@ -552,6 +595,7 @@ def test_P3_bridge_creation_refuses_a_second_write_and_needs_stage_A(tmp_path, m
     with pytest.raises(cr_coord.CoordError, match=r"stage A"):
         _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
     write_stage(tmp_path, root, "B")
+    (coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_A.json").unlink()      # fix round 3: stage B alone
     with pytest.raises(cr_coord.CoordError, match=r"stage A"):
         _fn("waive_halt")(tmp_path / "work", "s1_x/b", go_ref=GO, operator_ref="op",
                           _test_coord_root=coord(tmp_path), **t)
@@ -598,7 +642,23 @@ def test_P3_a_waiver_with_a_tampered_retained_state_is_refused(tmp_path, monkeyp
 
 
 # ------------------------------------------------------------------------- D4: the persisted event ledger
-def test_P3_the_ledger_counts_the_waiver_refusals_and_interrupted_attempts_from_disk(tmp_path):
+def job_identity(jd: Path, job: str, attempt: str, *, guard=True, classification=True, attempt_dir=True):
+    """Fix round 3 (ruling R4.3): the on-disk source evidence of one attempt's identity (guard.json + classification
+    guard_attempt + the attempt directory); each part can be left out independently."""
+    jd.mkdir(parents=True, exist_ok=True)
+    if attempt_dir:
+        (jd / f"attempt-{attempt}").mkdir(exist_ok=True)
+    if guard:
+        (jd / "guard.json").write_text(json.dumps({"job_id": job, "attempt": attempt, "status": "timeout",
+                                                   "attempt_dir": str(jd / f"attempt-{attempt}")}), encoding="utf-8")
+    if classification:
+        (jd / "classification.json").write_text(json.dumps({"items": [{"job_id": job, "raw": {
+            "guard_attempt": attempt}}]}), encoding="utf-8")
+
+
+def ledger_work(tmp_path):
+    """A waiver (s1_locks), a KEYED refused adjudication (s1_c) and an interrupted attempt with verified identity
+    (s1_d): three events, certain."""
     work = tmp_path / "w"
     (work / "s1_locks").mkdir(parents=True)
     (work / "s1_locks" / "halt_waiver.json").write_text(json.dumps({
@@ -611,18 +671,73 @@ def test_P3_the_ledger_counts_the_waiver_refusals_and_interrupted_attempts_from_
         "config": {"config_id": "s1_locks"}}), encoding="utf-8")
     a = work / "s1_c/session-000/adjudication"
     a.mkdir(parents=True)
-    (a / "timeout_000.json").write_text(json.dumps({"result": "refused", "event_key": None, "config_id": "s1_c",
-                                                    "batch_id": "000"}), encoding="utf-8")
+    (a / "timeout_000.json").write_text(json.dumps({"result": "refused", "event_key": ["s1_c", "000", "aa" * 16,
+                                                                                       "ab" * 16],
+                                                    "config_id": "s1_c", "batch_id": "000"}), encoding="utf-8")
     d = work / "s1_d/session-000"
-    (d / "jobs" / ("dd" * 16)).mkdir(parents=True)
+    job_identity(d / "jobs" / ("dd" * 16), "dd" * 16, "de" * 16)
     (d / "batch_000_state.json").write_text(json.dumps({
         "batch_id": "000", "batch": ["dd" * 16, "ee" * 16], "done": [], "labels": {}, "results": {},
         "stopped": False, "stop_reason": None, "pending": ["dd" * 16, "ee" * 16],
         "config": {"config_id": "s1_d"}}), encoding="utf-8")
+    return work, a, d
+
+
+def test_P3_the_ledger_counts_the_waiver_refusals_and_interrupted_attempts_from_disk(tmp_path):
+    """Fix round 3 (review R1): amended - every source is fully keyed here, so the count is certain (3)."""
+    work, a, d = ledger_work(tmp_path)
     led = _need(_fn("ledger_from_disk")(work, exclude=None), "uncertain", "used")
     assert led["uncertain"] is None and led["used"] == 3, led
     (a / "timeout_000.json").write_text('{"result": "refused", "result": "admitted"}', encoding="utf-8")
     assert _fn("ledger_from_disk")(work, exclude=None)["uncertain"] is not None, "duplicate keys: uncertain"
+
+
+def test_R1_a_keyless_refusal_on_disk_makes_the_whole_ledger_uncertain(tmp_path):
+    work, a, d = ledger_work(tmp_path)
+    (a / "timeout_000.json").write_text(json.dumps({"result": "refused", "event_key": None, "config_id": "s1_c",
+                                                    "batch_id": "000"}), encoding="utf-8")
+    led = _fn("ledger_from_disk")(work, exclude=None)
+    assert led["uncertain"] is not None and led.get("keyless") == 1, led
+    assert _tp().within_bounds(led, "s1_x/a") is False
+
+
+@pytest.mark.parametrize("missing", ["guard", "classification", "attempt_dir", "mismatch", "mismatch_both_dirs",
+                                     "guard_job"])
+def test_R4_3_an_attempt_identity_without_its_source_evidence_is_uncertain(tmp_path, missing):
+    """Ruling R4.3: a raw stopped / interrupted attempt counts only with a VERIFIED key (guard.json attempt ==
+    classification guard_attempt, the attempt directory present, guard.json for this job); remove each part alone."""
+    work, a, d = ledger_work(tmp_path)
+    jd = d / "jobs" / ("dd" * 16)
+    for p in sorted(jd.rglob("*"), reverse=True):
+        p.rmdir() if p.is_dir() else p.unlink()
+    if missing in ("mismatch", "mismatch_both_dirs"):
+        job_identity(jd, "dd" * 16, "de" * 16)
+        (jd / "classification.json").write_text(json.dumps({"items": [{"job_id": "dd" * 16, "raw": {
+            "guard_attempt": "df" * 16}}]}), encoding="utf-8")
+        if missing == "mismatch_both_dirs":                # the classification's attempt dir exists too
+            (jd / ("attempt-" + "df" * 16)).mkdir()
+    elif missing == "guard_job":
+        job_identity(jd, "ee" * 16, "de" * 16)
+    else:
+        job_identity(jd, "dd" * 16, "de" * 16, **{missing: False})
+    assert _fn("_attempt_of")(d, "dd" * 16) is None, missing
+    led = _fn("ledger_from_disk")(work, exclude=None)
+    assert led["uncertain"] is not None, (missing, led)
+
+
+def test_R4_3_a_verified_unadjudicated_raw_timeout_counts_once(tmp_path):
+    work, a, d = ledger_work(tmp_path)
+    s = work / "s1_e/session-000"
+    job_identity(s / "jobs" / ("ef" * 16), "ef" * 16, "fa" * 16)
+    (s / "batch_000_state.json").write_text(json.dumps({
+        "batch_id": "000", "batch": ["ef" * 16], "done": [], "labels": {"ef" * 16: "timeout"}, "results": {},
+        "stopped": True, "stop_reason": "timeout: " + "ef" * 16, "pending": [],
+        "config": {"config_id": "s1_e"}}), encoding="utf-8")
+    led = _fn("ledger_from_disk")(work, exclude=None)
+    assert led["uncertain"] is None and led["used"] == 4 and ["s1_e", "000", "ef" * 16, "fa" * 16] in led["events"]
+    assert _fn("ledger_from_disk")(work, exclude=("s1_e", "000"))["used"] == 3, "the candidate is excluded"
+
+
 
 
 # ------------------------------------------------------------------------- wiring: the module decides (9f68eb98)
@@ -761,13 +876,13 @@ def test_F2_a_stage_B_reissued_with_other_bytes_under_the_same_go_ref_breaks_the
     rep = run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
     assert rep["go_stage"]["sha256"] == sha(coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_B.json")
     _acceptance(tmp_path, "s1_x/a", "accepted_clean")
-    write_stage(tmp_path, root, "B", operator_ref="operator-reissued")          # same go_ref, other bytes
+    write_stage(tmp_path, root, "B", operator_authorization_ref="operator-reissued")    # same go_ref, other bytes
     with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*stage B"):
         run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
 
 
 @pytest.mark.parametrize("over", [{"driver_sha256": "0" * 64}, {"timeout_policy_sha256": "0" * 64},
-                                  {"plan_sha256": "0" * 64}, {"authorizes": ["session", "x"]}])
+                                  {"plan_sha256": "0" * 64}, {"operations": ["session", "x"]}])
 def test_F3_a_stage_B_record_that_binds_other_code_or_is_not_stage_B_is_refused(tmp_path, over):
     """Finding 3: only tp.go_stage_problems sees these (the file exists; no acceptance hash is involved)."""
     root, _ = toy(tmp_path, items=items(), completion=False)
@@ -875,3 +990,477 @@ def test_R2_an_earlier_report_with_an_edited_identity_is_refused_even_when_reacc
     _acceptance(tmp_path, "s1_x/a", "accepted_clean")                     # re-accepted over the edited bytes
     with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*identity"):
         run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+
+
+# ===================================================================================== fix round 3 (Codex d790204)
+def _refusal():
+    return (cr_coord.CoordError, _drv().HarnessRefused)
+
+
+# --- review R1 / ruling c33b0e84/R2: abundant nominal capacity + ONE keyless event rejects admission
+@pytest.mark.parametrize("kind", ["keyless_refusal", "unverified_attempt"])
+def test_R1_one_keyless_event_elsewhere_rejects_admission_despite_abundant_capacity(tmp_path, kind):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    other = tmp_path / "work" / "s1_other" / "session-000"
+    if kind == "keyless_refusal":
+        (other / "adjudication").mkdir(parents=True)
+        (other / "adjudication" / "timeout_000.json").write_text(json.dumps({
+            "result": "refused", "event_key": None, "config_id": "s1_other", "batch_id": "000"}), encoding="utf-8")
+    else:                                         # a raw stopped timeout whose attempt cannot be verified
+        other.mkdir(parents=True)
+        (other / "batch_000_state.json").write_text(json.dumps({
+            "batch_id": "000", "batch": ["ab" * 16], "done": [], "labels": {"ab" * 16: "timeout"}, "results": {},
+            "stopped": True, "stop_reason": "timeout: " + "ab" * 16, "pending": [],
+            "config": {"config_id": "s1_other"}}), encoding="utf-8")
+    calls = []
+    rep = run(root, tmp_path, _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    a = adj(tmp_path, "000")
+    bad = {k for k, v in a["checks"].items() if not v["ok"]}
+    assert a["result"] == "refused" and bad == {"A8"} and "uncertain" in a["checks"]["A8"]["why"], a["checks"]
+    assert a["budget"]["used_before"] in (None, 0, 1), "nominal capacity was abundant (at most 1 of 4 used)"
+    assert not (sroot(tmp_path) / "batch_000_resolution.json").exists()
+    assert not (tmp_path / "work/s1_x__a/batch_001.json").exists() and screen_calls(calls) == IDS[:6]
+    assert rep["stop"]["kind"] == "timeout" and "refused" in rep["stop"]["detail"]
+
+
+# --- review R2 / Plan binding: the historical plan is immutable; policy/2 has its own pinned plan identity
+HIST_SHA = "89457cfac0f80560b5dd670318f6eb3de9210eb03df5c57f844032efa8a39d8c"
+
+
+def _plans() -> Path:
+    return Path(_drv().__file__).resolve().parent / "plans"
+
+
+def test_R2_the_historical_plan_keeps_its_original_path_and_bytes():
+    p = _plans() / "sampling_v2.json"
+    assert p.is_file() and sha(p) == HIST_SHA, "the historically referenced blob at its original path"
+    assert not (_plans() / "sampling_v2_policy1.json").exists(), "no renamed copy stands in for it"
+    lb = _tp().LEGACY_BRIDGES["s1_journal"]
+    assert Path(lb["plan_path"]).resolve() == p.resolve() and lb["plan_sha256"] == HIST_SHA
+    assert Path(_fn("LEGACY_PLAN_PATH")).resolve() == p.resolve()
+    old = json.loads(p.read_text(encoding="utf-8"))
+    assert old["schema"] == "a3-t15cp2-sampling/2" and old["plan_version"] == 2
+    assert old["driver"]["sha256"] == lb["driver_sha256"], "it still binds the policy/1 driver it was built for"
+
+
+def test_R2_the_policy2_plan_is_a_distinct_identity_that_pins_the_policy_module():
+    new = Path(_fn("PLAN_PATH"))
+    assert new.name == "sampling_v2p2.json" and new.resolve() != (_plans() / "sampling_v2.json").resolve()
+    plan = json.loads(new.read_text(encoding="utf-8"))
+    assert plan["schema"] == _fn("P2_PLAN_SCHEMA") and plan["schema"] != "a3-t15cp2-sampling/2"
+    assert plan["plan_version"] == _fn("P2_PLAN_VERSION") and plan["plan_version"] != 2
+    assert plan["timeout_policy"] == {"rel": "research/s1/cr_tools/cr_timeout_policy.py",
+                                      "sha256": sha(_tp().__file__), "version": "timeout-nonkill/1",
+                                      "policy_version": "a3-t15cp2-policy/2"}
+    assert plan["driver"]["sha256"] == sha(_drv().__file__) and plan["probe"]["sha256"] == sha(_fn("PROBE_PATH"))
+    sup = plan["supersedes"]
+    assert sup["path"] == "research/s1/cr_tools/plans/sampling_v2.json" and sup["sha256"] == HIST_SHA and sup["reason"]
+    assert _fn("plan_pin_problems")(plan) == []
+
+
+def test_R2_the_rebuild_changed_bindings_only_and_the_frozen_selection_is_identical():
+    """Independent comparison of the frozen sample ids / order / eligibility / seed (none) / strata between the
+    historical and the policy/2 plans: no resampling, no top-up, no reselection."""
+    old = json.loads((_plans() / "sampling_v2.json").read_text(encoding="utf-8"))
+    new = json.loads(Path(_fn("PLAN_PATH")).read_text(encoding="utf-8"))
+    for k in ("algorithm_revision", "purpose", "scope", "source", "classifier", "selection", "eligible_total",
+              "diagnostic_children_ceiling", "eligibility", "builder", "bounds", "predecessor", "planned_root"):
+        assert new[k] == old[k], k
+    assert old["selection"]["randomness"] == "none" == new["selection"]["randomness"], "no seed exists to change"
+    assert [c["config"] for c in new["configs"]] == [c["config"] for c in old["configs"]] and len(old["configs"]) == 12
+    for o, n in zip(old["configs"], new["configs"]):
+        for k in ("calibration_batch", "eligible", "strata", "kept_order_sha256", "kept_count", "inventory_sha256",
+                  "filtered_sha256", "module_rel", "source_sha256", "preflight"):
+            assert n[k] == o[k], (o["config"], k)
+        assert n == o, o["config"]
+    changed = {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
+    assert changed == {"schema", "plan_version", "status", "driver", "timeout_policy", "rebinder",
+                       "supersedes"}, changed
+
+
+DRIFT = "ab" * 32
+
+
+def _drift(monkeypatch):
+    """A policy-module-ONLY drift: the module's bytes now hash differently; driver, probe, classifier, plan and
+    every other input are unchanged."""
+    assert hasattr(_drv(), "_policy_module_sha"), "cr_calibrate._policy_module_sha exists (one module hash source)"
+    monkeypatch.setattr(_drv(), "_policy_module_sha", lambda: DRIFT)
+
+
+@pytest.mark.parametrize("case,fn", [
+    ("module_sha", lambda p: p["timeout_policy"].update(sha256="0" * 64)),
+    ("module_rel", lambda p: p["timeout_policy"].update(rel="research/s1/cr_tools/other.py")),
+    ("module_version", lambda p: p["timeout_policy"].update(version="timeout-nonkill/2")),
+    ("module_policy", lambda p: p["timeout_policy"].update(policy_version="a3-t15cp2-policy/1")),
+    ("module_missing", lambda p: p.pop("timeout_policy")),
+    ("legacy_identity", lambda p: p.update(schema="a3-t15cp2-sampling/2", plan_version=2)),
+])
+def test_PB_plan_validation_refuses_any_policy_module_pin_difference(tmp_path, case, fn):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    p = Path(root).parent / "plan.json"
+    plan = json.loads(p.read_text(encoding="utf-8"))
+    assert "timeout_policy" in plan, "the toy plan pins the policy module (policy/2 plan identity)"
+    fn(plan)
+    p.write_text(json.dumps(plan), encoding="utf-8")
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"sampling plan"):
+        run(root, tmp_path, _test_exec_factory=factory(calls=calls))
+    assert calls == [] and not (tmp_path / "work" / "s1_x__a").exists(), case
+
+
+def test_PB_plan_validation_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    write_stage(tmp_path, root, "B", timeout_policy_sha256=DRIFT)
+    _drift(monkeypatch)
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"sampling plan.*timeout policy module"):
+        run(root, tmp_path, _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+def test_PB_the_stage_A_gate_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
+    """Stage A re-issued over the drifted module (so the GO's own module hash matches): only the plan pin sees it."""
+    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
+    t = _tables(legacy, halts)
+    write_stage(tmp_path, root, "A", timeout_policy_sha256=DRIFT)
+    _drift(monkeypatch)
+    with pytest.raises(_refusal(), match=r"stage A.*pin"):
+        _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
+    with pytest.raises(_refusal(), match=r"stage A.*pin"):
+        _fn("waive_halt")(tmp_path / "work", "s1_x/b", go_ref=GO, operator_ref="op", _test_coord_root=coord(tmp_path),
+                          **t)
+    assert not (tmp_path / "work/s1_x__a/legacy_bridge.json").exists()
+    assert not (tmp_path / "work/s1_x__b/halt_waiver.json").exists()
+
+
+def test_PB_the_stage_B_gate_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
+    """The drift starts after plan validation; stage A and B were re-issued over it: only the plan pin sees it."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    write_stage(tmp_path, root, "A", timeout_policy_sha256=DRIFT)
+    write_stage(tmp_path, root, "B", timeout_policy_sha256=DRIFT)
+    real = _drv()._check_stage
+
+    def late(*a, **k):
+        _drift(monkeypatch)
+        return real(*a, **k)
+    monkeypatch.setattr(_drv(), "_check_stage", late)
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"stage B.*pin"):
+        run(root, tmp_path, _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+def test_PB_admission_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+
+    def on_call(kind, job):
+        if job == IDS[5]:
+            _drift(monkeypatch)
+    rep = run(root, tmp_path, _test_exec_factory=_with_hook(tfactory([IDS[5]]), on_call))
+    a = adj(tmp_path, "000")
+    assert a["result"] == "refused" and not a["checks"]["A6"]["ok"], a["checks"]
+    assert "timeout policy module" in a["checks"]["A6"]["why"], a["checks"]["A6"]
+    assert not (sroot(tmp_path) / "batch_000_resolution.json").exists()
+    assert not (tmp_path / "work/s1_x__a/batch_001.json").exists() and rep["stop"]["kind"] == "timeout"
+
+
+@pytest.mark.parametrize("lineage", ["bridge_and_waiver", "policy2_chain"])
+def test_PB_predecessor_chain_acceptance_refuses_a_policy_module_only_drift(tmp_path, monkeypatch, lineage):
+    """The drift starts after both GO gates passed: only the pin check of the progression boundary sees it."""
+    if lineage == "bridge_and_waiver":
+        root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
+        cfg, kw = "s1_x/c", dict(required=req, **t)
+    else:
+        root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+        run(root, tmp_path, "s1_x/a", _test_exec_factory=tfactory([IDS[5]]))
+        _acceptance(tmp_path, "s1_x/a", "accepted_censored")
+        assert run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())["stop"] is None, "the chain passes"
+        import shutil
+        shutil.rmtree(tmp_path / "work" / "s1_x__b")
+        cfg, kw = "s1_x/b", {}
+    real = _drv()._check_order
+
+    def late(*a, **k):
+        _drift(monkeypatch)
+        return real(*a, **k)
+    monkeypatch.setattr(_drv(), "_check_order", late)
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"pin"):
+        run(root, tmp_path, cfg, _test_exec_factory=factory(calls=calls), **kw)
+    assert calls == []
+
+
+# --- review R3 / ruling c33b0e84/R1: stage records bind roots, scope, identities; write-once; wired in the driver
+def test_R3_create_go_stage_is_write_once_and_validation_never_rewrites(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    pa = _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "A"))
+    assert Path(pa) == coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_A.json"
+    before_a = Path(pa).read_bytes()
+    with pytest.raises(_refusal(), match=r"exists"):
+        _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "A", reviewer_decision_ref="another"))
+    assert Path(pa).read_bytes() == before_a, "creation refuses an existing destination"
+    pb = _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "B"))
+    before_b, m = Path(pb).read_bytes(), (Path(pa).stat().st_mtime_ns, Path(pb).stat().st_mtime_ns)
+    rep = run(root, tmp_path, _test_exec_factory=factory())
+    assert rep["stop"] is None and rep["go_stage"]["sha256"] == sha(pb) and rep["go_stage"]["stage_a_sha256"] == sha(pa)
+    assert (Path(pa).read_bytes(), Path(pb).read_bytes()) == (before_a, before_b)
+    assert (Path(pa).stat().st_mtime_ns, Path(pb).stat().st_mtime_ns) == m, "validation re-reads, never rewrites"
+
+
+@pytest.mark.parametrize("over", [{"schema": "x"}, {"stage": "C"}, {"go_ref": "../escape"}, {"go_ref": None}])
+def test_R3_create_go_stage_refuses_a_record_that_is_not_a_stage_record(tmp_path, over):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    with pytest.raises(_refusal()):
+        _fn("create_go_stage")(coord(tmp_path), dict(stage_rec(tmp_path, root, "A"), **over))
+    assert not list((coord(tmp_path)).rglob("stage_*.json"))
+
+
+def test_R3_stage_B_refuses_another_stage_A_record_through_the_driver(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    write_stage(tmp_path, root, "B")                                     # binds the stage A it found
+    write_stage(tmp_path, root, "A", reviewer_decision_ref="another decision")   # another valid A, same go_ref
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"stage B.*stage A"):
+        run(root, tmp_path, _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+def test_R3_stage_B_refuses_an_invalid_stage_A_record_even_when_its_hash_is_bound(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    write_stage(tmp_path, root, "A", bounds={"sampled_jobs": 24, "completions": 0})
+    write_stage(tmp_path, root, "B")                                     # binds THOSE bytes
+    with pytest.raises(cr_coord.CoordError, match=r"stage B.*stage A"):
+        run(root, tmp_path, _test_exec_factory=factory())
+
+
+@pytest.mark.parametrize("root_key", ["work_root", "src_root", "coord_root"])
+def test_R3_stage_B_refuses_mismatched_roots_even_with_matching_code(tmp_path, root_key):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    rec = stage_rec(tmp_path, root, "B")
+    write_stage(tmp_path, root, "B", roots=dict(rec["roots"], **{root_key: str(tmp_path / "elsewhere")}))
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"stage B"):
+        run(root, tmp_path, _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+def test_R3_stage_B_refuses_a_config_outside_its_allowlist(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    write_stage(tmp_path, root, "B", configs=["s1_x/b"])
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"stage B"):
+        run(root, tmp_path, "s1_x/a", _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+@pytest.mark.parametrize("over", [{"bounds": {"sampled_jobs": 1, "completions": 0}},
+                                  {"configs": {"bridge-legacy": [], "waive-halt": ["s1_x/b"]}},
+                                  {"configs": {"bridge-legacy": ["s1_x/a", "s1_x/c"], "waive-halt": ["s1_x/b"]}},
+                                  {"inventory_sha256": {}}, {"source_manifest_sha256": "0" * 64}])
+def test_R3_stage_A_refuses_any_write_outside_its_named_scope(tmp_path, monkeypatch, over):
+    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
+    t = _tables(legacy, halts)
+    write_stage(tmp_path, root, "A", **over)
+    with pytest.raises(_refusal(), match=r"stage A"):
+        _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
+    with pytest.raises(_refusal(), match=r"stage A"):
+        _fn("waive_halt")(tmp_path / "work", "s1_x/b", go_ref=GO, operator_ref="op", _test_coord_root=coord(tmp_path),
+                          **t)
+    assert not (tmp_path / "work/s1_x__a/legacy_bridge.json").exists()
+    assert not (tmp_path / "work/s1_x__b/halt_waiver.json").exists()
+
+
+@pytest.mark.parametrize("which", ["bridge_sha256", "waiver_sha256"])
+def test_R3_stage_B_binds_the_bridge_and_waiver_bytes(tmp_path, monkeypatch, which):
+    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
+    pa = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO / "s1_x__a.json"
+    pb = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO / "s1_x__b.json"
+    cid = "s1_x/a" if which == "bridge_sha256" else "s1_x/b"
+    write_stage(tmp_path, root, "B", acceptances={"s1_x/a": sha(pa), "s1_x/b": sha(pb)}, **{which: {cid: "0" * 64}})
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"stage B"):
+        run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(calls=calls), **t)
+    assert calls == []
+
+
+def test_R3_the_session_validates_stage_A_and_stage_B_through_the_module(tmp_path, monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    seen = []
+    real = _tp().go_stage_problems
+    monkeypatch.setattr(_tp(), "go_stage_problems", lambda rec, **k: seen.append(k["stage"]) or real(rec, **k))
+    assert run(root, tmp_path, _test_exec_factory=factory())["stop"] is None
+    assert sorted(seen) == ["A", "B"], seen
+
+
+# --- ruling c33b0e84/R3: the read-only continuation time check (645 + 405 = 1050 s) and its durable refusal
+@pytest.mark.parametrize("left,continues", [(1049.999, False), (1050.0, True), (1050.001, True)])
+def test_TR3_the_continuation_time_check_boundaries(tmp_path, left, continues):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    assert _fn("continuation_reserve_s")() == 1050.0
+    t = [0.0]
+
+    def on_call(kind, job):
+        if job == IDS[5]:
+            t[0] = 10800 - left
+    rep = run(root, tmp_path, clock=lambda: t[0], _test_exec_factory=_with_hook(tfactory([IDS[5]]), on_call))
+    s = sroot(tmp_path)
+    if continues:
+        assert rep["stop"] is None and (tmp_path / "work/s1_x__a/batch_001.json").exists(), rep["stop"]
+        return
+    disk = read(tmp_path / "work/s1_x__a/report_session-000.json")
+    assert disk["stop"]["kind"] == "fence" and "session_budget" in disk["stop"]["detail"], "durable refusal"
+    assert not (s / "adjudication").exists() and not (s / "batch_000_resolution.json").exists()
+    assert not (tmp_path / "work/s1_x__a/batch_001.json").exists()
+    st = read(s / "batch_000_state.json")
+    assert st["labels"][IDS[5]] == "timeout" and st["stop_reason"] == f"timeout: {IDS[5]}", "the raw timeout is kept"
+    assert disk["screening"]["state_sha256"] == sha(s / "batch_000_state.json"), "state bytes preserved"
+    led = _fn("ledger_from_disk")(tmp_path / "work", exclude=None)
+    assert led["uncertain"] is None and led["events"] == [["s1_x/a", "000", IDS[5], att(IDS[5])]], \
+        "the keyed raw unadjudicated timeout counts once"
+
+
+def _rem(sroot_, clock):
+    try:
+        return _fn("_remaining")(sroot_, clock)
+    except Exception as exc:                       # noqa: BLE001 - RED is an assertion, never an exception
+        return f"raised {type(exc).__name__}"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "100", None])
+def test_TR3_an_invalid_clock_gives_no_remaining_time(tmp_path, value):
+    (tmp_path / "session.json").write_text(json.dumps({"started": 0.0}), encoding="utf-8")
+    assert _rem(tmp_path, lambda: value) is None, value
+
+
+def test_TR3_a_reversed_or_unreadable_session_clock_gives_no_remaining_time(tmp_path):
+    p = tmp_path / "session.json"
+    assert _rem(tmp_path, lambda: 0.0) is None, "no session.json"
+    for started in ("x", True, None, [1]):
+        p.write_text(json.dumps({"started": started}), encoding="utf-8")
+        assert _rem(tmp_path, lambda: 5.0) is None, started
+    p.write_text(json.dumps({"started": 100.0}), encoding="utf-8")
+    assert _rem(tmp_path, lambda: 50.0) is None, "a reversed clock"
+
+    def boom():
+        raise OSError("clock")
+    assert _rem(tmp_path, boom) is None
+    assert _rem(tmp_path, lambda: 100.0 + 9750.0) == 1050.0
+
+
+def test_TR3_a_crash_before_the_refusal_is_published_halts_the_next_config(tmp_path, monkeypatch):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    t = [0.0]
+
+    def on_call(kind, job):
+        if job == IDS[5]:
+            t[0] = 10800 - 1000.0
+    real = _drv()._finish
+
+    def no_report(rep, croot, sroot_, t0):
+        raise OSError("synthetic crash before the refusal report")
+    monkeypatch.setattr(_drv(), "_finish", no_report)
+    with pytest.raises(OSError):
+        run(root, tmp_path, "s1_x/a", clock=lambda: t[0], _test_exec_factory=_with_hook(tfactory([IDS[5]]), on_call))
+    monkeypatch.setattr(_drv(), "_finish", real)
+    assert not (tmp_path / "work/s1_x__a/report_session-000.json").exists()
+    _acceptance_dir = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO
+    assert not _acceptance_dir.exists()
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
+
+
+# --- ruling c33b0e84/R4.1, connected: a REAL diagnosis pair admits an import-invalid item, then a timeout follows
+def _ii_toy(tmp_path):
+    from test_cr_calibrate_p2 import GENUINE, GENUINE_ITEM, RUNTIME_TAIL, genuine_items
+    hx = {f"j{i:02d}": f"{i:02d}" + "e" * 30 for i in range(24)}
+    its = genuine_items(special={"j05": dict(GENUINE_ITEM)})
+    for it in its:
+        it["job_id"] = hx[it["job_id"]]
+    root, _ = toy(tmp_path, items=its, module_src=GENUINE + RUNTIME_TAIL, completion=False)
+    return root, hx["j05"], hx["j10"]
+
+
+def _ii_factory(ii, to, calls, on_timeout=None):
+    from test_cr_calibrate_p2 import cr_factory
+    base = cr_factory({ii: {}}, calls)
+
+    def make(cfg):
+        inner = base(cfg)
+
+        def seam(item, copy_root, job_dir):
+            if item["job_id"] == to:
+                calls.append(("screen", to))
+                if on_timeout:
+                    on_timeout(Path(job_dir).parent / ii)
+                return write_timeout_records(Path(job_dir), to)
+            return inner(item, copy_root, job_dir)
+        seam.synthetic = True
+        return seam
+    return make
+
+
+@pytest.mark.parametrize("tamper", [None, "control_bytes", "disposition_removed", "policy_result_reason"])
+def test_R4_1_connected_an_earlier_import_invalid_item_must_verify_end_to_end(tmp_path, tamper):
+    from test_cr_calibrate_p2 import runner_spy
+    root, ii, to = _ii_toy(tmp_path)
+
+    def on_timeout(jd):
+        if tamper == "control_bytes":
+            p = jd / "dg" / "control.json"
+            p.write_bytes(p.read_bytes() + b" ")
+        elif tamper == "disposition_removed":
+            (jd / "dg" / "disposition.json").unlink()
+        elif tamper == "policy_result_reason":
+            p = jd / "policy_result.json"
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            rec["reason"] = "label:error/error:collection"
+            p.unlink()
+            p.write_text(json.dumps(rec), encoding="utf-8")
+    calls = []
+    rep = run(root, tmp_path, _test_exec_factory=_ii_factory(ii, to, calls, on_timeout),
+              _test_diag_runner=runner_spy([]))
+    st = read(sroot(tmp_path) / "batch_000_state.json")
+    assert st["results"][ii]["driver_disposition"] == "import-invalid-candidate" and ii in st["done"]
+    a = adj(tmp_path, "000")
+    if tamper is None:
+        assert a["result"] == "admitted", a["checks"]
+        assert rep["stop"] is None and (tmp_path / "work/s1_x__a/batch_001.json").exists(), rep["stop"]
+        return
+    assert a["result"] == "refused" and not a["checks"]["A1"]["ok"], (tamper, a["checks"])
+    assert "import-invalid" in a["checks"]["A1"]["why"], a["checks"]["A1"]
+    assert not (sroot(tmp_path) / "batch_000_resolution.json").exists() and rep["stop"]["kind"] == "timeout"
+
+
+def test_R3_stage_B_refuses_a_session_of_a_bridged_or_waived_config(tmp_path, monkeypatch):
+    """The allowlist itself is the plan's (configs after the bridged / waived prefix), so only the per-session
+    config check sees a stage B session of config 1 or 2 (here s1_x/a, s1_x/b) - refused before any work."""
+    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
+    for cfg in ("s1_x/a", "s1_x/b"):
+        with pytest.raises(cr_coord.CoordError, match=r"stage B.*session of"):
+            run(root, tmp_path, cfg, required=req, _test_exec_factory=factory(), **t)
+
+
+# ---- fix round 3, coordinator addition: the P2 admission fence's clock (same weakness as _remaining) --------------
+def _diagnoser(tmp_path, started, now):
+    (tmp_path / "session.json").write_text(json.dumps({"started": started}), encoding="utf-8")
+    return _fn("Diagnoser")(eligible=[], clock=lambda: now, session_root=tmp_path, src_root=tmp_path, copy_paths=[],
+                            cfg=None, pin={}, plan_summary={}, probe_sha="", runner=lambda *a, **k: None,
+                            protected=[])
+
+
+@pytest.mark.parametrize("started,now", [
+    (float("nan"), 100.0), (0.0, float("nan")), (float("-inf"), 100.0), (0.0, float("inf")),
+    ("0", 100.0), (True, 100.0), (0.0, "100"), (None, 100.0), (100.0, 50.0)])
+def test_FR3_diagnoser_fence_refuses_an_invalid_or_reversed_clock(tmp_path, started, now):
+    """A non-finite, bool, string, null or reversed parent clock must never read as 'enough time' (NaN < need is
+    False): the P2 fence halts with budget, before any diagnosis child starts."""
+    d = _diagnoser(tmp_path, started, now)
+    with pytest.raises(_fn("DiagnosisHalt")) as e:
+        d._need("control", 1.0)
+    assert str(e.value).startswith("budget:")
+
+
+def test_FR3_diagnoser_fence_still_admits_a_valid_clock(tmp_path):
+    d = _diagnoser(tmp_path, 0.0, 100.0)
+    assert d._need("control", 1.0) == float(_fn("SESSION_LENGTH_S")) - 100.0

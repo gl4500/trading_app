@@ -77,10 +77,10 @@ automatic fallback; a config with fewer than 24 clean measurements finishes its 
 cap (a top-up design needs its own prospective IDs / budget and GO). validate_plan's 1..24 range is unchanged.
 
 15c-P2 (Codex PROVENANCE_P_RULING, design P; Claude amendments A1-A4; policy POLICY_VERSION, report schema SCHEMA):
- * The calibration ids come from the EXTERNAL sampling plan v2 (plans/sampling_v2.json, built by build_sampling_v2.py,
-   default PLAN_PATH; the CLI cannot choose another). validate_plan refuses on any binding mismatch: schema /
-   version / algorithm revision, this driver's and the probe's raw-byte sha256 and the policy version, the AST
-   classifier version + source sha256, the bounds, the src_root manifest sha256 + entry count, every pre-flight
+ * The calibration ids come from the EXTERNAL sampling plan (15c-P2: plans/sampling_v2.json by build_sampling_v2.py;
+   15c-P3: plans/sampling_v2p2.json = PLAN_PATH; the CLI cannot choose another). validate_plan refuses on any binding
+   mismatch: schema / version / algorithm revision, this driver's and the probe's raw-byte sha256 and the policy
+   version, the AST classifier version + source sha256 (15c-P3: and the timeout-policy module pin), the bounds, the src_root manifest sha256 + entry count, every pre-flight
    record hash + the record-list sha256, the config's inventory raw + filtered sha256, its source, its kept count and
    order (== cr_coord.order_items), its strata counts / allocations, its calibration batch and eligible ids
    (RECOMPUTED with the pure functions below), the universe total and eligible total, and the predecessor halt
@@ -144,6 +144,20 @@ facts from disk, calls it, and acts. POLICY_VERSION a3-t15cp2-policy/2, TIMEOUT_
    mtime selection.
  * The report adds dispositions, continuations, screening_end, screening_label, final_label and accounting_v2
    (K / S / T / P / Q / N, import-invalid on its own, the censored score K/(K+S) or null "not_defined", K/N).
+ * Fix round 3 (Codex exact-head review of d790204 R1-R3; rulings c33b0e84 R1-R4 + Plan binding):
+   - Plan identity: the policy/2 plan is plans/sampling_v2p2.json (P2_PLAN_SCHEMA a3-t15cp3-sampling-v2p2/1, version
+     2p2, rebound by build_sampling_v2p2.py: bindings only, the frozen selection byte-identical). It pins the
+     driver, the probe, the classifier AND cr_timeout_policy.py (rel + sha256, plan_pin_problems), checked at plan
+     validation, at both GO gates, at execution admission (A6) and at the predecessor-chain acceptance. The
+     historical plans/sampling_v2.json (89457cfa...) stays at its original path; the legacy bridge points there.
+   - Stage records (s1-t15c-go-stage/1) bind the canonical roots, the code / plan / inventory / source-manifest
+     identities, the operations, config ids and bounds and two free-text references (recorded, never authority).
+     Stage A: only the two named writes, zero sampled jobs. Stage B: stage A's record sha256, the bridge / waiver /
+     acceptance hashes, the allowlisted configs in order. create_go_stage is write-once (library only, no CLI).
+   - The event ledger: any missing / malformed identity, unknown source or non-list input is UNCERTAIN (HALT); the
+     keyless count is diagnostic only. An attempt id counts only when verified (guard.json == classification).
+   - Admission also verifies each earlier import-invalid done item's diagnosis lineage end to end and the state /
+     policy_result.json semantic binding; the continuation time check refuses invalid clocks.
 
 CLI (by path, with the testenv interpreter and -B; no PYTHONPATH needed - the harness comes from --src-root, which
 must not be inside a git tree; use a short --work-root, see the path budget):
@@ -185,7 +199,12 @@ COORD_ROOT = Path("C:/Users/gl450/.coordination/trading_app")
 GO_DIR = "s1_t15c_policy2_go"                         # <COORD_ROOT>/<GO_DIR>/<go_ref>/stage_<A|B>.json
 ACCEPT_DIR = "s1_t15c_policy2_acceptance"             # <COORD_ROOT>/<ACCEPT_DIR>/<go_ref>/<config tag>.json
 GO_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# fix round 3 (review R2, Plan binding): policy/2 sessions read a DISTINCTLY identified prospective plan
+# (plans/sampling_v2p2.json) that also pins the timeout-policy module; the historically referenced plan
+# (plans/sampling_v2.json, schema a3-t15cp2-sampling/2, sha256 89457cfa...) stays immutable at its original path.
 PLAN_SCHEMA = "a3-t15cp2-sampling/2"
+P2_PLAN_SCHEMA = "a3-t15cp3-sampling-v2p2/1"
+P2_PLAN_VERSION = "2p2"
 ALGORITHM_REVISION = "two-strata-midpoint/1"
 CLASSIFIER_VERSION = "body-position/1"
 PROBE_SCHEMA = "a3-t15cp2-probe/2"           # fix round 1: pre-import validation + amended A2 barrier
@@ -202,8 +221,11 @@ PROBE_SCOPE = ("probe context matches the selected import path / environment fac
                "sqlite3, ctypes and ctypes.wintypes (and Cosmic Ray) before the target in both modes, so the set of "
                "modules present before the import differs from collection (fix round 4, m4)")
 TOOLS_DIR = Path(__file__).resolve().parent
-PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2.json"
+PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2p2.json"           # fix round 3: the policy/2 plan identity
+LEGACY_PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2.json"      # the historical plan, never rewritten
 PROBE_PATH = TOOLS_DIR / "cr_import_probe.py"
+POLICY_MODULE_REL = "research/s1/cr_tools/cr_timeout_policy.py"
+POLICY_MODULE_PATH = TOOLS_DIR / "cr_timeout_policy.py"
 DISPOSITION = "import-invalid-candidate"
 CANON_ERROR = "label:error/error:collection"
 SAMPLE_SIZE = 24
@@ -231,6 +253,13 @@ def diagnosis_reserve_s() -> float:
 def admission_reservation_s() -> float:
     """P2: an ELIGIBLE item starts only with at least the original fence plus both children left (645 s)."""
     return ORIGINAL_FENCE_S + diagnosis_reserve_s()
+
+
+def continuation_reserve_s() -> float:
+    """15c-P3 (ruling c33b0e84/R3): a continuation batch starts only with the admission reservation plus one more
+    original fence left (645 + 405 = 1050 s): a conservative operational constraint, NOT the harness's single-item
+    fence and not an empirical guarantee."""
+    return admission_reservation_s() + ORIGINAL_FENCE_S
 
 
 def expected_bounds() -> dict:
@@ -523,9 +552,48 @@ def _plan_refuse(path, what: str):
     _refuse(f"sampling plan {path}: {what}: refused")
 
 
+def _policy_module_sha() -> str:
+    """The sha256 of the timeout-policy module this driver imported (ONE source for every boundary)."""
+    return _sha(tp.__file__)
+
+
+def policy_module_pin() -> dict:
+    """Fix round 3 (Plan binding): what the policy/2 plan pins for cr_timeout_policy.py."""
+    return {"rel": POLICY_MODULE_REL, "sha256": _policy_module_sha(), "version": TIMEOUT_POLICY,
+            "policy_version": POLICY_VERSION}
+
+
+def plan_pin_problems(plan) -> list:
+    """Fix round 3 (review R2, Plan binding): the policy/2 plan identity and its code pins - driver, import probe,
+    AST classifier AND the timeout-policy module (path + sha256) - against the bytes this process runs. Checked at
+    plan validation, at both GO gates, at execution admission and at the predecessor-chain acceptance."""
+    if not isinstance(plan, dict):
+        return ["the plan is not a record"]
+    out = []
+    if plan.get("schema") != P2_PLAN_SCHEMA or plan.get("plan_version") != P2_PLAN_VERSION:
+        out.append(f"schema is not {P2_PLAN_SCHEMA} version {P2_PLAN_VERSION} (the policy/2 plan identity)")
+    drv = plan.get("driver") if isinstance(plan.get("driver"), dict) else {}
+    if drv.get("sha256") != _sha(__file__):
+        out.append("it binds another driver (driver sha256)")
+    if drv.get("policy_version") != POLICY_VERSION or drv.get("schema") != SCHEMA:
+        out.append(f"driver policy version / report schema is not {POLICY_VERSION} / {SCHEMA}")
+    prb = plan.get("probe") if isinstance(plan.get("probe"), dict) else {}
+    if not PROBE_PATH.is_file() or prb.get("sha256") != _sha(PROBE_PATH) or prb.get("schema") != PROBE_SCHEMA:
+        out.append("it binds another import probe (probe sha256 / schema)")
+    cls = plan.get("classifier") if isinstance(plan.get("classifier"), dict) else {}
+    if cls.get("version") != CLASSIFIER_VERSION or cls.get("source_sha256") != classifier_source_sha256():
+        out.append("the AST classifier version / source sha256 differs")
+    if Path(tp.__file__).resolve() != POLICY_MODULE_PATH.resolve():
+        out.append(f"the loaded timeout policy module {tp.__file__} is not {POLICY_MODULE_PATH}")
+    if not tp._same(plan.get("timeout_policy"), policy_module_pin()):
+        out.append("it binds another timeout policy module (timeout_policy rel / sha256 / version)")
+    return out
+
+
 def validate_plan(plan_path, src_root, config_id: str) -> tuple:
-    """15c-P2: load the EXTERNAL sampling plan v2 and refuse on any hash / binding mismatch (Codex ruling, plan-v2
-    binding fields). Returns (plan, its config entry, summary)."""
+    """15c-P2: load the EXTERNAL sampling plan and refuse on any hash / binding mismatch (Codex ruling, plan-v2
+    binding fields). Fix round 3: the policy/2 plan identity (P2_PLAN_SCHEMA / P2_PLAN_VERSION) and plan_pin_problems -
+    driver, probe, classifier and the timeout-policy module. Returns (plan, its config entry, summary)."""
     p = Path(plan_path)
     if not p.is_file():
         _plan_refuse(p, "missing")
@@ -534,21 +602,13 @@ def validate_plan(plan_path, src_root, config_id: str) -> tuple:
         plan = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
         _plan_refuse(p, f"unreadable ({exc})")
-    if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA or plan.get("plan_version") != 2:
-        _plan_refuse(p, f"schema is not {PLAN_SCHEMA} version 2")
+    if not isinstance(plan, dict) or plan.get("schema") != P2_PLAN_SCHEMA or plan.get("plan_version") != P2_PLAN_VERSION:
+        _plan_refuse(p, f"schema is not {P2_PLAN_SCHEMA} version {P2_PLAN_VERSION}")
     if plan.get("algorithm_revision") != ALGORITHM_REVISION:
         _plan_refuse(p, f"algorithm revision is not {ALGORITHM_REVISION} (schema)")
-    drv = plan.get("driver") or {}
-    if drv.get("sha256") != _sha(__file__):
-        _plan_refuse(p, "it binds another driver (driver sha256)")
-    if drv.get("policy_version") != POLICY_VERSION or drv.get("schema") != SCHEMA:
-        _plan_refuse(p, f"driver policy version / report schema is not {POLICY_VERSION} / {SCHEMA}")
-    prb = plan.get("probe") or {}
-    if not PROBE_PATH.is_file() or prb.get("sha256") != _sha(PROBE_PATH) or prb.get("schema") != PROBE_SCHEMA:
-        _plan_refuse(p, "it binds another import probe (probe sha256 / schema)")
-    cls = plan.get("classifier") or {}
-    if cls.get("version") != CLASSIFIER_VERSION or cls.get("source_sha256") != classifier_source_sha256():
-        _plan_refuse(p, "the AST classifier version / source sha256 differs")
+    pins = plan_pin_problems(plan)
+    if pins:
+        _plan_refuse(p, "; ".join(pins))
     bounds = dict(plan.get("bounds") or {})
     cmin = bounds.pop("cap_min_measurements", None)
     if type(cmin) is not int or not 1 <= cmin <= SAMPLE_SIZE:
@@ -610,8 +670,9 @@ def validate_plan(plan_path, src_root, config_id: str) -> tuple:
         _plan_refuse(p, f"{config_id}: the eligible ids are not the batch's import-stratum ids")
     if entry.get("preflight") != cur["preflight"] or any(recs.get(r) != h for r, h in cur["preflight"].items()):
         _plan_refuse(p, f"{config_id}: its pre-flight records are not the plan's pre-flight record set")
-    summary = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "schema": PLAN_SCHEMA,
-               "config": config_id, "calibration_batch": entry["calibration_batch"], "eligible": entry["eligible"],
+    summary = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "schema": P2_PLAN_SCHEMA,
+               "plan_version": P2_PLAN_VERSION, "timeout_policy": dict(plan["timeout_policy"]), "config": config_id,
+               "calibration_batch": entry["calibration_batch"], "eligible": entry["eligible"],
                "strata": entry["strata"], "planned_root": plan["planned_root"],
                "predecessor_root": pred["root"], "eligible_total": plan["eligible_total"]}
     return plan, entry, summary
@@ -1151,11 +1212,17 @@ class Diagnoser:
 
     # -- the parent session clock (session.json, written by run_batch from the SAME clock): no fresh clock
     def remaining(self) -> float:
-        started = float(json.loads((self.sroot / "session.json").read_text(encoding="utf-8"))["started"])
-        now = float(self.clock())
-        if now < started:
+        """Seconds left; -inf (the fence halts) for an unreadable, non-finite, bool, non-numeric or reversed clock.
+        Fix round 3 (coordinator, same weakness as _remaining): float() accepted NaN / numeric strings / bools, and a
+        NaN never compares below the need, so it read as 'enough time'."""
+        try:
+            started = json.loads((self.sroot / "session.json").read_text(encoding="utf-8"))["started"]
+            now = self.clock()
+        except Exception:                     # noqa: BLE001 - unreadable / raising clock: no admission
             return float("-inf")
-        return float(SESSION_LENGTH_S) - (now - started)
+        if not tp.is_finite(started) or not tp.is_finite(now) or now < started:
+            return float("-inf")
+        return float(SESSION_LENGTH_S) - (float(now) - float(started))
 
     def _need(self, what: str, need: float):
         left = self.remaining()
@@ -1740,7 +1807,8 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
     plan_doc, entry, plan_sum = validate_plan(plan, src_root, cfg_id)              # 15c-P2: refuse on any mismatch
     stage = None
     if go_ref is not None:                                                         # 15c-P3: stage B binds the run
-        stage = _check_stage(coord, go_ref, "B", "session", plan, required)
+        stage = _check_stage(coord, go_ref, "B", "session", plan, required, work_root=work_root, src_root=src_root,
+                             tables=tables, config=cfg_id)
     order = _check_order(src_root, work_root, conf, go_ref, coord=coord, plan_doc=plan_doc, plan_sum=plan_sum,
                          tables=tables, stage=stage)
     protected = protected_paths(src_root)                                          # fix round 1 (A2)
@@ -1765,7 +1833,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
            "harness": {k: harness[k] for k in ("dir", "modules", "pinned_to_src_root")},
            "driver_sha256": _sha(__file__), "probe_sha256": probe_sha, "policy_version": POLICY_VERSION,
            "timeout_policy": {"version": TIMEOUT_POLICY, "module": str(Path(tp.__file__).resolve()),
-                              "sha256": _sha(tp.__file__)},
+                              "sha256": _policy_module_sha()},
            "go_ref": go_ref, "go_stage": stage, "inventory_sha256": _sha(inv_p),
            "plan": plan_sum, "bounds": expected_bounds(), "protected": protected, "probe_scope": PROBE_SCOPE,
            "identity": {k: identity[k] for k in ("config_id", "module_rel", "test_command_sha256", "cr_toml_sha256")},
@@ -1779,7 +1847,8 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
            "started_at": _now()}
     ctx = {"src_root": src_root, "work_root": work_root, "croot": croot, "sroot": sroot, "cfg_id": cfg_id,
            "sample": cal, "cp": cp, "identity": identity, "inv": inv, "inv_sha": _sha(inv_p), "go_ref": go_ref,
-           "plan_sha": plan_sum["sha256"], "clock": clock}
+           "plan_sha": plan_sum["sha256"], "plan_path": Path(plan), "eligible": list(entry["eligible"]),
+           "probe_sha": probe_sha, "clock": clock}
     try:
         (man,) = cr_coord.write_manifests(croot, [cal], _sha(inv_p))
         admitted, n = [], 0
@@ -1800,7 +1869,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
                 rep["stop"] = {"kind": _kind(reason), "detail": f"{where} stopped: {reason}"}
                 break
             if st.get("pending"):                           # v2 §5: a continuation needs its admission reservation
-                left, need = _remaining(sroot, clock), admission_reservation_s() + cr_coord.fence_s()
+                left, need = _remaining(sroot, clock), continuation_reserve_s()
                 if left is None or left < need:
                     rep["stop"] = {"kind": "fence", "detail": f"session_budget: a continuation batch needs {need} s "
                                                               f"of the session clock, {left} s left ({reason})"}
@@ -1917,13 +1986,17 @@ def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
 
 
 def _remaining(sroot: Path, clock) -> float | None:
-    """Seconds left on the session clock (session.json, the clock run_batch uses); None when invalid."""
+    """Seconds left on the session clock (session.json, the clock run_batch uses); None when invalid. Fix round 3
+    (ruling c33b0e84/R3): a non-finite, bool or non-numeric clock or start, a clock that raises, or a reversed clock
+    is invalid (no continuation) - a NaN never compares as 'enough time'."""
     try:
-        started = float(tp.read_strict(Path(sroot) / "session.json")["started"])
-    except Exception:                         # noqa: BLE001 - unreadable: no continuation
+        started = tp.read_strict(Path(sroot) / "session.json")["started"]
+        now = clock()
+    except Exception:                         # noqa: BLE001 - unreadable / raising: no continuation
         return None
-    now = float(clock())
-    return None if now < started else SESSION_LENGTH_S - (now - started)
+    if not tp.is_finite(started) or not tp.is_finite(now) or now < started:
+        return None
+    return float(SESSION_LENGTH_S) - (float(now) - float(started))
 
 
 def _continuation_manifest(croot: Path, n: int, items: list, inventory_sha256: str) -> Path:
@@ -1935,10 +2008,18 @@ def _continuation_manifest(croot: Path, n: int, items: list, inventory_sha256: s
 
 
 def _attempt_of(sroot: Path, job) -> str | None:
+    """The VERIFIED attempt id of ``job`` (ruling c33b0e84/R4.3): classification.json's guard_attempt for this job,
+    equal to guard.json's attempt for this job, with that attempt directory present. Anything missing or disagreeing:
+    None (no identity: the event count is uncertain)."""
     try:
-        cl = tp.read_strict(Path(sroot) / "jobs" / str(job) / "classification.json")
-        a = cl["items"][0]["raw"]["guard_attempt"]
-        return a if isinstance(a, str) and tp.HEX32.fullmatch(a) else None
+        jd = Path(sroot) / "jobs" / str(job)
+        cl = tp.read_strict(jd / "classification.json")
+        it = cl["items"][0]
+        a = it["raw"]["guard_attempt"]
+        g = tp.read_strict(jd / "guard.json")
+        ok = (isinstance(a, str) and tp.HEX32.fullmatch(a) and it.get("job_id") == job and g.get("job_id") == job
+              and g.get("attempt") == a and (jd / f"attempt-{a}").is_dir())
+        return a if ok else None
     except Exception:                         # noqa: BLE001 - no identity: a keyless / attempt-less event
         return None
 
@@ -2060,8 +2141,68 @@ def _snapshot(ctx: dict, bid: str, admitted: list) -> tuple:
           "diagnosis_halts": sorted(str(p.relative_to(sroot)) for p in sroot.rglob("diagnosis_halt.json")),
           "guard_deadline_s": cr_coord.BUDGETS["guard_inner_deadline_s"], "state_sha256": _sha(files["state"]),
           "earlier_admitted": list(admitted),
-          "ledger": ledger_from_disk(ctx["work_root"], exclude=(ctx["cfg_id"], bid))}
+          "ledger": ledger_from_disk(ctx["work_root"], exclude=(ctx["cfg_id"], bid)),
+          # fix round 3: the plan pins at this admission boundary (Plan binding) and the end-to-end facts of every
+          # earlier import-invalid done item of this batch (ruling c33b0e84/R4.1), with what they must bind
+          "pin_problems": _admission_pin_problems(ctx), "eligible": list(ctx.get("eligible") or []),
+          "plan_sha256": ctx["plan_sha"], "probe_sha256": ctx.get("probe_sha"),
+          "import_invalid": {j: _import_invalid_facts(sroot, j) for j in (st.get("done") or [])
+                             if (st.get("labels") or {}).get(j) == "error"}}
     return ev, {k: (p, _sha(p)) for k, p in files.items()}
+
+
+def _admission_pin_problems(ctx: dict) -> list:
+    """Fix round 3 (Plan binding): at execution admission the plan file must still be the validated bytes and its
+    pins (driver / probe / classifier / timeout-policy module) must still hold for the running code."""
+    try:
+        p = Path(ctx["plan_path"])
+        if _sha(p) != ctx["plan_sha"]:
+            return [f"the plan {p} is not the bytes validated at session start"]
+        return plan_pin_problems(tp.read_strict(p))
+    except Exception as exc:                  # noqa: BLE001 - unreadable plan: no admission
+        return [f"the plan pins cannot be re-checked: {type(exc).__name__}: {exc}"]
+
+
+def _import_invalid_facts(sroot: Path, job: str) -> dict:
+    """Ruling c33b0e84/R4.1: the driver's recomputation of one earlier import-invalid done item's diagnosis lineage
+    (paths contained in its job's dg directory, recomputed hashes, parsed records) for tp.import_invalid_problems.
+    Never raises; a missing or unreadable part leaves its fact unset (the module refuses)."""
+    jd = Path(sroot) / "jobs" / str(job)
+    dg = jd / "dg"
+    f = {"disposition_path_ok": False, "disposition_sha256": None, "disposition": None, "spec": {}, "records": {},
+         "policy_result": None, "diagnosis_halt": (dg / "diagnosis_halt.json").exists() or
+         (jd / "diagnosis_halt.json").exists()}
+
+    def inside(p) -> bool:
+        try:
+            return Path(str(p)).resolve().parent == dg.resolve() and Path(str(p)).is_file()
+        except (OSError, ValueError):
+            return False
+    try:
+        st = {}
+        for s in _states(sroot).values():
+            if job in (s.get("done") or []):
+                st = s
+        res = (st.get("results") or {}).get(job) or {}
+        named = Path(str((res.get("diagnosis") or {}).get("disposition")))
+        dp = dg / "disposition.json"
+        f["disposition_path_ok"] = dp.is_file() and inside(named) and named.resolve() == dp.resolve()
+        if dp.is_file():
+            f["disposition_sha256"] = _sha(dp)
+            f["disposition"] = tp.read_strict(dp)
+        d = f["disposition"] if isinstance(f["disposition"], dict) else {}
+        sp = (d.get("spec") or {}).get("path")
+        f["spec"] = {"path_ok": inside(sp), "sha256": _sha(sp) if inside(sp) else None}
+        for k in ("control", "mutated_preimport", "mutated"):
+            rp = ((d.get("records") or {}).get(k) or {}).get("path")
+            ok = inside(rp)
+            f["records"][k] = {"path_ok": ok, "sha256": _sha(rp) if ok else None,
+                               "body": tp.read_strict(Path(rp)) if ok else None}
+        if (jd / "policy_result.json").is_file():
+            f["policy_result"] = tp.read_strict(jd / "policy_result.json")
+    except Exception as exc:                  # noqa: BLE001 - the module refuses on what is missing
+        f["error"] = f"{type(exc).__name__}: {exc}"
+    return f
 
 
 def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
@@ -2071,7 +2212,7 @@ def _adjudicate(ctx: dict, bid: str, admitted: list) -> dict:
     ev, snap = _snapshot(ctx, bid, admitted)
     rec = tp.admit(ev)
     full = dict(rec, policy_version=POLICY_VERSION, timeout_policy=TIMEOUT_POLICY,
-                timeout_policy_sha256=_sha(tp.__file__), driver_sha256=_sha(__file__), go_ref=ctx["go_ref"],
+                timeout_policy_sha256=_policy_module_sha(), driver_sha256=_sha(__file__), go_ref=ctx["go_ref"],
                 stage="B", plan_sha256=ctx["plan_sha"], written_at=_now(),
                 snapshot={k: {"path": str(p), "sha256": h} for k, (p, h) in snap.items()})
     ap = sroot / "adjudication" / f"timeout_{bid}.json"
@@ -2105,21 +2246,82 @@ def _resolve_admitted(sroot: Path, bid: str, go_ref: str, adj_sha: str, state_sh
     return Path(p), _sha(p)
 
 
-def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required) -> dict:
-    """The two-stage GO (Codex 9f68eb98): <coord>/<GO_DIR>/<go_ref>/stage_<stage>.json must authorize ``action``
-    and bind this driver, the policy module and the plan; stage B's acceptance hashes must recompute."""
-    if not isinstance(go_ref, str) or not GO_REF.fullmatch(go_ref):
-        _refuse(f"GO reference {go_ref!r} is not a valid GO id")
-    p = Path(coord) / GO_DIR / go_ref / f"stage_{stage}.json"
+def _stage_path(coord: Path, go_ref: str, stage: str) -> Path:
+    """The canonical stage record path <coord>/s1_t15c_policy2_go/<go_ref>/stage_<A|B>.json."""
+    return Path(coord) / GO_DIR / go_ref / f"stage_{stage}.json"
+
+
+def _stage_current(stage: str, coord: Path, plan_path: Path, plan_doc: dict, *, work_root, src_root, tables: dict,
+                   required, config) -> dict:
+    """Fix round 3 (review R3): the DRIVER's recomputation of every value a stage record binds (never read from the
+    record): canonical roots, code / plan bytes, the plan's inventory map, the src_root manifest, the allowlisted
+    configs, the bounds, and for stage B the bridge / waiver bytes of the bridged / waived configs."""
+    def h(p):
+        return _sha(p) if Path(p).is_file() else None
+    configs = [c.get("config") for c in plan_doc.get("configs") or [] if isinstance(c, dict)]
+    cur = {"roots": {"work_root": str(Path(work_root).resolve()), "src_root": str(Path(src_root).resolve()),
+                     "coord_root": str(Path(coord).resolve())},
+           "driver_sha256": _sha(__file__), "timeout_policy_sha256": _policy_module_sha(),
+           "plan_sha256": _sha(plan_path),
+           "inventory_sha256": {c.get("config"): c.get("inventory_sha256") for c in plan_doc.get("configs") or []
+                                if isinstance(c, dict)},
+           "source_manifest_sha256": h(Path(src_root) / MANIFEST_REL), "config": config}
+    if stage == "A":
+        cur.update(configs={"bridge-legacy": sorted(tables["legacy"]), "waive-halt": sorted(tables["halts"])},
+                   bounds=dict(tp.STAGE_A_BOUNDS))
+    else:
+        req = list(required)
+        wr = Path(work_root)
+        cur.update(configs=configs[len(req):] if configs[:len(req)] == req else None,
+                   bounds=tp.stage_b_bounds(continuation_reserve_s()),
+                   bridge_sha256={c: h(wr / _tag(c) / "legacy_bridge.json") for c in req if c in tables["legacy"]},
+                   waiver_sha256={c: h(wr / _tag(c) / "halt_waiver.json") for c in req if c in tables["halts"]})
+    return cur
+
+
+def _read_stage(coord: Path, go_ref: str, stage: str, action) -> tuple:
+    """ONE read of a stage record (fix round 2, R1): (path, raw sha256, parsed record)."""
+    p = _stage_path(coord, go_ref, stage)
     if not p.is_file():
-        _refuse(f"GO {go_ref}: no stage {stage} record {p}: {action} is not authorized")
-    raw = p.read_bytes()                      # fix round 2 (R1): ONE read; parse, validate and hash this buffer
-    raw_sha = hashlib.sha256(raw).hexdigest()
+        _refuse(f"GO {go_ref}: no stage {stage} record {p}: {action or 'stage B'} is not authorized")
+    raw = p.read_bytes()
     try:
         rec = tp.strict_loads(raw)
     except tp.StrictJSONError as exc:
         _refuse(f"GO {go_ref} stage {stage} record {p} is not strict JSON: {exc}")
-    cur = {"driver_sha256": _sha(__file__), "timeout_policy_sha256": _sha(tp.__file__), "plan_sha256": _sha(plan)}
+    return p, hashlib.sha256(raw).hexdigest(), rec
+
+
+def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required, *, work_root, src_root,
+                 tables: dict, config) -> dict:
+    """The two-stage GO (Codex 9f68eb98; fix round 3, review R3 / ruling c33b0e84/R1):
+    <coord>/<GO_DIR>/<go_ref>/stage_<stage>.json must authorize ``action`` for ``config`` and bind the canonical
+    roots, this driver, the policy module, the plan (whose own pins must hold - Plan binding), its inventory map, the
+    src_root manifest, the allowlisted configs and the bounds. Stage B also binds the bytes of the stage A record
+    (which must itself validate as stage A), the bridge / waiver bytes and the acceptance records, whose hashes must
+    recompute. Read-only: a stage record is never rewritten here."""
+    if not isinstance(go_ref, str) or not GO_REF.fullmatch(go_ref):
+        _refuse(f"GO reference {go_ref!r} is not a valid GO id")
+    p, raw_sha, rec = _read_stage(coord, go_ref, stage, action)
+    try:
+        plan_doc = tp.read_strict(Path(plan))
+    except (OSError, tp.StrictJSONError) as exc:
+        _refuse(f"GO {go_ref} stage {stage}: the plan {plan} is unreadable: {exc}")
+    pins = plan_pin_problems(plan_doc)
+    if pins:
+        _refuse(f"GO {go_ref} stage {stage} refused: the plan's pins do not hold for the running code: {pins}")
+    kw = dict(work_root=work_root, src_root=src_root, tables=tables, required=required)
+    cur = _stage_current(stage, coord, Path(plan), plan_doc, config=config, **kw)
+    out = {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha}
+    if stage == "B":
+        pa, a_sha, rec_a = _read_stage(coord, go_ref, "A", None)
+        bad_a = tp.go_stage_problems(rec_a, go_ref=go_ref, stage="A", action=None,
+                                     current=_stage_current("A", coord, Path(plan), plan_doc, config=None, **kw),
+                                     required_acceptances=tuple(required))
+        if bad_a:
+            _refuse(f"GO {go_ref} stage B refused: its stage A record {pa} does not validate: {bad_a}")
+        cur["stage_a_sha256"] = a_sha
+        out["stage_a_sha256"] = a_sha
     bad = tp.go_stage_problems(rec, go_ref=go_ref, stage=stage, action=action, current=cur,
                                required_acceptances=tuple(required))
     if bad:
@@ -2129,7 +2331,26 @@ def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required) -
             ap = Path(coord) / ACCEPT_DIR / go_ref / f"{_tag(cid)}.json"
             if not ap.is_file() or _sha(ap) != h:
                 _refuse(f"GO {go_ref} stage B: the acceptance record of {cid} ({ap}) is not the bytes it binds")
-    return {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha}
+    return out
+
+
+def create_go_stage(coord, rec: dict) -> Path:
+    """Fix round 3 (ruling c33b0e84/R1): write-once creation of a stage record at its canonical path; creation
+    REFUSES an existing destination (a change of scope or code needs a new reviewed go_ref, never an overwrite).
+    Library-only, never a CLI subcommand, and it confers NO authority: it checks only that the record names a valid
+    go_ref, stage and the schema; whether it authorizes anything is decided at every gate by _check_stage, and its
+    free-text decision / authorization references are recorded, never treated as authority."""
+    if not isinstance(rec, dict) or rec.get("schema") != tp.GO_SCHEMA or rec.get("stage") not in ("A", "B") or \
+            not isinstance(rec.get("go_ref"), str) or not GO_REF.fullmatch(rec["go_ref"]):
+        _refuse(f"create_go_stage: not an {tp.GO_SCHEMA} record with a valid go_ref / stage: refused")
+    p = _stage_path(Path(coord), rec["go_ref"], rec["stage"])
+    if p.exists():
+        _refuse(f"create_go_stage: {p} already exists: a stage record is write-once (new go_ref for new scope)")
+    try:
+        tp.write_once(p, rec)
+    except FileExistsError:
+        _refuse(f"create_go_stage: {p} already exists: a stage record is write-once")
+    return p
 
 
 def _report_facts(work_root: Path, croot: Path, rel: str = "report_session-000.json", base: Path | None = None) -> dict:
@@ -2211,6 +2432,14 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
     earlier = screens[:[c["rel"] for c in screens].index(conf["rel"])]
     status = {}
     plans = {c.get("config"): c for c in plan_doc.get("configs") or [] if isinstance(c, dict)}
+    if earlier:                               # fix round 3 (Plan binding): the predecessor-chain acceptance boundary
+        pins = plan_pin_problems(plan_doc)
+        if not Path(plan_sum["path"]).is_file() or _sha(plan_sum["path"]) != plan_sum["sha256"]:
+            pins = pins + ["the plan file is not the bytes validated at session start"]
+        if pins:
+            _refuse(f"progression past {[c['rel'][len(EVID_REL) + 1:] for c in earlier]} refused: the plan's pins "
+                    f"do not hold for the running code: {pins}")
+    pinned_module = (plan_doc.get("timeout_policy") or {}).get("sha256")
     for c in earlier:
         cid = c["rel"][len(EVID_REL) + 1:]
         croot = Path(work_root) / _tag(cid)
@@ -2245,7 +2474,9 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
                    "config_id": cid,
                    # fix round 1 (finding 2): the code and inputs the verified stage B record binds (_check_stage
                    # compared them with this driver / module / plan), the plan's inventory and the config identity
-                   "driver_sha256": _sha(__file__), "timeout_policy_sha256": _sha(tp.__file__),
+                   # fix round 3 (Plan binding): the module hash the plan PINS (equal to the running module's, by
+                   # the pin check above)
+                   "driver_sha256": _sha(__file__), "timeout_policy_sha256": pinned_module,
                    "inventory_sha256": (plans.get(cid) or {}).get("inventory_sha256"),
                    "manifest_sha256": _sha(Path(src_root) / MANIFEST_REL),
                    "stage_b_sha256": (stage or {}).get("sha256"), "identity": _identity_view(src_root, cid)}
@@ -2342,7 +2573,8 @@ def bridge_legacy(work_root, config: str, *, go_ref: str, plan=PLAN_PATH, _test_
     if idn is None:
         _refuse(f"{config} has no legacy bridge (only {sorted(tables['legacy'])}): refused")
     coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
-    _check_stage(coord, go_ref, "A", "bridge-legacy", plan, ())
+    _check_stage(coord, go_ref, "A", "bridge-legacy", plan, (), work_root=work_root,
+                 src_root=idn.get("src_root") or "", tables=tables, config=config)
     facts = _bridge_facts(work_root, idn)
     bad = tp.bridge_problems(facts, idn, allowed=tuple(tables["legacy"]))
     if bad:
@@ -2363,7 +2595,8 @@ def waive_halt(work_root, config: str, *, go_ref: str, operator_ref: str, plan=P
     if not isinstance(operator_ref, str) or not operator_ref.strip():
         _refuse("waive-halt needs the operator decision reference (--operator-ref)")
     coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
-    _check_stage(coord, go_ref, "A", "waive-halt", plan, ())
+    _check_stage(coord, go_ref, "A", "waive-halt", plan, (), work_root=work_root,
+                 src_root=idn.get("src_root") or "", tables=tables, config=config)
     facts = _waiver_facts(work_root, idn)
     bad = tp.waiver_problems(facts, idn, allowed=tuple(tables["halts"]))
     if bad:

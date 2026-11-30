@@ -53,6 +53,8 @@ ATTEMPT = "6" * 32
 GUARD_SHA = "a" * 64
 SQLITE_SHA = "b" * 64
 CFG = "s1_x/a"
+PLAN_SHA = "9" * 64
+PROBE_SHA = "8" * 64
 
 
 def _state(batch_id, batch, *, labels, timeout_job=None, pending=None):
@@ -74,7 +76,7 @@ def _state(batch_id, batch, *, labels, timeout_job=None, pending=None):
         res[timeout_job] = {"label": "timeout", "guard_status": "timeout", "exec_status": "ok",
                             "cleanup_verified": True, "raw_timeout": False, "reason": "guard sidecar timeout",
                             "raw": {"cr_timeout": False, "guard_attempt": ATTEMPT, "test_outcome": "survived",
-                                    "worker_outcome": "normal"},
+                                    "worker_outcome": "normal"}, "session_sha256": SQLITE_SHA,
                             "policy": {"halt": True, "reason": "label:timeout/timeout", "original_exec_status": "ok"}}
         st_["quarantined"] = [timeout_job]
         st_["stopped"], st_["stop_reason"] = True, f"timeout: {timeout_job}"
@@ -119,7 +121,11 @@ def evidence(*, labels=None):
             "resolutions": [], "adjudications": [], "job_dirs": list(IDS[:20]), "quarantine": [JOB],
             "quarantine_under_session": True, "job": _job_records(), "binding_drift": [], "manifest_verified": True,
             "diagnosis_halts": [], "guard_deadline_s": 240, "state_sha256": "f" * 64,
-            "ledger": {"uncertain": None, "events": [], "used": 0, "admitted_by_config": {}}}
+            "ledger": {"uncertain": None, "events": [], "keyless": 0, "used": 0, "admitted_by_config": {}},
+            # fix round 3: the plan pins re-checked at admission (Plan binding), and the facts of every earlier
+            # import-invalid done item (ruling R4.1) with the plan's eligible ids and the bound plan / probe bytes
+            "pin_problems": [], "eligible": [], "plan_sha256": PLAN_SHA, "probe_sha256": PROBE_SHA,
+            "import_invalid": {}}
 
 
 def failed(rec) -> set:
@@ -556,11 +562,15 @@ def test_P3_a_bool_missing_or_wrong_count_field_is_uncertain(count):
     assert _fn("event_ledger")([src])["uncertain"] is not None, count
 
 
-def test_P3_keyless_refusals_and_interruptions_each_take_a_slot():
+def test_P3_keyless_refusals_and_interruptions_make_the_count_uncertain():
+    """Fix round 3 (review R1, ruling c33b0e84/R2): amended - a keyless refusal or an attempt-less interruption no
+    longer takes 'one known slot'; missing identity makes the count UNCERTAIN (HALT). The keyless count stays as a
+    non-authoritative diagnostic."""
     srcs = [_adj("s1_a", "000", None, None, "refused"),
             {"source": "interrupted", "key": ["s1_b", "000", "5" * 32, None], "disposition": "interrupted"}]
     led = _fn("event_ledger")(srcs)
-    assert led["uncertain"] is None and led["used"] == 2 and led["admitted_by_config"] == {}, led
+    assert led["uncertain"] is not None and led["keyless"] == 2, led
+    assert _fn("within_bounds")(led, CFG) is False
 
 
 @pytest.mark.parametrize("used,cfg_admitted,ok", [(3, 0, True), (3, 1, True), (4, 0, False), (3, 2, False),
@@ -756,52 +766,191 @@ def test_P3_waiver_record_counts_one_timeout_and_verification_accepts_it():
 
 
 # ------------------------------------------------------------------------------- two-stage GO (9f68eb98)
+# Fix round 3 (review R3, ruling c33b0e84/R1): the stage record schema s1-t15c-go-stage/1 binds the canonical roots,
+# the driver + policy-module hashes, the plan / inventory / source-manifest identities, the explicit operations,
+# config ids and bounds, and the reviewer decision / operator authorization references (recorded, never authority).
+# Stage B additionally binds stage A's record sha256 and the bridge / waiver / acceptance hashes.
+ROOTS = {"work_root": "C:/cr15c/w2", "src_root": "C:/cr15c/src", "coord_root": "C:/coord"}
+INV = {"s1_journal": "1" * 64, "s1_locks": "2" * 64, "s1_c": "3" * 64, "s1_d": "4" * 64}
+B_BOUNDS = {"max_events": 4, "max_cfg_admitted": 2, "guard_deadline_s": 240, "elapsed_slack_s": 45,
+            "continuation_reserve_s": 1050.0}
+A_CONFIGS = {"bridge-legacy": ["s1_journal"], "waive-halt": ["s1_locks"]}
+B_CONFIGS = ["s1_c", "s1_d"]
+
+
 def _go(stage, **kw):
-    rec = {"schema": "s1-t15c-go-stage/1", "go_ref": "GO-1", "stage": stage, "driver_sha256": "d" * 64,
-           "timeout_policy_sha256": "e" * 64, "plan_sha256": "p" * 64, "operator_ref": "op-1",
-           "authorizes": ["bridge-legacy", "waive-halt"] if stage == "A" else ["session"]}
-    if stage == "B":
-        rec["acceptance_sha256"] = {"s1_journal": "1" * 64, "s1_locks": "2" * 64}
+    rec = {"schema": "s1-t15c-go-stage/1", "go_ref": "GO-1", "stage": stage, "roots": dict(ROOTS),
+           "driver_sha256": "d" * 64, "timeout_policy_sha256": "e" * 64, "plan_sha256": "f" * 64,
+           "inventory_sha256": dict(INV), "source_manifest_sha256": "a" * 64,
+           "reviewer_decision_ref": "codex-decision-1", "operator_authorization_ref": "operator-auth-1"}
+    if stage == "A":
+        rec.update(operations=["bridge-legacy", "waive-halt"], configs=copy.deepcopy(A_CONFIGS),
+                   bounds={"sampled_jobs": 0, "completions": 0})
+    else:
+        rec.update(operations=["session"], configs=list(B_CONFIGS), bounds=dict(B_BOUNDS),
+                   stage_a_sha256="5" * 64, bridge_sha256={"s1_journal": "6" * 64},
+                   waiver_sha256={"s1_locks": "7" * 64},
+                   acceptance_sha256={"s1_journal": "1" * 64, "s1_locks": "2" * 64})
     rec.update(kw)
     return rec
 
 
-CUR = {"driver_sha256": "d" * 64, "timeout_policy_sha256": "e" * 64, "plan_sha256": "p" * 64}
+def _cur(stage, **kw):
+    """What the driver recomputes at the gate (independent of the record under test)."""
+    cur = {"roots": dict(ROOTS), "driver_sha256": "d" * 64, "timeout_policy_sha256": "e" * 64,
+           "plan_sha256": "f" * 64, "inventory_sha256": dict(INV), "source_manifest_sha256": "a" * 64}
+    if stage == "A":
+        cur.update(configs=copy.deepcopy(A_CONFIGS), bounds={"sampled_jobs": 0, "completions": 0},
+                   config="s1_journal")
+    else:
+        cur.update(configs=list(B_CONFIGS), bounds=dict(B_BOUNDS), config="s1_c", stage_a_sha256="5" * 64,
+                   bridge_sha256={"s1_journal": "6" * 64}, waiver_sha256={"s1_locks": "7" * 64})
+    cur.update(kw)
+    return cur
+
+
+def _stage(rec, stage, action, cur=None, go_ref="GO-1"):
+    return _fn("go_stage_problems")(rec, go_ref=go_ref, stage=stage, action=action,
+                                    current=cur if cur is not None else _cur(stage))
 
 
 def test_P3_stage_A_allows_only_the_bridge_and_waiver_writes():
-    ok = _fn("go_stage_problems")
-    assert ok(_go("A"), go_ref="GO-1", stage="A", action="bridge-legacy", current=CUR) == []
-    assert ok(_go("A"), go_ref="GO-1", stage="A", action="waive-halt", current=CUR) == []
-    assert ok(_go("A"), go_ref="GO-1", stage="A", action="session", current=CUR)
-    assert ok(_go("A", authorizes=["bridge-legacy", "waive-halt", "session"]), go_ref="GO-1", stage="A",
-              action="bridge-legacy", current=CUR), "stage A authorizes exactly the two writes"
-    assert ok(_go("B"), go_ref="GO-1", stage="A", action="bridge-legacy", current=CUR), "stage B is not stage A"
+    assert _stage(_go("A"), "A", "bridge-legacy") == []
+    assert _stage(_go("A"), "A", "waive-halt", _cur("A", config="s1_locks")) == []
+    assert _stage(_go("A"), "A", "session"), "stage A never authorizes a session"
+    assert _stage(_go("A", operations=["bridge-legacy", "waive-halt", "session"]), "A", "bridge-legacy"), \
+        "stage A authorizes exactly the two writes"
+    assert _stage(_go("B"), "A", "bridge-legacy", _cur("A")), "stage B is not stage A"
 
 
 def test_P3_stage_B_binds_the_acceptance_hashes_and_the_same_campaign():
-    ok = _fn("go_stage_problems")
-    assert ok(_go("B"), go_ref="GO-1", stage="B", action="session", current=CUR) == []
-    assert ok(_go("B"), go_ref="GO-2", stage="B", action="session", current=CUR), "one stable campaign go_ref"
-    assert ok(_go("B", acceptance_sha256={}), go_ref="GO-1", stage="B", action="session", current=CUR)
-    assert ok(_go("B", acceptance_sha256={"s1_journal": "1" * 64, "s1_locks": "not-a-sha256"}), go_ref="GO-1",
-              stage="B", action="session", current=CUR), "each bound acceptance hash is a sha256"
-    assert ok(_go("B", acceptance_sha256={"s1_journal": "1" * 64, "s1_locks": True}), go_ref="GO-1", stage="B",
-              action="session", current=CUR)
-    assert ok(_go("B", acceptance_sha256={"s1_journal": "1" * 64}), go_ref="GO-1", stage="B", action="session",
-              current=CUR), "config 1 and config 2 acceptances are both bound"
-    for k in CUR:
-        assert ok(_go("B", **{k: "0" * 64}), go_ref="GO-1", stage="B", action="session", current=CUR), k
-    assert ok(dict(_go("B"), extra=1), go_ref="GO-1", stage="B", action="session", current=CUR)
-    assert ok(_go("B", schema="x"), go_ref="GO-1", stage="B", action="session", current=CUR)
+    assert _stage(_go("B"), "B", "session") == []
+    assert _stage(_go("B"), "B", "session", go_ref="GO-2"), "one stable campaign go_ref"
+    assert _stage(_go("B", acceptance_sha256={}), "B", "session")
+    assert _stage(_go("B", acceptance_sha256={"s1_journal": "1" * 64, "s1_locks": "not-a-sha256"}), "B", "session"), \
+        "each bound acceptance hash is a sha256"
+    assert _stage(_go("B", acceptance_sha256={"s1_journal": "1" * 64, "s1_locks": True}), "B", "session")
+    assert _stage(_go("B", acceptance_sha256={"s1_journal": "1" * 64}), "B", "session"), \
+        "config 1 and config 2 acceptances are both bound"
+    for k in ("driver_sha256", "timeout_policy_sha256", "plan_sha256", "source_manifest_sha256"):
+        assert _stage(_go("B", **{k: "0" * 64}), "B", "session"), k
+    assert _stage(dict(_go("B"), extra=1), "B", "session")
+    assert _stage(_go("B", schema="x"), "B", "session")
 
 
 def test_P3_no_record_refers_to_its_own_future_bytes():
-    """9f68eb98: stage records carry no sha of themselves; acceptance records name the go_ref string only."""
-    for stage in ("A", "B"):
-        rec = _go(stage)
-        assert not any(isinstance(v, str) and "stage_" in v for v in rec.values())
+    """9f68eb98: stage records carry no sha of themselves; stage A names nothing of stage B; acceptance records name
+    the go_ref string only."""
+    a = _go("A")
+    assert not any(isinstance(v, str) and "stage_" in v for v in a.values())
+    assert not any("stage_b" in k or "acceptance" in k for k in a), "stage A does not depend on stage B bytes"
     assert "go_sha256" not in _fn("ACCEPTANCE_KEYS") and "go_ref" in _fn("ACCEPTANCE_KEYS")
+
+
+GO_A_BAD = [
+    ("root_work", lambda r: r["roots"].update(work_root="C:/elsewhere")),
+    ("root_src", lambda r: r["roots"].update(src_root="C:/elsewhere")),
+    ("root_coord", lambda r: r["roots"].update(coord_root="C:/elsewhere")),
+    ("root_missing", lambda r: r["roots"].pop("coord_root")),
+    ("root_extra", lambda r: r["roots"].update(other="C:/x")),
+    ("inventory_other", lambda r: r["inventory_sha256"].update(s1_c="0" * 64)),
+    ("inventory_missing", lambda r: r["inventory_sha256"].pop("s1_d")),
+    ("manifest_other", lambda r: r.update(source_manifest_sha256="0" * 64)),
+    ("module_other", lambda r: r.update(timeout_policy_sha256="0" * 64)),
+    ("sampled_jobs", lambda r: r.update(bounds={"sampled_jobs": 1, "completions": 0})),
+    ("completions", lambda r: r.update(bounds={"sampled_jobs": 0, "completions": 1})),
+    ("bounds_bool", lambda r: r.update(bounds={"sampled_jobs": False, "completions": 0})),
+    ("config_outside", lambda r: r.update(configs={"bridge-legacy": ["s1_locks"], "waive-halt": ["s1_locks"]})),
+    ("config_extra", lambda r: r.update(configs={"bridge-legacy": ["s1_journal", "s1_c"],
+                                                 "waive-halt": ["s1_locks"]})),
+    ("config_extra_op", lambda r: r["configs"].update(session=["s1_c"])),
+    ("operations_order", lambda r: r.update(operations=["waive-halt", "bridge-legacy"])),
+    ("reviewer_ref_empty", lambda r: r.update(reviewer_decision_ref="")),
+    ("operator_ref_missing", lambda r: r.pop("operator_authorization_ref")),
+    ("operator_ref_not_str", lambda r: r.update(operator_authorization_ref=["op"])),
+    ("old_operator_ref_key", lambda r: r.update(operator_ref="op")),
+]
+
+
+@pytest.mark.parametrize("case,mutate", GO_A_BAD, ids=[c[0] for c in GO_A_BAD])
+def test_R3_stage_A_refuses_any_scope_or_identity_difference_even_with_matching_code(case, mutate):
+    """Review R3: roots / scope / inventory / manifest / bounds / refs are bound; driver + plan hashes still match."""
+    rec = _go("A")
+    mutate(rec)
+    assert rec["driver_sha256"] == _cur("A")["driver_sha256"] and rec["plan_sha256"] == _cur("A")["plan_sha256"]
+    assert _stage(rec, "A", "bridge-legacy"), case
+
+
+def test_R3_stage_A_names_the_config_of_each_write():
+    assert _stage(_go("A"), "A", "bridge-legacy", _cur("A", config="s1_locks")), "bridge-legacy is for s1_journal only"
+    assert _stage(_go("A"), "A", "waive-halt", _cur("A", config="s1_journal")), "waive-halt is for s1_locks only"
+    assert _stage(_go("A"), "A", "waive-halt", _cur("A", config="s1_locks")) == []
+
+
+GO_B_BAD = [
+    ("another_stage_A", lambda r: r.update(stage_a_sha256="0" * 64)),
+    ("stage_A_not_sha", lambda r: r.update(stage_a_sha256="x")),
+    ("root_work", lambda r: r["roots"].update(work_root="C:/elsewhere")),
+    ("root_src", lambda r: r["roots"].update(src_root="C:/elsewhere")),
+    ("root_coord", lambda r: r["roots"].update(coord_root="C:/elsewhere")),
+    ("config_outside", lambda r: r.update(configs=["s1_c", "s1_d", "s1_e"])),
+    ("config_order", lambda r: r.update(configs=["s1_d", "s1_c"])),
+    ("config_bridged", lambda r: r.update(configs=["s1_journal", "s1_c", "s1_d"])),
+    ("config_duplicate", lambda r: r.update(configs=["s1_c", "s1_c", "s1_d"])),
+    ("config_missing", lambda r: r.update(configs=["s1_c"])),
+    ("bridge_other", lambda r: r.update(bridge_sha256={"s1_journal": "0" * 64})),
+    ("bridge_missing", lambda r: r.update(bridge_sha256={})),
+    ("waiver_other", lambda r: r.update(waiver_sha256={"s1_locks": "0" * 64})),
+    ("waiver_not_sha", lambda r: r.update(waiver_sha256={"s1_locks": None})),
+    ("bounds_events", lambda r: r["bounds"].update(max_events=5)),
+    ("bounds_cfg", lambda r: r["bounds"].update(max_cfg_admitted=3)),
+    ("bounds_reserve", lambda r: r["bounds"].update(continuation_reserve_s=645.0)),
+    ("bounds_missing", lambda r: r["bounds"].pop("guard_deadline_s")),
+    ("inventory_other", lambda r: r["inventory_sha256"].update(s1_journal="0" * 64)),
+    ("manifest_other", lambda r: r.update(source_manifest_sha256="0" * 64)),
+    ("operations_extra", lambda r: r.update(operations=["session", "bridge-legacy"])),
+    ("reviewer_ref_missing", lambda r: r.pop("reviewer_decision_ref")),
+    ("operator_ref_empty", lambda r: r.update(operator_authorization_ref="")),
+]
+
+
+@pytest.mark.parametrize("case,mutate", GO_B_BAD, ids=[c[0] for c in GO_B_BAD])
+def test_R3_stage_B_refuses_another_A_record_roots_or_scope_even_with_matching_code(case, mutate):
+    """Review R3: stage B rejects another stage A record, mismatched roots, scope / configs outside the allowlist,
+    bridge / waiver hashes, bounds, inventory or manifest - even when the code and plan hashes match."""
+    rec = _go("B")
+    mutate(rec)
+    assert all(rec[k] == _cur("B")[k] for k in ("driver_sha256", "timeout_policy_sha256", "plan_sha256"))
+    assert _stage(rec, "B", "session"), case
+
+
+def test_R3_stage_B_runs_only_its_allowed_configs():
+    assert _stage(_go("B"), "B", "session", _cur("B", config="s1_d")) == []
+    for other in ("s1_journal", "s1_locks", "s1_e", None):
+        assert _stage(_go("B"), "B", "session", _cur("B", config=other)), other
+
+
+def test_R3_the_gate_refuses_when_its_own_recomputed_scope_is_missing():
+    """The current values are the driver's recomputation; a record never supplies them."""
+    for k in ("roots", "inventory_sha256", "stage_a_sha256", "configs", "bounds"):
+        cur = _cur("B")
+        cur.pop(k)
+        assert _stage(_go("B"), "B", "session", cur), k
+
+
+def test_R3_free_text_references_are_recorded_never_checked_as_authority():
+    """Ruling c33b0e84/R1: a nonempty free-text ref is not evidence that scoped authorization was granted. The
+    module only requires a nonempty string (recorded); it never treats its content as authority, so any content
+    passes this structural check and the module's docstring says so (no invented check)."""
+    for ref in ("x", "operator said maybe", "codex APPROVE (unverified)"):
+        assert _stage(_go("A", operator_authorization_ref=ref, reviewer_decision_ref=ref), "A", "bridge-legacy") == []
+    doc = _fn("go_stage_problems").__doc__ or ""
+    assert "not authority" in doc or "never authority" in doc, doc
+
+
+def test_R3_the_stage_bounds_restate_the_module_limits():
+    b = _fn("stage_b_bounds")(1050.0)
+    assert b == B_BOUNDS and _fn("STAGE_A_BOUNDS") == {"sampled_jobs": 0, "completions": 0}
 
 
 # ------------------------------------------------------------------------------------- D4: acceptance records
@@ -1099,3 +1248,244 @@ def test_P3_the_pure_validation_imports_no_filesystem_or_cli_module():
         body = inspect.getsource(getattr(_mod(), name))
         assert not re.search(r"\b(open|Path|read_bytes|read_text|write_text|mkdir|glob|unlink)\b\s*\(", body), name
     assert set(io_names) >= {"sha256_file", "write_once", "read_strict"} and not set(pure) & set(io_names)
+
+
+# ===================================================================================== fix round 3 (Codex d790204)
+# --- review R1 / ruling c33b0e84/R2: missing or invalid event identity is UNCERTAIN (HALT), never one known slot
+GOOD_KEY = ["s1_a", "000", "1" * 32, "2" * 32]
+BAD_KEYS = [
+    ("none", None),
+    ("attempt_none", ["s1_a", "000", "1" * 32, None]),
+    ("job_none", ["s1_a", "000", None, "2" * 32]),
+    ("batch_none", ["s1_a", None, "1" * 32, "2" * 32]),
+    ("config_none", [None, "000", "1" * 32, "2" * 32]),
+    ("config_empty", ["", "000", "1" * 32, "2" * 32]),
+    ("config_bad_chars", ["s1 a", "000", "1" * 32, "2" * 32]),
+    ("config_int", [1, "000", "1" * 32, "2" * 32]),
+    ("batch_format", ["s1_a", "0", "1" * 32, "2" * 32]),
+    ("batch_int", ["s1_a", 0, "1" * 32, "2" * 32]),
+    ("job_short", ["s1_a", "000", "1" * 31, "2" * 32]),
+    ("job_upper", ["s1_a", "000", "A" * 32, "2" * 32]),
+    ("attempt_format", ["s1_a", "000", "1" * 32, "xyz"]),
+    ("attempt_int", ["s1_a", "000", "1" * 32, 5]),
+    ("attempt_bool", ["s1_a", "000", "1" * 32, True]),
+    ("three_elements", ["s1_a", "000", "1" * 32]),
+    ("five_elements", ["s1_a", "000", "1" * 32, "2" * 32, "x"]),
+    ("tuple", ("s1_a", "000", "1" * 32, "2" * 32)),
+    ("string", "s1_a/000/" + "1" * 32 + "/" + "2" * 32),
+]
+SOURCE_KINDS = [("waiver", "retained_halt"), ("adjudication", "refused"), ("unadjudicated", "unadjudicated_timeout"),
+                ("interrupted", "interrupted")]
+
+
+@pytest.mark.parametrize("kind,disp", SOURCE_KINDS, ids=[k for k, _ in SOURCE_KINDS])
+@pytest.mark.parametrize("case,key", BAD_KEYS, ids=[c for c, _ in BAD_KEYS])
+def test_R1_a_missing_or_malformed_event_identity_makes_the_ledger_uncertain(case, key, kind, disp):
+    src = {"source": kind, "key": key, "disposition": disp, "count": 1, "config_id": "s1_a", "batch_id": "000"}
+    led = _fn("event_ledger")([src])
+    assert led["uncertain"] is not None, (case, kind, led)
+    assert _fn("within_bounds")(led, CFG) is False, "uncertain is never within bounds, whatever the capacity"
+
+
+@pytest.mark.parametrize("kind,disp", SOURCE_KINDS, ids=[k for k, _ in SOURCE_KINDS])
+def test_R1_a_fully_keyed_source_of_each_kind_is_counted_once(kind, disp):
+    src = {"source": kind, "key": list(GOOD_KEY), "disposition": disp, "count": 1, "config_id": "s1_a",
+           "batch_id": "000"}
+    led = _fn("event_ledger")([src] if kind == "adjudication" else [src, dict(src)])
+    assert led["uncertain"] is None and led["used"] == 1 and led["keyless"] == 0, led
+    assert _fn("within_bounds")(led, CFG) is True
+
+
+def test_R1_a_keyless_count_is_kept_but_is_never_capacity():
+    led = _fn("event_ledger")([_adj("s1_a", "000", None, None, "refused")])
+    assert led["keyless"] == 1 and led["uncertain"] is not None, led
+    assert _fn("within_bounds")(led, CFG) is False
+    assert _fn("within_bounds")({"uncertain": None, "used": 0, "keyless": 1, "admitted_by_config": {}}, CFG) is False, \
+        "a keyless diagnostic count refuses even when the record claims certainty"
+    assert _fn("within_bounds")({"uncertain": None, "used": 0, "keyless": True, "admitted_by_config": {}}, CFG) is False
+
+
+@pytest.mark.parametrize("sources", [None, {}, "x", 5, (GOOD_KEY,), {"source": "waiver"}])
+def test_R1_unknown_or_non_list_sources_are_never_an_empty_authoritative_ledger(sources):
+    led = _fn("event_ledger")(sources)
+    assert led["uncertain"] is not None, (sources, led)
+    assert _fn("within_bounds")(led, CFG) is False
+
+
+@pytest.mark.parametrize("src", [{"source": "other", "key": GOOD_KEY, "disposition": "x"},
+                                 {"key": GOOD_KEY, "disposition": "x"}, "not a record", None,
+                                 {"source": "adjudication", "key": GOOD_KEY, "disposition": None}])
+def test_R1_an_unknown_source_kind_or_disposition_is_uncertain(src):
+    assert _fn("event_ledger")([src])["uncertain"] is not None, src
+
+
+def test_R1_an_empty_list_is_the_one_authoritative_zero():
+    led = _fn("event_ledger")([])
+    assert led["uncertain"] is None and led["used"] == 0 and _fn("within_bounds")(led, CFG) is True
+
+
+def test_R1_admission_refuses_with_abundant_capacity_and_one_keyless_event():
+    """Ruling R2 regression at the admission helper: used 0 + 1 keyless of 4, config 0 of 2: refused on A8."""
+    ev = evidence()
+    ev["ledger"] = _fn("event_ledger")([_adj("s1_other", "000", None, None, "refused")])
+    rec = _fn("admit")(ev)
+    assert rec["result"] == "refused" and failed(rec) == {"A8"}, rec["checks"]
+    ev["ledger"] = _fn("event_ledger")([{"source": "interrupted", "key": ["s1_b", "000", "5" * 32, None],
+                                        "disposition": "interrupted"}])
+    assert failed(_fn("admit")(ev)) == {"A8"}
+
+
+# --- Plan binding: the plan pins are re-checked at admission (driver facts, A6)
+def test_PB_a_plan_pin_problem_at_admission_refuses_on_A6():
+    ev = evidence()
+    ev["pin_problems"] = ["it binds another timeout policy module"]
+    rec = _fn("admit")(ev)
+    assert rec["result"] == "refused" and failed(rec) == {"A6"}, rec["checks"]
+    ev = evidence()
+    del ev["pin_problems"]
+    assert failed(_fn("admit")(ev)) == {"A6"}, "no pin evidence is no admission"
+
+
+# --- ruling R4.2: the state result and policy_result.json are bound semantically to this job / attempt
+def test_R4_2_the_state_result_must_be_the_policy_result_record_not_an_echo():
+    ev = evidence()
+    ev["states"]["000"]["results"][JOB]["session_sha256"] = "0" * 64        # a field the 5-field echo never compared
+    assert failed(_fn("admit")(ev)) == {"A2"}
+    ev = evidence()
+    ev["job"]["policy_result"]["raw"]["raw"]["guard_attempt"] = "7" * 32    # another attempt's record
+    assert failed(_fn("admit")(ev)) == {"A2"}
+    ev = evidence()
+    ev["job"]["policy_result"]["raw"]["raw"]["guard_attempt"] = "7" * 32
+    ev["states"]["000"]["results"][JOB]["raw"]["guard_attempt"] = "7" * 32  # both agree, but not the guard's attempt
+    assert "A2" in failed(_fn("admit")(ev))
+    ev = evidence()
+    ev["job"]["policy_result"]["halt"] = False
+    assert failed(_fn("admit")(ev)) == {"A2"}
+    ev = evidence()
+    ev["job"]["policy_result"]["reason"] = "label:killed/killed"
+    assert failed(_fn("admit")(ev)) == {"A2"}
+    ev = evidence()
+    ev["job"]["policy_result"]["returned_exec_status"] = "policy_halt:x"
+    assert failed(_fn("admit")(ev)) == {"A2"}
+    ev = evidence()
+    ev["states"]["000"]["results"][JOB]["policy"]["reason"] = "label:killed/killed"
+    assert failed(_fn("admit")(ev)) == {"A2"}
+
+
+# --- ruling R4.1: a prior import-invalid done item validates its diagnosis lineage end to end
+II = IDS[4]
+CANON_ERROR = "label:error/error:collection"
+
+
+def _ii():
+    """(state result, driver facts) of a verified import-invalid done item II (made-up hashes)."""
+    raw = {"label": "error", "reason": "raw survived with guard status error:collection (own=True)",
+           "guard_status": "error:collection", "raw": {"cr_timeout": False, "guard_attempt": "3" * 32,
+                                                       "test_outcome": "survived", "worker_outcome": "normal"},
+           "raw_timeout": False, "exec_status": "ok", "cleanup_verified": True, "session_sha256": "4" * 64}
+    res = dict(copy.deepcopy(raw), driver_disposition="import-invalid-candidate",
+               diagnosis={"disposition": "D/disposition.json", "disposition_sha256": "5" * 64,
+                          "policy_version": "a3-t15cp2-policy/2"},
+               policy={"halt": False, "reason": None, "original_exec_status": "ok", "canonical_reason": CANON_ERROR,
+                       "disposition": "import-invalid-candidate"})
+    disp = {"driver_disposition": "import-invalid-candidate", "policy_version": "a3-t15cp2-policy/2", "job_id": II,
+            "plan": {"path": "P", "sha256": PLAN_SHA}, "probe": {"path": "Q", "sha256": PROBE_SHA},
+            "spec": {"path": "D/spec.json", "sha256": "6" * 64},
+            "records": {"control": {"path": "D/control.json", "sha256": "7" * 64},
+                        "mutated_preimport": {"path": "D/mutated.preimport.json", "sha256": "8" * 64},
+                        "mutated": {"path": "D/mutated.json", "sha256": "9" * 64}},
+            "canonical": {"label": "error", "guard_status": "error:collection", "raw_unchanged": True}, "nonkill": True}
+    facts = {"disposition_path_ok": True, "disposition_sha256": "5" * 64, "disposition": disp,
+             "spec": {"path_ok": True, "sha256": "6" * 64},
+             "records": {"control": {"path_ok": True, "sha256": "7" * 64,
+                                     "body": {"imported": True, "source": {"unchanged": True}}},
+                         "mutated_preimport": {"path_ok": True, "sha256": "8" * 64,
+                                               "body": {"validation": {"ok": True}}},
+                         "mutated": {"path_ok": True, "sha256": "9" * 64, "body": {"mutation": {"applied": True}}}},
+             "policy_result": {"job_id": II, "raw": copy.deepcopy(raw), "halt": False, "reason": None,
+                               "returned_exec_status": "ok",
+                               "diagnosis": {"qualifying": True, "disposition": "import-invalid-candidate",
+                                             "record": "D/disposition.json", "sha256": "5" * 64}},
+             "diagnosis_halt": False}
+    return res, facts
+
+
+def _iip(res, facts, **kw):
+    kw.setdefault("eligible", [II])
+    kw.setdefault("plan_sha256", PLAN_SHA)
+    kw.setdefault("probe_sha256", PROBE_SHA)
+    return _fn("import_invalid_problems")(II, res, facts, **kw)
+
+
+def test_R4_1_a_verified_import_invalid_lineage_passes():
+    res, facts = _ii()
+    assert _iip(res, facts) == []
+    res, facts = _ii()
+    facts["disposition"]["policy_version"] = "a3-t15cp2-policy/1"           # a reviewed policy/1 qualification
+    assert _iip(res, facts) == []
+
+
+II_BAD = [
+    ("status_string_alone", lambda r, f: f.clear()),
+    ("facts_missing", lambda r, f: f.update(disposition=None)),
+    ("not_eligible", "eligible"),
+    ("label_changed", lambda r, f: r.update(label="killed")),
+    ("guard_changed", lambda r, f: r.update(guard_status="error")),
+    ("disposition_string_other", lambda r, f: r.update(driver_disposition="import-invalid")),
+    ("canonical_reason_other", lambda r, f: r["policy"].update(canonical_reason="label:error/error")),
+    ("policy_halted", lambda r, f: r["policy"].update(halt=True)),
+    ("state_disposition_sha", lambda r, f: r["diagnosis"].update(disposition_sha256="0" * 64)),
+    ("disposition_path_escape", lambda r, f: f.update(disposition_path_ok=False)),
+    ("disposition_recomputed_other", lambda r, f: f.update(disposition_sha256="0" * 64)),
+    ("disposition_foreign_job", lambda r, f: f["disposition"].update(job_id=IDS[0])),
+    ("disposition_kind", lambda r, f: f["disposition"].update(driver_disposition="killed")),
+    ("disposition_policy_other", lambda r, f: f["disposition"].update(policy_version="a3-t15cp2-policy/9")),
+    ("disposition_not_nonkill", lambda r, f: f["disposition"].update(nonkill=False)),
+    ("disposition_canonical_changed", lambda r, f: f["disposition"]["canonical"].update(raw_unchanged=False)),
+    ("plan_other", lambda r, f: f["disposition"]["plan"].update(sha256="0" * 64)),
+    ("probe_other", lambda r, f: f["disposition"]["probe"].update(sha256="0" * 64)),
+    ("spec_other", lambda r, f: f["spec"].update(sha256="0" * 64)),
+    ("spec_escape", lambda r, f: f["spec"].update(path_ok=False)),
+    ("control_sha", lambda r, f: f["records"]["control"].update(sha256="0" * 64)),
+    ("control_escape", lambda r, f: f["records"]["control"].update(path_ok=False)),
+    ("control_missing", lambda r, f: f["records"].pop("control")),
+    ("control_not_imported", lambda r, f: f["records"]["control"]["body"].update(imported=False)),
+    ("control_source_changed", lambda r, f: f["records"]["control"]["body"]["source"].update(unchanged=False)),
+    ("preimport_sha", lambda r, f: f["records"]["mutated_preimport"].update(sha256="0" * 64)),
+    ("preimport_not_ok", lambda r, f: f["records"]["mutated_preimport"]["body"]["validation"].update(ok=False)),
+    ("mutated_sha", lambda r, f: f["records"]["mutated"].update(sha256="0" * 64)),
+    ("mutated_not_applied", lambda r, f: f["records"]["mutated"]["body"]["mutation"].update(applied=False)),
+    ("pr_foreign_job", lambda r, f: f["policy_result"].update(job_id=IDS[0])),
+    ("pr_halted", lambda r, f: f["policy_result"].update(halt=True)),
+    ("pr_reason", lambda r, f: f["policy_result"].update(reason=CANON_ERROR)),
+    ("pr_disposition_other", lambda r, f: f["policy_result"]["diagnosis"].update(disposition="none")),
+    ("pr_disposition_sha", lambda r, f: f["policy_result"]["diagnosis"].update(sha256="0" * 64)),
+    ("pr_raw_other", lambda r, f: f["policy_result"]["raw"].update(label="killed")),
+    ("state_raw_other", lambda r, f: r["raw"].update(test_outcome="killed")),
+    ("diagnosis_halt_present", lambda r, f: f.update(diagnosis_halt=True)),
+]
+
+
+@pytest.mark.parametrize("case,mutate", II_BAD, ids=[c[0] for c in II_BAD])
+def test_R4_1_an_import_invalid_done_item_with_any_broken_link_is_refused(case, mutate):
+    res, facts = _ii()
+    if mutate == "eligible":
+        assert _iip(res, facts, eligible=[IDS[0]]), case
+        return
+    mutate(res, facts)
+    assert _iip(res, facts), case
+
+
+def test_R4_1_admission_validates_each_earlier_import_invalid_done_item():
+    """End to end at admit: an earlier done item labelled error is admitted only with its verified lineage."""
+    res, facts = _ii()
+    ev = evidence()
+    ev["states"]["000"]["labels"][II] = "error"
+    ev["states"]["000"]["results"][II] = res
+    assert failed(_fn("admit")(ev)) == {"A1"}, "a disposition string alone is insufficient"
+    ev["import_invalid"] = {II: facts}
+    assert failed(_fn("admit")(ev)) == {"A1"}, "not an eligible id of the plan"
+    ev["eligible"] = [II]
+    assert _fn("admit")(ev)["result"] == "admitted"
+    ev["plan_sha256"] = "0" * 64
+    assert failed(_fn("admit")(ev)) == {"A1"}, "the diagnosis is bound to the session's plan"

@@ -1,8 +1,8 @@
 {
- "schema": "a3-t15cp2-sampling/2",
- "plan_version": 2,
+ "schema": "a3-t15cp3-sampling-v2p2/1",
+ "plan_version": "2p2",
  "algorithm_revision": "two-strata-midpoint/1",
- "status": "PLAN FOR REVIEW - no calibration, resume, retry or new-root execution GO is implied",
+ "status": "PLAN FOR REVIEW (policy/2 rebinding of the historical plan; bindings only) - no calibration, resume, retry or new-root execution GO is implied",
  "purpose": "efficiency calibration only: a prospective two-strata sample after the observed prefix bias; not a representativeness or worst-case claim; the sample maximum is not a worst-case bound; the hard 405 s fence and the 3 h session clock stay the safety bound",
  "scope": {
   "universe_kept_total": 6318,
@@ -720,8 +720,8 @@
  "eligibility": "only these exact import-stratum SCREENING ids may get the import-invalid diagnosis; runtime-stratum ids and every completion-stage error halt as before",
  "driver": {
   "rel": "research/s1/cr_tools/cr_calibrate.py",
-  "sha256": "eefb7592b8b7bbc2e21bd3c14f202b1e8168abd9b79798ae193ffa669e060f25",
-  "policy_version": "a3-t15cp2-policy/1",
+  "sha256": "b158700de962e46299e112b49bf6cbb18020c183066d73d30ac84def4a39e6bf",
+  "policy_version": "a3-t15cp2-policy/2",
   "schema": "a3-t15ce-session/3"
  },
  "probe": {
@@ -766,5 +766,31 @@
   },
   "disposition": "preserved untouched and unresolved: never resumed, retried, resolved or reused; no new attempt re-credits it; the first halted job is not in any list of this plan"
  },
- "planned_root": "C:/cr15c/w2"
+ "planned_root": "C:/cr15c/w2",
+ "timeout_policy": {
+  "rel": "research/s1/cr_tools/cr_timeout_policy.py",
+  "sha256": "70076f1c76c359dd5cafbbaf950d4d5b2178c940eb1bdbf345d5d7e6f906db6e",
+  "version": "timeout-nonkill/1",
+  "policy_version": "a3-t15cp2-policy/2"
+ },
+ "rebinder": {
+  "rel": "research/s1/cr_tools/build_sampling_v2p2.py",
+  "sha256": "728e19ad66c74d13b6ad66f6bad2dbb20cd70f68e32fa8fb9273c1ee85e3ba18"
+ },
+ "supersedes": {
+  "path": "research/s1/cr_tools/plans/sampling_v2.json",
+  "sha256": "89457cfac0f80560b5dd670318f6eb3de9210eb03df5c57f844032efa8a39d8c",
+  "schema": "a3-t15cp2-sampling/2",
+  "kept_immutable": true,
+  "changed": [
+   "schema",
+   "plan_version",
+   "status",
+   "driver",
+   "timeout_policy",
+   "rebinder",
+   "supersedes"
+  ],
+  "reason": "policy/2 (TIMEOUT_NONKILL, 15c-P3) changes the driver bytes and adds the timeout-policy module, which the historical plan cannot bind; Codex review d790204 R2 and ruling c33b0e84 (Plan binding) require a distinctly identified prospective plan pinning cr_timeout_policy.py as well as the driver / probe / classifier, with the historical plan kept immutable at its original path. Bindings only: the frozen sample ids / order / eligibility / strata / selection rule are unchanged (no resampling, top-up or reselection)"
+ }
 }

@@ -155,7 +155,19 @@ def write_toy_plan(tmp_path, root, configs, work):
                      "files": ["report_session-000.json", "session-000/batch_000_state.json",
                                "session-000/jobs/j00/guard.json"]},
         planned_root=str(work))
-    build_sampling_v2.write_plan(tmp_path / "plan.json", plan)
+    # 15c-P3 fix round 3 (review R2): policy/2 sessions read a distinctly identified plan that pins the policy module
+    # too. The toy writes the v2 plan as its own "historical" plan, then REBINDS it (bindings only) with the same
+    # rebinder as the real plans/sampling_v2p2.json. Without the rebinder (the pre-round-3 code) the v2 plan is used.
+    try:
+        import build_sampling_v2p2
+    except ImportError:
+        build_sampling_v2p2 = None
+    if build_sampling_v2p2 is None:
+        build_sampling_v2.write_plan(tmp_path / "plan.json", plan)
+        return tmp_path / "plan.json"
+    build_sampling_v2.write_plan(tmp_path / "plan_v2.json", plan)
+    new = build_sampling_v2p2.rebind(plan, old_rel="plan_v2.json", old_sha256=sha(tmp_path / "plan_v2.json"))
+    build_sampling_v2.write_plan(tmp_path / "plan.json", new)
     return tmp_path / "plan.json"
 
 
