@@ -2146,23 +2146,135 @@ def _reread_window(monkeypatch, nth, delta):
     return seen
 
 
-def test_R6_a_continuation_that_read_another_start_is_caught_by_its_persisted_session_started(tmp_path,
-                                                                                               monkeypatch):
+UNCREDITED = "uncredited:session_clock"
+
+
+def _acc(rep):
+    a = rep["accounting_v2"]
+    return a["K"], a["S"], a["T"], a["P"], a["N"]
+
+
+def test_R6_a_continuation_that_read_another_start_is_caught_and_its_batch_is_uncredited(tmp_path, monkeypatch):
+    """R6 + fix round 6 (Codex 9444a43 R8): the continuation batch 001 ran on another start (the transient re-read
+    window). The stop is session_clock, nothing later starts, and batch 001's whole output is UNCREDITED: its raw
+    labels are preserved (state on disk + the report's uncredited record), but none of them is a credited screening
+    label, a final label, K / S or a clean timing measurement. Batch 000 (original clock) keeps its credit."""
     root, _ = toy(tmp_path, items=items(), completion=False)
     seen = _reread_window(monkeypatch, 2, 3.0)               # call 2: the continuation batch 001
-    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]]))
-    st1 = read(sroot(tmp_path) / "batch_001_state.json")
+    calls = []
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]], calls=calls))
+    s = sroot(tmp_path)
+    st1 = read(s / "batch_001_state.json")
     assert seen and st1["session_started"] == seen["used"] != read(_session_json(tmp_path))["started"]
     assert rep["stop"] is not None and rep["stop"]["kind"] == "session_clock", rep["stop"]
     assert rep["screening_end"] is None, "a batch run on another start is never a complete screening"
+    assert not (s / "batch_002_state.json").exists() and screen_calls(calls) == IDS, "no later work starts"
+    assert st1["labels"] == {j: "killed" for j in IDS[6:]}, "the raw labels are preserved on disk"
+    unc = _need(rep, "uncredited")["uncredited"]
+    assert set(unc["screening"]) == {"001"} and unc["screening"]["001"]["raw_labels"] == st1["labels"]
+    assert unc["screening"]["001"]["by"] == "session_clock" and unc["completions"] == {}
+    for j in IDS[6:]:
+        assert rep["screening_label"][j] == UNCREDITED and rep["final_label"][j] is None, j
+        it = rep["accounting"]["items"][j]
+        assert it["uncredited"] == "session_clock" and it["label"] is None and it["item_s"] is None, it
+        assert it["raw_label"] == "killed" and it["raw_item_s"] is not None
+    assert _acc(rep) == (5, 0, 1, 0, 24), "only batch 000's original-clock kills are credited; T keeps IDS[5]"
+    assert rep["screening_label"][IDS[0]] == "killed" and rep["screening_label"][IDS[5]] == "timeout"
+    assert rep["accounting"]["by_stratum"]["import"]["executed"] == 6, "uncredited timings are excluded"
 
 
-def test_R6_a_completion_that_read_another_start_is_caught_before_its_credit_counts(short_tmp, monkeypatch):
+def test_R8_positive_control_the_same_run_on_the_original_clock_keeps_its_credit(tmp_path):
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=tfactory([IDS[5]]))
+    assert rep["stop"] is None and _acc(rep) == (23, 0, 1, 0, 24), rep["stop"]
+    assert _need(rep, "uncredited")["uncredited"] == {"screening": {}, "completions": {}}
+    assert all(rep["screening_label"][j] == "killed" for j in IDS[6:])
+
+
+def test_R6_a_completion_that_read_another_start_is_caught_and_its_completion_is_uncredited(short_tmp,
+                                                                                            monkeypatch):
+    """The first survivor's completion ran a shard on another start: stop session_clock with that job, the raw
+    completion view and record preserved but marked uncredited, its final label null (uncompleted, not S), and the
+    second survivor's completion never starts. The screening labels (original clock) keep their credit."""
     root, _ = toy(short_tmp, items=items(), completion=True)
-    seen = _reread_window(monkeypatch, 2, 3.0)               # call 2: the first completion shard of the survivor
+    seen = _reread_window(monkeypatch, 2, 3.0)               # call 2: the first completion shard of IDS[3]
     calls = []
-    rep = run(root, short_tmp, clock=_ticking(), _test_exec_factory=factory(screen={IDS[3]: CLEAN_SURV},
-                                                                            calls=calls))
+    rep = run(root, short_tmp, clock=_ticking(), _test_exec_factory=factory(
+        screen={IDS[3]: CLEAN_SURV, IDS[9]: CLEAN_SURV}, calls=calls))
     assert seen, "the completion shard read the changed start"
     assert rep["stop"] is not None and rep["stop"]["kind"] == "session_clock", rep["stop"]
     assert rep["stop"].get("job") == IDS[3]
+    assert [j for k, j in calls if k != "screen" and j == IDS[9]] == [], "no later completion starts"
+    view = rep["completions"][IDS[3]]
+    assert view["label"] == "survived" and view.get("credited") is False, "the raw outcome is kept, uncredited"
+    assert Path(view["record"]).is_file() and sha(view["record"]) == view["record_sha256"]
+    unc = _need(rep, "uncredited")["uncredited"]
+    assert unc["screening"] == {} and unc["completions"][IDS[3]]["raw_label"] == "survived"
+    assert rep["final_label"][IDS[3]] is None and IDS[3] in rep["accounting_v2"]["uncompleted"]
+    assert _acc(rep)[:2] == (22, 0), "the uncredited completion is not S; the screening kills keep their credit"
+    assert rep["screening_label"][IDS[3]] == "survived", "the screening survivor itself stays credited"
+
+
+def test_R8_positive_control_completions_on_the_original_clock_keep_their_credit(short_tmp):
+    root, _ = toy(short_tmp, items=items(), completion=True)
+    rep = run(root, short_tmp, clock=_ticking(), _test_exec_factory=factory(
+        screen={IDS[3]: CLEAN_SURV, IDS[9]: CLEAN_SURV}))
+    assert rep["stop"] is None and _acc(rep)[:2] == (22, 2), rep["stop"]
+    assert rep["final_label"][IDS[3]] == rep["final_label"][IDS[9]] == "survived"
+    assert all(v.get("credited") is True for v in rep["completions"].values())
+
+
+def test_R8_a_clock_change_during_batch_000_leaves_the_whole_batch_uncredited(short_tmp):
+    """The post-batch check fails after batch 000 (the record changed during its last item): the WHOLE call's output
+    is uncredited (its raw labels preserved), no completion starts, and nothing is K / S."""
+    root, _ = toy(short_tmp, items=items(), completion=True)
+    calls = []
+
+    def on_call(kind, job):
+        if kind == "screen" and job == IDS[23]:
+            _shift_start(short_tmp, 1.0)
+    rep = run(root, short_tmp, clock=_ticking(),
+              _test_exec_factory=factory(screen={IDS[3]: CLEAN_SURV}, calls=calls, on_call=on_call))
+    st0 = read(sroot(short_tmp) / "batch_000_state.json")
+    assert rep["stop"]["kind"] == "session_clock" and [c for c in calls if c[0] != "screen"] == []
+    unc = _need(rep, "uncredited")["uncredited"]["screening"]
+    assert unc.get("000", {}).get("raw_labels") == st0["labels"] and st0["labels"][IDS[3]] == "survived"
+    assert all(rep["screening_label"][j] == UNCREDITED for j in IDS)
+    assert _acc(rep) == (0, 0, 0, 0, 24) and rep["accounting_v2"]["censored_score"] is None
+
+
+@pytest.mark.parametrize("disposition", ["accepted_clean", "accepted_censored"])
+def test_R8_a_session_clock_halted_report_is_never_accepted_as_a_predecessor(tmp_path, monkeypatch, disposition):
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
+    _reread_window(monkeypatch, 2, 3.0)
+    rep = run(root, tmp_path, "s1_x/a", clock=_ticking(), _test_exec_factory=tfactory([IDS[5]]))
+    assert rep["stop"]["kind"] == "session_clock"
+    monkeypatch.undo()
+    _acceptance(tmp_path, "s1_x/a", disposition)
+    calls = []
+    with pytest.raises(cr_coord.CoordError, match=r"s1_x/a"):
+        run(root, tmp_path, "s1_x/b", _test_exec_factory=factory(calls=calls))
+    assert calls == []
+
+
+def test_R8_an_import_invalid_item_in_an_uncredited_batch_is_not_counted_as_import_invalid(tmp_path):
+    """A verified import-invalid item (real contained diagnosis) sits in batch 000, whose call the clock check then
+    invalidates: its raw outcome is kept, but it is not counted as import_invalid either (no category credit)."""
+    from test_cr_calibrate_p2 import GENUINE, GENUINE_ITEM, RUNTIME_TAIL, cr_factory, genuine_items, runner_spy
+    hx = {f"j{i:02d}": f"{i:02d}" + "e" * 30 for i in range(24)}
+    its = genuine_items(special={"j05": dict(GENUINE_ITEM)})
+    for it in its:
+        it["job_id"] = hx[it["job_id"]]
+    root, _ = toy(tmp_path, items=its, module_src=GENUINE + RUNTIME_TAIL, completion=False)
+    ii, last = hx["j05"], hx["j23"]
+
+    def on_call(kind, job):
+        if kind == "screen" and job == last:
+            _shift_start(tmp_path, 1.0)
+    rep = run(root, tmp_path, clock=_ticking(), _test_exec_factory=cr_factory({ii: {}}, [], on_call=on_call),
+              _test_diag_runner=runner_spy([]))
+    st0 = read(sroot(tmp_path) / "batch_000_state.json")
+    assert st0["results"][ii]["driver_disposition"] == "import-invalid-candidate", "the raw outcome is kept"
+    unc = _need(rep, "uncredited")["uncredited"]["screening"]
+    assert rep["stop"]["kind"] == "session_clock" and ii in unc.get("000", {}).get("raw_labels", {})
+    assert rep["accounting_v2"]["import_invalid"] == 0 and rep["screening_label"][ii] == UNCREDITED

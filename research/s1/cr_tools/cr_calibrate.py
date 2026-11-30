@@ -1722,20 +1722,26 @@ def _state_view(st: dict, path: Path) -> dict:
             "preflight": st.get("preflight")}
 
 
-def _accounting(rep: dict, entry: dict, diag) -> dict:
+def _accounting(rep: dict, entry: dict, diag, uncredited=()) -> dict:
     """P5: costs reported separately per stratum (import / runtime), probe or no probe, screening (CR) and
-    diagnostic seconds; the import-invalid candidates listed on their own (NONKILL). Never raises."""
+    diagnostic seconds; the import-invalid candidates listed on their own (NONKILL). Never raises. Fix round 6
+    (R8): an ``uncredited`` id (session-clock-invalidated work) keeps its raw label / item_s as raw_label /
+    raw_item_s, but its label and item_s are withheld (None) from every summary and clean timing measurement."""
     try:
         scr = rep.get("screening") or {}
         item_s, labels = scr.get("item_s") or {}, scr.get("labels") or {}
         elig = set(entry.get("eligible") or [])
+        unc = set(uncredited or ())
         items = {}
         for j in rep.get("calibration_batch") or []:
             e = (diag.log if diag is not None else {}).get(j) or {}
             items[j] = {"stratum": "import" if j in elig else "runtime", "eligible": j in elig,
                         "probe": bool(e.get("probe")), "item_s": item_s.get(j), "cr_s": e.get("cr_s"),
                         "diagnostic_s": float(e.get("diagnostic_s") or 0.0), "label": labels.get(j),
-                        "disposition": e.get("disposition"), "halt": e.get("halt")}
+                        "disposition": e.get("disposition"), "halt": e.get("halt"), "uncredited": None}
+            if j in unc:
+                items[j].update(uncredited="session_clock", raw_label=items[j]["label"],
+                                raw_item_s=items[j]["item_s"], label=None, item_s=None)
         by = {}
         for s in ("import", "runtime"):
             xs = [v for v in items.values() if v["stratum"] == s]
@@ -1846,6 +1852,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
            "calibration_batch": cal, "screening": None, "screening_batches": {}, "completions": {}, "stop": None,
            "continuations": [], "dispositions": {}, "screening_end": None, "screening_label": {}, "final_label": {},
            "accounting_v2": None, "session_clock": None,
+           "uncredited": {"screening": {}, "completions": {}},     # fix round 6 (R8): clock-invalidated work
            "path_budget": budget, "host": host, "order": order,
            "policy": POLICY_DOC, "protocol": PROTOCOL,
            "completion_stage": (f"{len(shards)} shards: {[s['name'] for s in shards]}" if shards
@@ -1878,6 +1885,8 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
             bad = clock_guard.check(run_started=[st.get("session_started")])     # R6: the start this batch used
             if bad:
                 rep["stop"] = clock_stop(f"after batch {bid}", bad)
+                _uncredit_batch(rep, sroot, bid, rep["stop"]["detail"])   # fix round 6 (R8): kept, never credited
+                _screening_views(rep, sroot, entry, diag_box["diag"])
                 break
             rep["session_clock"] = clock_guard.view()      # the original clock identity this session ran on
             if not st.get("stopped"):
@@ -1918,11 +1927,14 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
                 break
             rec = cr_coord.run_completion(job, items_by_id, shards, pool_path=pool, src_root=src_root, work_root=sroot,
                                           exec_factory=factory, session_root=sroot, source_sha256=pin, clock=clock)
-            rep["completions"][job] = _completion_view(rec, sroot / "completion" / job)
+            view = _completion_view(rec, sroot / "completion" / job)
+            view["credited"] = True
+            rep["completions"][job] = view
             bad = clock_guard.check(run_started=_run_starts(sorted((sroot / "completion" / job).glob(
                 "*/batch_*_state.json"))))
             if bad:                                         # R6: the start every completion shard state used
                 rep["stop"] = dict(clock_stop(f"after the completion of {job}", bad), job=job)
+                _uncredit_completion(rep, job, rep["stop"]["detail"])     # fix round 6 (R8): kept, never credited
                 break
             stop = _completion_stop(rec)
             if stop:
@@ -2043,11 +2055,48 @@ def _screening_views(rep: dict, sroot: Path, entry: dict, diag) -> None:
     for v in rep["screening_batches"].values():
         merged["screening"]["item_s"].update(v.get("item_s") or {})
         merged["screening"]["labels"].update(v.get("labels") or {})
-    rep["accounting"] = _accounting(merged, entry, diag)
+    rep["accounting"] = _accounting(merged, entry, diag, uncredited=_uncredited_ids(rep))
+
+
+UNCREDITED_LABEL = "uncredited:session_clock"           # fix round 6 (R8): a raw outcome withheld from all credit
+
+
+def _uncredit_batch(rep: dict, sroot: Path, bid: str, why: str) -> None:
+    """Fix round 6 (Codex 9444a43 R8): the WHOLE output of batch ``bid`` is invalidated by the session clock check.
+    Its raw evidence stays untouched on disk; the report records the batch, its state's bytes and every raw label it
+    holds, and the accounting withholds all credit from them (never 'never attempted', never K / S / T / clean)."""
+    p = Path(sroot) / f"batch_{bid}_state.json"
+    try:
+        raw = p.read_bytes()
+        labels = dict(tp.strict_loads(raw).get("labels") or {})
+        sha = hashlib.sha256(raw).hexdigest()
+    except (OSError, tp.StrictJSONError, AttributeError) as exc:
+        labels, sha = {}, f"unreadable: {type(exc).__name__}"
+    rep["uncredited"]["screening"][bid] = {"by": "session_clock", "detail": why, "state": str(p),
+                                           "state_sha256": sha, "raw_labels": labels}
+
+
+def _uncredit_completion(rep: dict, job: str, why: str) -> None:
+    """Fix round 6 (R8): survivor ``job``'s completion is invalidated by the session clock check. The view and the
+    record stay (raw outcome kept, ``credited`` False); its final label is withheld (uncompleted, never K / S)."""
+    view = rep["completions"].get(job) or {}
+    view["credited"] = False
+    rep["uncredited"]["completions"][job] = {"by": "session_clock", "detail": why, "raw_label": view.get("label"),
+                                             "record": view.get("record"),
+                                             "record_sha256": view.get("record_sha256")}
+
+
+def _uncredited_ids(rep: dict) -> set:
+    """Every screening id whose raw outcome the session clock check invalidated (fix round 6, R8)."""
+    return {j for b in ((rep.get("uncredited") or {}).get("screening") or {}).values()
+            for j in (b.get("raw_labels") or {})}
 
 
 def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
-    """v2 §7 / v3 D3, from the module (never raises: the report must still be written)."""
+    """v2 §7 / v3 D3, from the module (never raises: the report must still be written). Fix round 6 (R8): work the
+    session clock check invalidated is never credited - its screening ids carry UNCREDITED_LABEL (a distinct raw-
+    outcome-withheld disposition: not K / S / T, not 'never run' P), and an uncredited completion gives no final
+    label (uncompleted, not S); the raw outcomes are kept in rep["uncredited"] and on disk."""
     try:
         states = _states(sroot) if Path(sroot).is_dir() else {}
         labels, quarantined, invalid = {}, [], []
@@ -2055,7 +2104,12 @@ def _accounting_v2(rep: dict, sroot: Path, cal: list, shards) -> None:
             labels.update(s.get("labels") or {})
             quarantined += list(s.get("quarantined") or [])
             invalid += import_invalid_ids(s)
-        final = {j: c.get("label") for j, c in rep.get("completions", {}).items()}
+        unc = _uncredited_ids(rep)
+        labels.update({j: UNCREDITED_LABEL for j in unc})
+        invalid = [j for j in invalid if j not in unc]
+        unc_comp = set((rep.get("uncredited") or {}).get("completions") or {})
+        final = {j: c.get("label") for j, c in rep.get("completions", {}).items()
+                 if j not in unc_comp and c.get("credited") is not False}
         acc = tp.accounting(cal, labels, final, quarantined=quarantined, import_invalid=invalid, shards=bool(shards))
         rep["accounting_v2"] = acc
         rep["screening_label"], rep["final_label"] = acc["screening_label"], acc["final_label"]
@@ -2085,9 +2139,11 @@ class _ClockGuard:
     How the harness's own re-read is covered: the driver checks the record (bytes == original) immediately BEFORE
     every run_manifest / run_completion call, and immediately AFTER it checks that every batch state the call wrote
     persisted session_started == the original start (the harness records the start it used). A change in the
-    window between the check and the harness's read is therefore detected right after the call and halts before
-    any resolution, continuation or completion credit; within that one call the harness's own fences apply. This is
-    fail-closed validation under the cooperative one-writer contract, not proof of authenticity."""
+    window between the check and the harness's read is therefore detected right after the call: the session halts
+    (no resolution, continuation or further completion), and that call's whole output is recorded as UNCREDITED
+    (fix round 6, R8: raw outcomes kept, withheld from K / S / T, final labels and timings); within that one call the
+    harness's own fences apply. This is fail-closed validation under the cooperative one-writer contract, not
+    proof of authenticity."""
 
     def __init__(self, sroot):
         self.path = Path(sroot) / "session.json"
