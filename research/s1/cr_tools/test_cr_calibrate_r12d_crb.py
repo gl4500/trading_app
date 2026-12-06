@@ -830,6 +830,18 @@ def test_crb_check_stage_an_unreadable_plan_is_refused(tmp_path, monkeypatch):
         _cs(tmp_path, "A")
 
 
+def test_crb_check_stage_a_plan_that_is_not_strict_json_is_refused_not_raised(tmp_path, monkeypatch):
+    """L2991 (lead, post-triage): the plan read catches tp.StrictJSONError as well as OSError - a plan with a
+    duplicate key is a refusal naming the plan, never an escaping StrictJSONError (CR could not mutate this
+    attribute-form handler; the hand replay survived every behaviour test)."""
+    d = _d()
+    monkeypatch.setattr(d, "cr_coord", cr_coord)
+    monkeypatch.setattr(d, "_read_stage", lambda *a: (Path("stage_A.json"), "sha-A", {"schema": tp.GO_SCHEMA}))
+    (tmp_path / "plan.json").write_text('{"schema": "x", "schema": "y"}', encoding="utf-8")
+    with pytest.raises(_refusal(), match="is unreadable"):
+        _cs(tmp_path, "A")
+
+
 def test_crb_check_stage_a_stage_A_gate_reads_no_stage_A_binding(tmp_path, monkeypatch):
     _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA}})
     assert _cs(tmp_path, "A") == {"go_ref": GO, "stage": "A", "record": "stage_A.json", "sha256": "sha-A"}
