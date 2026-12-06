@@ -1,0 +1,76 @@
+{
+ "diagnosis": {
+  "qualifying": false,
+  "rendered_veto": [
+   {
+    "e_name": "SyntaxError",
+    "file": "research/s1/s1_collect.py",
+    "frames": [
+     [
+      "C:/Users/gl450/.coordination/trading_app/testenv/Lib/site-packages/_pytest/python.py",
+      493
+     ],
+     [
+      "C:/Users/gl450/.coordination/trading_app/testenv/Lib/site-packages/_pytest/pathlib.py",
+      582
+     ],
+     [
+      "C:/Users/gl450/trading_app/runtime/python/Lib/importlib/__init__.py",
+      90
+     ],
+     [
+      "<frozen importlib._bootstrap>",
+      1387
+     ],
+     [
+      "<frozen importlib._bootstrap>",
+      1360
+     ],
+     [
+      "<frozen importlib._bootstrap>",
+      1331
+     ],
+     [
+      "<frozen importlib._bootstrap>",
+      935
+     ],
+     [
+      "C:/Users/gl450/.coordination/trading_app/testenv/Lib/site-packages/_pytest/assertion/rewrite.py",
+      184
+     ],
+     [
+      "research/s1/s1_tests/test_s1_a3_trial.py",
+      17
+     ],
+     [
+      "research/s1/s1_collect.py",
+      16
+     ]
+    ],
+    "line": 16,
+    "nodeid": "research/s1/s1_tests/test_s1_a3_trial.py",
+    "why": "innermost_not_target: research/s1/s1_collect.py:16"
+   }
+  ],
+  "why": "rendered-trace veto: research/s1/s1_tests/test_s1_a3_trial.py: innermost_not_target: research/s1/s1_collect.py:16"
+ },
+ "halt": true,
+ "job_id": "703a8c73c7dc4f5b942f62c34c26adbf",
+ "raw": {
+  "cleanup_verified": true,
+  "exec_status": "ok",
+  "guard_status": "error:collection",
+  "label": "error",
+  "raw": {
+   "cr_timeout": false,
+   "guard_attempt": "e0e75ebcd5f849edb7597067df39ba9a",
+   "test_outcome": "survived",
+   "worker_outcome": "normal"
+  },
+  "raw_timeout": false,
+  "reason": "raw survived with guard status error:collection (own=True)",
+  "session_sha256": "3292fcfb020ad25129ba80502a50756045c3f128959e00a25353635880e7c24d"
+ },
+ "reason": "label:error/error:collection",
+ "returned_exec_status": "policy_halt:label:error/error:collection"
+}

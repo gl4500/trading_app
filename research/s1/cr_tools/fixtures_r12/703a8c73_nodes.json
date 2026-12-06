@@ -1,0 +1,22 @@
+{
+ "attempt": "e0e75ebcd5f849edb7597067df39ba9a",
+ "call_exc": {},
+ "collect_errors": [
+  {
+   "longrepr": "C:\\Users\\gl450\\.coordination\\trading_app\\testenv\\Lib\\site-packages\\_pytest\\python.py:493: in importtestmodule\n    mod = import_path(\nC:\\Users\\gl450\\.coordination\\trading_app\\testenv\\Lib\\site-packages\\_pytest\\pathlib.py:582: in import_path\n    importlib.import_module(module_name)\nC:\\Users\\gl450\\trading_app\\runtime\\python\\Lib\\importlib\\__init__.py:90: in import_module\n    return _bootstrap._gcd_import(name[level:], package, level)\n<frozen importlib._bootstrap>:1387: in _gcd_import\n    ???\n<frozen importlib._bootstrap>:1360: in _find_and_load\n    ???\n<frozen importlib._bootstrap>:1331: in _find_and_load_unlocked\n    ???\n<frozen importlib._bootstrap>:935: in _load_unlocked\n    ???\nC:\\Users\\gl450\\.coordination\\trading_app\\testenv\\Lib\\site-packages\\_pytest\\assertion\\rewrite.py:184: in exec_module\n    exec(co, module.__dict__)\nresearch\\s1\\s1_tests\\test_s1_a3_trial.py:17: in <module>\n    import s1_collect as k\nresearch\\s1\\s1_collect.py:16: in <module>\n    import s1_trial\nE     File \"C:\\cr15c\\w2\\s1_trial\\session-000\\copies\\703a8c73c7dc4f5b942f62c34c26adbf\\research\\s1\\s1_trial.py\", line 758\nE       def invalidate_current(out: Path, reason: str, record: dict, mailbox=None, -, clock=None) -> None:\nE                                                                                  ^\nE   SyntaxError: invalid syntax",
+   "nodeid": "research/s1/s1_tests/test_s1_a3_trial.py"
+  },
+  {
+   "longrepr": "C:\\Users\\gl450\\.coordination\\trading_app\\testenv\\Lib\\site-packages\\_pytest\\python.py:493: in importtestmodule\n    mod = import_path(\nC:\\Users\\gl450\\.coordination\\trading_app\\testenv\\Lib\\site-packages\\_pytest\\pathlib.py:582: in import_path\n    importlib.import_module(module_name)\nC:\\Users\\gl450\\trading_app\\runtime\\python\\Lib\\importlib\\__init__.py:90: in import_module\n    return _bootstrap._gcd_import(name[level:], package, level)\n<frozen importlib._bootstrap>:1387: in _gcd_import\n    ???\n<frozen importlib._bootstrap>:1360: in _find_and_load\n    ???\n<frozen importlib._bootstrap>:1331: in _find_and_load_unlocked\n    ???\n<frozen importlib._bootstrap>:935: in _load_unlocked\n    ???\nC:\\Users\\gl450\\.coordination\\trading_app\\testenv\\Lib\\site-packages\\_pytest\\assertion\\rewrite.py:184: in exec_module\n    exec(co, module.__dict__)\nresearch\\s1\\s1_tests\\test_s1_a3_gate.py:13: in <module>\n    import s1_checkpoint as ck\nresearch\\s1\\s1_checkpoint.py:52: in <module>\n    import s1_trial\nE     File \"C:\\cr15c\\w2\\s1_trial\\session-000\\copies\\703a8c73c7dc4f5b942f62c34c26adbf\\research\\s1\\s1_trial.py\", line 758\nE       def invalidate_current(out: Path, reason: str, record: dict, mailbox=None, -, clock=None) -> None:\nE                                                                                  ^\nE   SyntaxError: invalid syntax",
+   "nodeid": "research/s1/s1_tests/test_s1_a3_gate.py"
+  }
+ ],
+ "exitstatus": 2,
+ "imports": {
+  "s1_trial": null
+ },
+ "internal_error": false,
+ "phases": {},
+ "selected": [],
+ "xfail": []
+}

@@ -1,0 +1,49 @@
+{
+ "counts": {
+  "crash": 0,
+  "deferred": 0,
+  "equivalent": 0,
+  "error": 1,
+  "failed-elsewhere": 0,
+  "killed": 0,
+  "not-installed": 0,
+  "skipped-by-scope": 0,
+  "survived": 0,
+  "timeout": 0,
+  "untested": 0
+ },
+ "items": [
+  {
+   "job_id": "703a8c73c7dc4f5b942f62c34c26adbf",
+   "label": "error",
+   "mutations": [
+    {
+     "end": [
+      758,
+      76
+     ],
+     "module_path": "research\\s1\\s1_trial.py",
+     "occurrence": 2,
+     "operator": "core/ReplaceBinaryOperator_Mul_Sub",
+     "operator_args": {},
+     "start": [
+      758,
+      75
+     ]
+    }
+   ],
+   "raw": {
+    "cr_timeout": false,
+    "guard_attempt": "e0e75ebcd5f849edb7597067df39ba9a",
+    "test_outcome": "survived",
+    "worker_outcome": "normal"
+   },
+   "reason": "raw survived with guard status error:collection (own=True)",
+   "sidecar_sha256": "c0789075cae5dc44062dd967c0cab72ab0287c4ea048d3e97d88e14f736acc8e",
+   "sidecar_status": "error:collection"
+  }
+ ],
+ "schema": "a3-t15a-classification/1",
+ "session": "C:\\cr15c\\w2\\s1_trial\\session-000\\jobs\\703a8c73c7dc4f5b942f62c34c26adbf\\session.sqlite",
+ "session_sha256": "3292fcfb020ad25129ba80502a50756045c3f128959e00a25353635880e7c24d"
+}

@@ -114,6 +114,111 @@ WAIVER_REFS = {"codex_rulings": ["2d0d63b3", "eb4339a7", "7c574a86", "9f68eb98"]
                                     "with its partial result kept; configs 3-12 continue under the new timeout "
                                     "policy; progressing past s1_locks without its 4 unrun items is approved)"}
 
+# ==================================================================== round 12D: continuation D (successor GO G2)
+# Task 15c-P3 r12D (spec task-15cP3-r12D-spec.md + Codex agreement c711e172, amendments 1-6). G1 is frozen,
+# executed history: its stage records, outputs and acceptances keep their bytes. A successor GO (G2) adopts exactly
+# them through ONE hash-bound edge, writes ONE new record (the s1_trial policy-halt retention) and then allows the 9
+# configs after the retained prefix. No retry, resume, resolution, cap or new result for s1_trial anywhere.
+G1_GO_REF = "s1-t15cp3-go-20261202"
+GO_SCHEMA_V2 = "s1-t15c-go-stage/2"                    # amendment 3: G2 stage records (adoption-bearing)
+ACCEPT_SCHEMA_V2 = "s1-t15c-acceptance/2"              # amendment 5: G2 reviewer records of the adopted prefix
+RETENTION_SCHEMA = "s1-t15c-policy-halt-retention/1"   # R2: the retained NON-timeout halt (never the locks waiver)
+RETENTION_FILE = "policy_halt_retention.json"
+RETENTION_DISPOSITION = "retained_policy_halt_progression_only"
+ACCEPTED_RETAINED_POLICY_HALT = "accepted_retained_policy_halt"
+DISPOSITIONS_V2 = ("accepted_legacy_clean", "accepted_retained_halt", ACCEPTED_RETAINED_POLICY_HALT)
+RETENTION_GRANTS = {"progression_only": True, "resolution": False, "retry": False, "resume": False,
+                    "survivor_credit": False, "cap_eligible": False, "new_result": False}
+GO2_OPERATIONS = {"A": ["retain-policy-halt"], "B": ["session"]}
+ADOPTION_KEYS = frozenset({"predecessor_go_ref", "predecessor_stage_a_sha256", "predecessor_stage_b_sha256",
+                           "predecessor_identities", "adopted", "trial"})
+ADOPTION_IDENTITY_KEYS = frozenset({"driver_sha256", "timeout_policy_sha256", "plan_rel", "plan_sha256",
+                                    "probe_sha256", "source_manifest_sha256"})
+ADOPTED_KINDS = frozenset({"bridge", "waiver", "acceptance"})
+ADOPTION_TRIAL_KEYS = frozenset({"config_id", "report_sha256", "state_sha256"})
+ACCEPT2_ADOPTION_KEYS = {"adopted": frozenset({"predecessor_go_ref", "predecessor_stage_b_sha256",
+                                               "adopted_acceptance_sha256"}),
+                         "retention": frozenset({"predecessor_go_ref", "predecessor_stage_b_sha256",
+                                                 "retention_sha256"})}
+ACCEPT2_EXTRA = {"accepted_legacy_clean": frozenset({"bridge_path", "bridge_sha256"}),
+                 "accepted_retained_halt": frozenset({"waiver_path", "waiver_sha256"}),
+                 ACCEPTED_RETAINED_POLICY_HALT: frozenset({"retention_path", "retention_sha256"})}
+POLICY_HALT_KEYS = frozenset({
+    "config_id", "work_root", "src_root", "report_rel", "report_sha256", "state_rel", "state_sha256",
+    "batch_spec_rel", "batch_spec_sha256", "batch_id", "job_id", "attempt_id", "stop", "state_stop_reason", "done",
+    "quarantined_error", "pending", "labels", "accounting", "go_ref", "go_stage_b_sha256", "driver_sha256",
+    "timeout_policy_sha256", "plan_sha256", "probe_sha256", "policy_version", "operator_acceptance_ref",
+    "campaign_planned_configs"})
+
+_TRIAL_JOB = "703a8c73c7dc4f5b942f62c34c26adbf"
+# R2 (amendment 2): the fixed s1_trial facts. done / quarantined_error / pending are the ACTUAL id partition of the
+# state (read-only from C:/cr15c/w2/s1_trial/session-000/batch_000_state.json, sha256 a75bc82c...), in state order;
+# every value is re-verified from disk at the write and at every later check (never trusted from this table alone).
+RETAINED_POLICY_HALTS = {
+    "s1_trial": {
+        "config_id": "s1_trial", "work_root": "C:/cr15c/w2", "src_root": "C:/cr15c/src",
+        "report_rel": "s1_trial/report_session-000.json",
+        "report_sha256": "0b752a8adc3d75dff06f9fdb680e3c19216eb87a4ea2b97acfa2b8c6dfcaf578",
+        "state_rel": "s1_trial/session-000/batch_000_state.json",
+        "state_sha256": "a75bc82c1f041ed2392d9a51d145bb389c9b4e89158e391dc81d69a5160fb0ee",
+        "batch_spec_rel": "s1_trial/batch_000.json",
+        "batch_spec_sha256": "a6ed403ccace59bfc638c54c37c515635c986c172012997c08acba424abde8ef",
+        "batch_id": "000", "job_id": _TRIAL_JOB, "attempt_id": "e0e75ebcd5f849edb7597067df39ba9a",
+        "stop": {"detail": f"calibration batch stopped: policy_halt:label:error/error:collection: {_TRIAL_JOB}",
+                 "kind": "policy_halt"},
+        "state_stop_reason": f"policy_halt:label:error/error:collection: {_TRIAL_JOB}",
+        "done": ["b763bf631b524a738f135c1ade16bed8", "13d8628978144c648c3db93e08ef3e61",
+                 "ad0f1e6832564c0690af3c6ba82d602a", "10587bb6826845dbb7d1d1a3f5b11def",
+                 "6bae882803f34d4ea5a42124d1dc0d18", "e91c63d7cdb840c5a6f36d21a60b2c32",
+                 "c8b274dbe1d0485fa2ddea92b4add42b", "a8efa183824e4008b60f03ad66bd0e48",
+                 "a561710d671c4efa90423a33255d9752", "9555adf196314ab290b7b4bfdda49dab",
+                 "ac4f1fd0fa3f409f85a1ff015be7e20c", "0bab92adfdca4205b4bc4da258ee95e6",
+                 "d2bd588bb7754e2e9647f184851fa7e5", "06476ee924d1405fa190b0c814af4de8",
+                 "65a90df4225c45808366014610f8be34", "57a0f707a537484e972d3a26b86b84d7",
+                 "692c9bb3b19843dbb394c85e529414e9", "534cd97a0bc74408b912f508904968a0"],
+        "quarantined_error": [_TRIAL_JOB],
+        "pending": ["50e5643bfd8d45ecb2e84ecf7bd6e5d2", "2301141c1e0441c28e0842b84984517b",
+                    "5caacaa46f1c4a3d9f477e1ddf288bca", "b4c8dec78a2744f9bd9e4de973fffab2",
+                    "677dd225373b4b4084c4cfa70625147c"],
+        "labels": {"killed": 13, "survived": 5, "error": 1},
+        "accounting": {"K": 13, "S": 5, "T": 0, "P": 5, "Q": 1, "N": 24},
+        "go_ref": G1_GO_REF,
+        "go_stage_b_sha256": "6beed295ff7ef43911d4501b2d35b176f1c4b7c595ba34f28cd8a52a8ea437f7",
+        "driver_sha256": "0e422c6ac5cb4b998eb5e1f3be3d3f585e12464be98eab21797efd7628632015",
+        "timeout_policy_sha256": "f3f89b533ce89160be2e14d0a8bde1c5a4b2946a25c9a898777321777c26ba39",
+        "plan_sha256": "04985158b23e6137a8f3d50102f525c7e3b6dcf39f78e2e6d66a8633bf3299a8",
+        "probe_sha256": "09e3087832299c9ff79b041bbe0f4d5ca4907528ad2221878d37f07c5ae81973",
+        "policy_version": POLICY_VERSION,
+        "operator_acceptance_ref": "operator, ta-claude session 6dad9cc7, structured answer 2026-12-04T00:20:42.197Z: "
+                                   "continuation D adopted; the lost s1_trial completed calibration and cap accepted "
+                                   "(19 observed, 5 unrun, no trial cap); ledger TA-s1-t15c-p3",
+        "campaign_planned_configs": 12,
+    },
+}
+
+# R3 (amendment 3/4): the ONE reviewed adoption edge G2 -> G1 (one hop). Every hash is re-verified on disk at every
+# G2 gate; the G1 stage records are checked by bytes and by their own recorded identities, never by current code.
+G2_ADOPTION = {
+    "predecessor_go_ref": G1_GO_REF,
+    "predecessor_stage_a_sha256": "640ed876160111d4a6e95f23780a08724a937647dd6555edfc57f478dc78e724",
+    "predecessor_stage_b_sha256": "6beed295ff7ef43911d4501b2d35b176f1c4b7c595ba34f28cd8a52a8ea437f7",
+    "predecessor_identities": {
+        "driver_sha256": "0e422c6ac5cb4b998eb5e1f3be3d3f585e12464be98eab21797efd7628632015",
+        "timeout_policy_sha256": "f3f89b533ce89160be2e14d0a8bde1c5a4b2946a25c9a898777321777c26ba39",
+        "plan_rel": "plans/sampling_v2p2.json",
+        "plan_sha256": "04985158b23e6137a8f3d50102f525c7e3b6dcf39f78e2e6d66a8633bf3299a8",
+        "probe_sha256": "09e3087832299c9ff79b041bbe0f4d5ca4907528ad2221878d37f07c5ae81973",
+        "source_manifest_sha256": "819ca0fe9a42107d65d45dee9a75a8647dd340ff9932c1dea16b2763bc18f4bc"},
+    "adopted": {
+        "bridge": {"s1_journal": "91ae49b120974dfa36bf4f9e0b35799e4547b7807ff84cd35c1eb53fec27ca9e"},
+        "waiver": {"s1_locks": "03f93819af3bca2bf073e0a7b499f460b6c77d40340a65a96e6edaf64f05ec72"},
+        "acceptance": {"s1_journal": "48d2df8dc52d3f1342466f4c49a31c84759bc85cf5a968c0ae9af4f34fb8abf7",
+                       "s1_locks": "c29c03aa81dbae65ea46326f4d0dd88bff32832d5ce52f62d92dd56d9974ba56"}},
+    "trial": {"config_id": "s1_trial",
+              "report_sha256": "0b752a8adc3d75dff06f9fdb680e3c19216eb87a4ea2b97acfa2b8c6dfcaf578",
+              "state_sha256": "a75bc82c1f041ed2392d9a51d145bb389c9b4e89158e391dc81d69a5160fb0ee"},
+}
+
 ACCEPTANCE_KEYS = frozenset({"schema", "reviewer", "config_id", "work_root", "report_path", "report_sha256",
                              "disposition", "source_manifest_sha256", "plan_sha256", "driver_sha256",
                              "policy_version", "go_ref", "decision_ref"})
@@ -129,6 +234,9 @@ GO_OPERATIONS = {"A": ["bridge-legacy", "waive-halt"], "B": ["session"]}
 GO_AUTHORIZES = GO_OPERATIONS                          # the pre-round-3 name, kept as an alias
 GO_ROOTS = ("work_root", "src_root", "coord_root")
 STAGE_A_BOUNDS = {"sampled_jobs": 0, "completions": 0}  # stage A: only the two named writes, zero sampled jobs
+# r12D (amendment 3): the successor GO's s1-t15c-go-stage/2 key sets
+GO2_A_KEYS = GO_KEYS | {"adoption"}
+GO2_B_KEYS = GO_KEYS | GO_STAGE_B_KEYS | {"adoption", "retention_sha256"}
 
 
 def stage_b_bounds(continuation_reserve_s) -> dict:
@@ -639,13 +747,37 @@ def bridge_record(facts, identity, *, go_ref) -> dict:
                     "relabel (design v3 D1)"}
 
 
-def verify_bridge(rec, facts, identity, *, go_ref, allowed=tuple(LEGACY_BRIDGES)) -> list:
-    """D1 + 9f68eb98: a later read-only check ACCEPTS the same valid existing bridge."""
+def _adopted_problem(kind: str, rec, identity, *, go_ref, adoption, rec_sha256) -> str | None:
+    """r12D (R3): which GO a bridge / waiver record may name. Without an adoption edge: exactly the current GO (the
+    G1 rule, unchanged). Under a successor GO's validated edge: exactly the predecessor GO, and only for the config
+    the edge adopts, with the record's recomputed bytes equal to the sha256 the edge names (no other go_ref, no stale
+    hash, no unadopted config)."""
+    if adoption is None:
+        return None if rec.get("go_ref") == go_ref else f"the {kind} names GO {rec.get('go_ref')}, not {go_ref}"
+    try:
+        named = adoption["adopted"][kind]
+        cfg = identity.get("config_id")
+        if not isinstance(named, dict) or cfg not in named:
+            return f"the current GO's adoption edge does not adopt a {kind} of {cfg}"
+        if go_ref == adoption["predecessor_go_ref"] or rec.get("go_ref") != adoption["predecessor_go_ref"]:
+            return f"the {kind} names GO {rec.get('go_ref')}, not the adopted predecessor {adoption['predecessor_go_ref']}"
+        if not HEX64.fullmatch(str(rec_sha256)) or named[cfg] != rec_sha256:
+            return f"the {kind} bytes ({rec_sha256}) are not the ones the adoption edge names ({named[cfg]})"
+    except Exception as exc:                  # noqa: BLE001 - a malformed edge refuses
+        return f"malformed adoption edge: {type(exc).__name__}: {exc}"
+    return None
+
+
+def verify_bridge(rec, facts, identity, *, go_ref, allowed=tuple(LEGACY_BRIDGES), adoption=None,
+                  rec_sha256=None) -> list:
+    """D1 + 9f68eb98: a later read-only check ACCEPTS the same valid existing bridge. r12D: under a successor GO,
+    a G1-bound bridge passes only through the current edge naming its exact sha256 (_adopted_problem)."""
     out = bridge_problems(facts, identity, allowed, verifying=True)
     if not isinstance(rec, dict):
         return out + ["the bridge record is not a record"]
-    if rec.get("go_ref") != go_ref:
-        out.append(f"the bridge names GO {rec.get('go_ref')}, not {go_ref}")
+    why = _adopted_problem("bridge", rec, identity, go_ref=go_ref, adoption=adoption, rec_sha256=rec_sha256)
+    if why is not None:
+        out.append(why)
     if not _same(rec, bridge_record(facts, identity, go_ref=rec.get("go_ref"))):
         out.append("the bridge record is not the one the identity and the current bytes give")
     return out
@@ -710,14 +842,267 @@ def waiver_record(facts, identity, *, go_ref, operator_ref) -> dict:
                     "(design v2 §2); the 2 survivors stay uncompleted screening survivors"}
 
 
-def verify_waiver(rec, facts, identity, *, go_ref, allowed=tuple(RETAINED_HALTS)) -> list:
+def verify_waiver(rec, facts, identity, *, go_ref, allowed=tuple(RETAINED_HALTS), adoption=None,
+                  rec_sha256=None) -> list:
     out = waiver_problems(facts, identity, allowed, verifying=True)
     if not isinstance(rec, dict):
         return out + ["the waiver record is not a record"]
-    if rec.get("go_ref") != go_ref:
-        out.append(f"the waiver names GO {rec.get('go_ref')}, not {go_ref}")
+    why = _adopted_problem("waiver", rec, identity, go_ref=go_ref, adoption=adoption, rec_sha256=rec_sha256)
+    if why is not None:
+        out.append(why)
     if not _same(rec, waiver_record(facts, identity, go_ref=rec.get("go_ref"), operator_ref=rec.get("operator_ref"))):
         out.append("the waiver record is not the one the identity and the current bytes give")
+    return out
+
+
+# ============================================================== r12D R2: the retained policy-halt record (s1_trial)
+RETENTION_ROOT_ENTRIES = ("batch_000.json", "report_session-000.json", "session-000")
+
+
+def _tag(cfg) -> str:
+    return str(cfg).replace("/", "__")
+
+
+def policy_halt_problems(facts, identity, allowed=tuple(RETAINED_POLICY_HALTS), *, verifying: bool = False,
+                         adoption=None) -> list:
+    """R2 (amendment 2): every fixed s1_trial fact re-verified from the driver's recomputed ``facts``: the report /
+    state / batch-spec bytes, the stop EXACTLY as recorded (a policy halt, never a timeout), T == 0, the id partition
+    of the state (18 done, 1 quarantined error, 5 pending, in state order - never counts only), the labels, the
+    G1 job / attempt / code identities, and a config root holding only its G1 files (plus, when ``verifying``, this
+    one record). ``adoption`` (the validated G2 edge) must name the same trial report / state and G1 stage B."""
+    out = []
+    try:
+        idn, f = identity, facts
+        if not isinstance(idn, dict) or set(idn) != set(POLICY_HALT_KEYS):
+            return [f"the retained policy-halt identity is not the exact table shape"]
+        cfg = idn["config_id"]
+        if cfg not in allowed or len(tuple(allowed)) != 1:
+            out.append(f"{cfg} has no retained policy halt (only {list(allowed)}; exactly one is allowed)")
+        st = f.get("state") if isinstance(f.get("state"), dict) else {}
+        rep = f.get("report") if isinstance(f.get("report"), dict) else {}
+        sha = f.get("sha256") if isinstance(f.get("sha256"), dict) else {}
+        if f.get("work_root_canonical") is not True or _norm(f.get("work_root")) != _norm(idn["work_root"]):
+            out.append("the work root is not the canonical one")
+        for k in ("report", "state", "batch_spec"):
+            if not HEX64.fullmatch(str(idn[f"{k}_sha256"])) or sha.get(k) != idn[f"{k}_sha256"]:
+                out.append(f"{k} sha256 {sha.get(k)} is not {idn[f'{k}_sha256']}")
+        if rep.get("config_id") != cfg or (st.get("config") or {}).get("config_id") != cfg:
+            out.append("the report / state is another config's")
+        stop = idn["stop"]
+        if not isinstance(stop, dict) or stop.get("kind") != "policy_halt":
+            out.append("the table's stop is not a policy halt")
+        if not _same(rep.get("stop"), stop):
+            out.append(f"the report's stop {rep.get('stop')!r} is not exactly {stop!r}")
+        reason = st.get("stop_reason")
+        if st.get("stopped") is not True or reason != idn["state_stop_reason"] or \
+                not str(reason).startswith("policy_halt:") or TIMEOUT_REASON.fullmatch(str(reason)) or \
+                not str(reason).endswith(f": {idn['job_id']}"):
+            out.append(f"stop reason {reason!r} is not the recorded policy halt of {idn['job_id']} (never a timeout)")
+        if st.get("batch_id") != idn["batch_id"] or not BATCH_ID.fullmatch(str(idn["batch_id"])):
+            out.append("another batch")
+        if st.get("manifest_sha256") != idn["batch_spec_sha256"]:
+            out.append("the state is not bound to the batch spec bytes")
+        if (rep.get("screening") or {}).get("state_sha256") != idn["state_sha256"]:
+            out.append("the report's state_sha256 is not the state's")
+        done, qe, pend = idn["done"], idn["quarantined_error"], idn["pending"]
+        if not all(_ids_ok(x) for x in (done, qe, pend)) or len(set(done) | set(qe) | set(pend)) != \
+                len(done) + len(qe) + len(pend) or qe != [idn["job_id"]]:
+            out.append("the table's id partition is malformed")
+        if st.get("batch") != done + qe + pend or st.get("done") != done or st.get("quarantined") != qe or \
+                st.get("pending") != pend:
+            out.append("the state's id partition (batch / done / quarantined / pending, in order) is not the table's")
+        labels = st.get("labels") if isinstance(st.get("labels"), dict) else None
+        results = st.get("results") if isinstance(st.get("results"), dict) else None
+        if labels is None or results is None or sorted(labels) != sorted(done + qe) or \
+                sorted(results) != sorted(done + qe):
+            out.append("labels / results are not exactly the 19 observed ids")
+        else:
+            if any(labels[j] not in DONE_LABELS for j in done) or any(labels[j] != "error" for j in qe):
+                out.append("a done id is not killed / survived or the quarantined id is not error")
+            if any(not isinstance(results[j], dict) or results[j].get("label") != labels[j] for j in done + qe) or                     any(results[j].get("exec_status") != "ok" for j in done):
+                out.append("a result does not carry its id's recorded label / clean exec status")
+            got = {k: list(labels.values()).count(k) for k in ("killed", "survived", "error")}
+            if not _same(got, idn["labels"]) or sum(got.values()) != len(labels):
+                out.append(f"labels {got} are not {idn['labels']}")
+            r = results.get(idn["job_id"]) if isinstance(results.get(idn["job_id"]), dict) else {}
+            if r.get("label") != "error" or not str(r.get("exec_status")).startswith("policy_halt:"):
+                out.append("the halted job's result is not its recorded error / policy halt")
+        if _counts(st).get("T") != 0 or idn["accounting"].get("T") != 0:
+            out.append("T is not 0: a policy halt never counts a timeout")
+        acc = rep.get("accounting_v2") if isinstance(rep.get("accounting_v2"), dict) else {}
+        if not _same({k: acc.get(k) for k in ("K", "S", "T", "P", "Q", "N")}, idn["accounting"]):
+            out.append(f"the report's accounting is not {idn['accounting']}")
+        if f.get("attempt_id") != idn["attempt_id"] or not HEX32.fullmatch(str(idn["attempt_id"])):
+            out.append("the halted attempt is not the recorded one")
+        for k, actual in (("go_ref", rep.get("go_ref")), ("driver_sha256", rep.get("driver_sha256")),
+                          ("timeout_policy_sha256", (rep.get("timeout_policy") or {}).get("sha256")),
+                          ("plan_sha256", (rep.get("plan") or {}).get("sha256")),
+                          ("probe_sha256", rep.get("probe_sha256")), ("policy_version", rep.get("policy_version"))):
+            if actual != idn[k]:
+                out.append(f"the report's {k} {actual} is not the recorded {idn[k]}")
+        if (rep.get("go_stage") or {}).get("sha256") != idn["go_stage_b_sha256"]:
+            out.append("the report did not run under the recorded G1 stage B")
+        if f.get("reports") != ["report_session-000.json"]:
+            out.append(f"reports {f.get('reports')}: exactly one is allowed")
+        allowed_entries = set(RETENTION_ROOT_ENTRIES) | ({RETENTION_FILE} if verifying else set())
+        extra = sorted(set(f.get("entries") or []) - allowed_entries) if isinstance(f.get("entries"), list) else ["?"]
+        if extra or not set(RETENTION_ROOT_ENTRIES) <= set(f.get("entries") or []):
+            out.append(f"the config root holds {f.get('entries')}: only its G1 files"
+                       f"{' and this record' if verifying else ''} are allowed (extra {extra})")
+        if f.get("session_entries") != ["batch_000_state.json"]:
+            out.append(f"session-000 batch records {f.get('session_entries')}: only batch_000_state.json is allowed "
+                       f"(no resolution, no later batch)")
+        if not verifying and RETENTION_FILE in (f.get("entries") or []):
+            out.append("a retention record already exists (write-once)")
+        if adoption is not None:
+            tr = adoption.get("trial") if isinstance(adoption, dict) else None
+            if not isinstance(tr, dict) or tr.get("config_id") != cfg or \
+                    tr.get("report_sha256") != idn["report_sha256"] or tr.get("state_sha256") != idn["state_sha256"] \
+                    or adoption.get("predecessor_go_ref") != idn["go_ref"] or \
+                    adoption.get("predecessor_stage_b_sha256") != idn["go_stage_b_sha256"]:
+                out.append("the adoption edge does not name this trial report / state / G1 stage B")
+    except Exception as exc:                  # noqa: BLE001
+        out.append(f"malformed facts: {type(exc).__name__}: {exc}")
+    return out
+
+
+def policy_halt_loss(identity) -> dict:
+    """R5 (amendment 6): the visible loss of the retained trial. Kept in the planned campaign total, excluded only
+    from completed-config-only statistics; never a completed calibration, a cap or a 19/24 completion."""
+    idn = identity
+    return {"completed_calibration": False, "derived_cap": None, "cap_eligible": False,
+            "observed": len(idn["done"]) + len(idn["quarantined_error"]), "done": len(idn["done"]),
+            "quarantined_error": len(idn["quarantined_error"]), "unrun": len(idn["pending"]),
+            "unrun_ids": list(idn["pending"]), "labels": dict(idn["labels"]),
+            "campaign_planned_configs": idn["campaign_planned_configs"],
+            "campaign_status": "retained/partial: a failed G1 calibration (policy halt); counted in the planned "
+                               "campaign total, never a completed calibration, never a cap",
+            "completed_config_statistics": "excluded",
+            "operator_acceptance_ref": idn["operator_acceptance_ref"]}
+
+
+def policy_halt_record(facts, identity, *, go_ref, stage_a_sha256) -> dict:
+    """The retention record (G2 stage A write). Deterministic: no timestamp, no self hash; no timeout event key and
+    no timeouts_counted (a policy halt is not a timeout)."""
+    idn = identity
+    return {"schema": RETENTION_SCHEMA, "stage": "A", "go_ref": go_ref, "stage_a_sha256": stage_a_sha256,
+            "kind": "retained_policy_halt",
+            **{k: idn.get(k) for k in ("config_id", "work_root", "report_rel", "report_sha256", "state_rel",
+                                       "state_sha256", "batch_spec_rel", "batch_spec_sha256", "batch_id", "job_id",
+                                       "attempt_id", "stop", "state_stop_reason")},
+            "origin": {k: idn.get(k) for k in ("go_ref", "go_stage_b_sha256", "driver_sha256",
+                                               "timeout_policy_sha256", "plan_sha256", "probe_sha256",
+                                               "policy_version")},
+            "observed": {"done": list(idn["done"]), "quarantined_error": list(idn["quarantined_error"]),
+                         "labels": dict(idn["labels"]), "accounting": dict(idn["accounting"])},
+            "unrun_ids": list(idn["pending"]),
+            "disposition": RETENTION_DISPOSITION, "grants": dict(RETENTION_GRANTS),
+            "loss": policy_halt_loss(idn),
+            "verified_sha256": dict(sorted((facts.get("sha256") or {}).items())),
+            "note": "progression only: the G1 s1_trial report and state keep their bytes and meaning (a policy halt, "
+                    "T 0); no resolution, retry, resume, survivor credit, cap or new result; the observed labels "
+                    "(including the survivor observations) are not relabelled"}
+
+
+def verify_policy_halt(rec, facts, identity, *, go_ref, stage_a_sha256, adoption,
+                       allowed=tuple(RETAINED_POLICY_HALTS)) -> list:
+    """A later read-only check accepts exactly the record the identity, the current bytes, the current GO and its
+    stage A give - under a validated adoption edge only."""
+    out = policy_halt_problems(facts, identity, allowed, verifying=True, adoption=adoption)
+    if adoption is None:
+        out.append("a retained policy halt passes only under a successor GO's validated adoption edge")
+    if not isinstance(rec, dict):
+        return out + ["the retention record is not a record"]
+    if rec.get("go_ref") != go_ref or rec.get("stage_a_sha256") != stage_a_sha256 or \
+            not HEX64.fullmatch(str(stage_a_sha256)):
+        out.append(f"the retention names GO {rec.get('go_ref')} stage A {rec.get('stage_a_sha256')}, not "
+                   f"{go_ref} / {stage_a_sha256}")
+    try:
+        if not _same(rec, policy_halt_record(facts, identity, go_ref=go_ref, stage_a_sha256=stage_a_sha256)):
+            out.append("the retention record is not the one the identity and the current bytes give")
+    except Exception as exc:                  # noqa: BLE001
+        out.append(f"malformed retention facts: {type(exc).__name__}: {exc}")
+    return out
+
+
+# ============================================================ r12D R3: the one hash-bound adoption edge (G2 -> G1)
+def adoption_problems(edge, *, expected, facts, current_go_ref, policy_halts) -> list:
+    """R3 + amendments 3/4: the G2 record's ``edge`` must be EXACTLY the reviewed ``expected`` edge (no extra or
+    missing adopted entry, no other predecessor), one hop: the predecessor stage records at their canonical paths
+    hash to the bound values and parse as /1 records WITHOUT an adoption of their own, validated on their own
+    recorded identities (never on current code). The adopted outputs / acceptances, the trial report / state and
+    the predecessor plan are re-hashed on disk (``facts``, the driver's recomputation); the predecessor's GO and
+    acceptance directories hold exactly the bound files. A predecessor match grants nothing by itself."""
+    out = []
+    try:
+        if not isinstance(expected, dict) or set(expected) != set(ADOPTION_KEYS):
+            return ["the reviewed adoption table is malformed"]
+        if not isinstance(edge, dict) or set(edge) != set(ADOPTION_KEYS):
+            return [f"adoption keys {sorted(edge) if isinstance(edge, dict) else edge!r} are not "
+                    f"{sorted(ADOPTION_KEYS)}"]
+        if not _same(edge, expected):
+            out.append("the adoption edge is not the reviewed one (predecessor / adopted entries / identities)")
+        e = expected
+        pred = e["predecessor_go_ref"]
+        idn = e["predecessor_identities"]
+        ad = e["adopted"]
+        if not isinstance(idn, dict) or set(idn) != set(ADOPTION_IDENTITY_KEYS) or not isinstance(ad, dict) or \
+                set(ad) != set(ADOPTED_KINDS) or not all(_hex_map(ad[k]) and ad[k] for k in ADOPTED_KINDS) or \
+                not isinstance(e["trial"], dict) or set(e["trial"]) != set(ADOPTION_TRIAL_KEYS):
+            return out + ["the reviewed adoption table is malformed"]
+        if set(ad["acceptance"]) != set(ad["bridge"]) | set(ad["waiver"]) or set(ad["bridge"]) & set(ad["waiver"]):
+            out.append("the adopted acceptances are not exactly the adopted bridge + waiver configs")
+        if not isinstance(current_go_ref, str) or not current_go_ref or current_go_ref == pred:
+            out.append(f"GO {current_go_ref!r} cannot adopt itself (cycle)")
+        f = facts if isinstance(facts, dict) else {}
+        stages = f.get("stage") if isinstance(f.get("stage"), dict) else {}
+        for st in ("A", "B"):
+            x = stages.get(st) if isinstance(stages.get(st), dict) else {}
+            want = e[f"predecessor_stage_{st.lower()}_sha256"]
+            if not HEX64.fullmatch(str(want)) or x.get("sha256") != want:
+                out.append(f"the predecessor stage {st} bytes ({x.get('sha256')}) are not {want}")
+                continue
+            r = x.get("record") if isinstance(x.get("record"), dict) else None
+            keys = set(GO_KEYS) | (set(GO_STAGE_B_KEYS) if st == "B" else set())
+            if r is None or set(r) != keys or "adoption" in r or r.get("schema") != GO_SCHEMA:
+                out.append(f"the predecessor stage {st} is not an exact {GO_SCHEMA} record without adoption (one hop)")
+                continue
+            if r.get("go_ref") != pred or r.get("stage") != st or r.get("operations") != GO_OPERATIONS[st]:
+                out.append(f"the predecessor stage {st} record is not {pred}'s stage {st}")
+            for k, ik in (("driver_sha256", "driver_sha256"), ("timeout_policy_sha256", "timeout_policy_sha256"),
+                          ("plan_sha256", "plan_sha256"), ("source_manifest_sha256", "source_manifest_sha256")):
+                if r.get(k) != idn[ik]:
+                    out.append(f"the predecessor stage {st} binds {k} {r.get(k)}, not its recorded {idn[ik]}")
+            if st == "B":
+                if r.get("stage_a_sha256") != e["predecessor_stage_a_sha256"]:
+                    out.append("the predecessor stage B does not bind the predecessor stage A")
+                for k, kind in (("bridge_sha256", "bridge"), ("waiver_sha256", "waiver"),
+                                ("acceptance_sha256", "acceptance")):
+                    if not _same(r.get(k), ad[kind]):
+                        out.append(f"the predecessor stage B {k} {r.get(k)} is not the adopted {ad[kind]}")
+                if e["trial"]["config_id"] not in (r.get("configs") or []):
+                    out.append("the trial config did not run under the predecessor stage B")
+        if f.get("go_dir_entries") != ["stage_A.json", "stage_B.json"]:
+            out.append(f"the predecessor GO directory holds {f.get('go_dir_entries')} (exactly stage_A / stage_B)")
+        want_acc = sorted(f"{_tag(c)}.json" for c in ad["acceptance"])
+        if f.get("acceptance_dir_entries") != want_acc:
+            out.append(f"the predecessor acceptance directory holds {f.get('acceptance_dir_entries')}, not {want_acc}")
+        if not _same(f.get("adopted"), ad):
+            out.append(f"the adopted outputs / acceptances on disk {f.get('adopted')} are not {ad}")
+        if not _same(f.get("trial"), e["trial"]):
+            out.append(f"the trial report / state on disk {f.get('trial')} are not {e['trial']}")
+        if f.get("plan_sha256") != idn["plan_sha256"]:
+            out.append(f"the predecessor plan bytes ({f.get('plan_sha256')}) are not {idn['plan_sha256']}")
+        ph = policy_halts if isinstance(policy_halts, dict) else {}
+        t = ph.get(e["trial"]["config_id"]) if isinstance(ph.get(e["trial"]["config_id"]), dict) else {}
+        if len(ph) != 1 or t.get("report_sha256") != e["trial"]["report_sha256"] or \
+                t.get("state_sha256") != e["trial"]["state_sha256"] or t.get("go_ref") != pred or \
+                t.get("go_stage_b_sha256") != e["predecessor_stage_b_sha256"] or \
+                any(t.get(k) != idn[k] for k in ("driver_sha256", "timeout_policy_sha256", "plan_sha256",
+                                                 "probe_sha256")):
+            out.append("the retained policy-halt table does not match the adoption edge")
+    except Exception as exc:                  # noqa: BLE001 - malformed facts refuse, never raise
+        out.append(f"malformed adoption facts: {type(exc).__name__}: {exc}")
     return out
 
 
@@ -815,6 +1200,110 @@ def go_stage_problems(rec, *, go_ref, stage, action, current, required_acceptanc
     return out
 
 
+def go_stage2_problems(rec, *, go_ref, stage, action, current, required) -> list:
+    """r12D (R3, amendments 3/4): a successor GO's s1-t15c-go-stage/2 record. Exact keys (duplicate keys are refused
+    by the strict read), exact types, every current-code binding of /1 (roots, driver / module / plan / manifest /
+    inventory, refs) compared with the DRIVER's recomputation ``current``, plus the ONE adoption edge validated on
+    disk by adoption_problems (``current`` carries the reviewed edge and the driver's disk facts). A predecessor hash
+    never substitutes for current authorization.
+
+     * Stage A: operations exactly [retain-policy-halt]; configs {retain-policy-halt: [the one retained policy halt]};
+       bounds exactly zero sampled jobs and zero completions.
+     * Stage B: operations exactly [session]; configs exactly the plan's configs after the ``required`` prefix
+       (journal, locks, trial for the real plan), in order, never a retained config; it binds the stage A bytes, the
+       identical adoption edge, the trial retention bytes, the adopted bridge / waiver bytes and the acceptance
+       hashes of exactly ``required``."""
+    out = []
+    if not isinstance(rec, dict):
+        return ["the GO stage record is not a record"]
+    cur = current if isinstance(current, dict) else {}
+    try:
+        keys = set(GO2_A_KEYS) if stage == "A" else set(GO2_B_KEYS) if stage == "B" else None
+        if keys is None or set(rec) != keys:
+            out.append(f"GO stage keys {sorted(rec)} are not {sorted(keys or [])}")
+        if rec.get("schema") != GO_SCHEMA_V2:
+            out.append(f"GO stage schema {rec.get('schema')!r} is not {GO_SCHEMA_V2}")
+        if rec.get("go_ref") != go_ref or not isinstance(go_ref, str) or not go_ref:
+            out.append(f"GO stage go_ref {rec.get('go_ref')!r} is not {go_ref!r}")
+        if stage not in GO2_OPERATIONS or rec.get("stage") != stage:
+            out.append(f"the record is stage {rec.get('stage')!r}, not stage {stage}")
+        ops = GO2_OPERATIONS.get(stage)
+        if rec.get("operations") != ops:
+            out.append(f"stage {stage} allows exactly the operations {ops}")
+        if action is not None and (action not in (rec.get("operations") or []) or action not in (ops or [])):
+            out.append(f"stage {stage} does not authorize {action}")
+        roots, croots = rec.get("roots"), cur.get("roots")
+        if not isinstance(roots, dict) or set(roots) != set(GO_ROOTS) or not isinstance(croots, dict) or \
+                any(not isinstance(croots.get(k), str) or not croots.get(k) or not isinstance(roots.get(k), str)
+                    or _norm(roots.get(k)) != _norm(croots.get(k)) for k in GO_ROOTS):
+            out.append(f"the GO binds other canonical roots {roots} (current {croots})")
+        for k in ("driver_sha256", "timeout_policy_sha256", "plan_sha256", "source_manifest_sha256"):
+            if not isinstance(rec.get(k), str) or not HEX64.fullmatch(rec.get(k)) or rec.get(k) != cur.get(k):
+                out.append(f"the GO binds another {k}")
+        inv = rec.get("inventory_sha256")
+        if not _hex_map(inv) or not inv or not _same(inv, cur.get("inventory_sha256")):
+            out.append("the GO binds another plan inventory identity (inventory_sha256)")
+        for k in ("reviewer_decision_ref", "operator_authorization_ref"):
+            if not isinstance(rec.get(k), str) or not rec.get(k).strip():
+                out.append(f"no {k} (a free-text reference is recorded, never treated as authority)")
+        edge = rec.get("adoption")
+        out += adoption_problems(edge, expected=cur.get("adoption"), facts=cur.get("adoption_facts"),
+                                 current_go_ref=go_ref, policy_halts=cur.get("policy_halts"))
+        ip = (cur.get("adoption") or {}).get("predecessor_identities") if isinstance(cur.get("adoption"), dict) \
+            else None
+        if not isinstance(ip, dict) or cur.get("plan_predecessor_sha256") != ip.get("plan_sha256"):
+            out.append(f"the current plan's predecessor_plan ({cur.get('plan_predecessor_sha256')}) is not the "
+                       f"adopted G1 plan")
+        retained = set(cur.get("policy_halts") or {})
+        cfgs = rec.get("configs")
+        if stage == "A":
+            if not _same(rec.get("bounds"), STAGE_A_BOUNDS) or not _same(cur.get("bounds"), STAGE_A_BOUNDS):
+                out.append(f"stage A bounds must be exactly {STAGE_A_BOUNDS} (zero sampled jobs)")
+            want = cur.get("configs")
+            if not isinstance(cfgs, dict) or set(cfgs) != set(GO2_OPERATIONS["A"]) or not isinstance(want, dict) or \
+                    not _same(cfgs, want) or not _same(want, {"retain-policy-halt": sorted(retained)}) or \
+                    len(retained) != 1:
+                out.append(f"stage A configs {cfgs} are not the one named write {want}")
+            elif action is not None and cur.get("config") not in (cfgs.get(action) or []):
+                out.append(f"stage A does not authorize {action} for {cur.get('config')!r}")
+        elif stage == "B":
+            want_b = stage_b_bounds((cur.get("bounds") or {}).get("continuation_reserve_s", float("nan"))) \
+                if isinstance(cur.get("bounds"), dict) else None
+            if want_b is None or not _same(rec.get("bounds"), cur.get("bounds")) or \
+                    not _same(rec.get("bounds"), want_b):
+                out.append(f"stage B bounds {rec.get('bounds')} are not {cur.get('bounds')}")
+            req = list(required) if isinstance(required, (list, tuple)) else None
+            want = cur.get("configs")
+            if req is None or not retained <= set(req) or not isinstance(cfgs, list) or \
+                    len(set(map(str, cfgs))) != len(cfgs) or not isinstance(want, list) or cfgs != want or \
+                    set(cfgs) & set(req) or set(cfgs) & retained:
+                out.append(f"stage B configs {cfgs} are not the allowlist {want} (in order, never a retained config)")
+            elif action is not None and cur.get("config") not in cfgs:
+                out.append(f"stage B does not authorize a session of {cur.get('config')!r} (allowlist {cfgs})")
+            sa = rec.get("stage_a_sha256")
+            if not isinstance(sa, str) or not HEX64.fullmatch(sa) or sa != cur.get("stage_a_sha256"):
+                out.append("stage B binds another stage A record (stage_a_sha256)")
+            if not _same(edge, cur.get("stage_a_adoption")):
+                out.append("stage B's adoption edge is not stage A's")
+            ad = (cur.get("adoption") or {}).get("adopted") if isinstance(cur.get("adoption"), dict) else {}
+            for k, kind in (("bridge_sha256", "bridge"), ("waiver_sha256", "waiver")):
+                if not _hex_map(rec.get(k)) or not _same(rec.get(k), cur.get(k)) or \
+                        not _same(rec.get(k), (ad or {}).get(kind)):
+                    out.append(f"stage B binds other {k} {rec.get(k)} (current {cur.get(k)})")
+            ret = rec.get("retention_sha256")
+            if not _hex_map(ret) or set(ret) != retained or not retained or not _same(ret, cur.get("retention_sha256")):
+                out.append(f"stage B binds other retention_sha256 {ret} (current {cur.get('retention_sha256')})")
+            acc = rec.get("acceptance_sha256")
+            if req is None or not isinstance(acc, dict) or set(acc) != set(req) or not _hex_map(acc) or \
+                    len(acc) != len(req):
+                out.append(f"stage B must bind the acceptance sha256 of exactly {req}")
+        else:
+            out.append(f"unknown stage {stage!r}")
+    except Exception as exc:                  # noqa: BLE001 - a malformed record refuses, never raises
+        out.append(f"malformed GO stage record: {type(exc).__name__}: {exc}")
+    return out
+
+
 # ============================================================ ruling c33b0e84/R4.1: prior import-invalid done items
 def import_invalid_problems(job, res, facts, *, eligible, plan_sha256, probe_sha256) -> list:
     """Ruling c33b0e84/R4.1: an earlier done item labelled error passes an admission only when its import-invalid
@@ -892,14 +1381,28 @@ def import_invalid_problems(job, res, facts, *, eligible, plan_sha256, probe_sha
 
 # ============================================================================================ D4: acceptance
 def acceptance_problems(rec, facts, *, file_config_id, dir_go_id, current_go, work_root, linked=None,
-                        legacy_configs=tuple(LEGACY_BRIDGES), halt_configs=tuple(RETAINED_HALTS)) -> list:
+                        legacy_configs=tuple(LEGACY_BRIDGES), halt_configs=tuple(RETAINED_HALTS), adoption=None,
+                        predecessor=None, policy_halt_configs=()) -> list:
     """D4: the reviewer-owned acceptance record, bound to the ACTUAL report's identity (Codex 9f68eb98): its bytes
     (sha256), its own plan / driver / source / policy / config and its state sha (recomputed), not just the echoed
-    metadata. Progression only; never a clean-completion or cap claim."""
+    metadata. Progression only; never a clean-completion or cap claim.
+
+    r12D (R4, amendment 5): an s1-t15c-acceptance/2 record (the successor GO's adopted / retained prefix) is checked
+    by _acceptance2_problems; under an adoption edge a /1 record cannot stand for an adopted or retained config."""
     out = []
     if not isinstance(rec, dict):
         return ["the acceptance is not a record"]
+    if rec.get("schema") == ACCEPT_SCHEMA_V2:
+        return _acceptance2_problems(rec, facts, file_config_id=file_config_id, dir_go_id=dir_go_id,
+                                     current_go=current_go, work_root=work_root, linked=linked,
+                                     legacy_configs=legacy_configs, halt_configs=halt_configs, adoption=adoption,
+                                     predecessor=predecessor, policy_halt_configs=policy_halt_configs)
     try:
+        if file_config_id in tuple(policy_halt_configs) or (
+                adoption is not None and file_config_id in ((adoption or {}).get("adopted") or {}).get("acceptance",
+                                                                                                       {})):
+            out.append(f"{file_config_id} is an adopted / retained config: its acceptance must be an "
+                       f"{ACCEPT_SCHEMA_V2} record with the adoption link")
         disp = rec.get("disposition")
         extra = {"accepted_legacy_clean": {"bridge_path", "bridge_sha256"},
                  "accepted_retained_halt": {"waiver_path", "waiver_sha256"}}.get(disp, set())
@@ -953,6 +1456,107 @@ def acceptance_problems(rec, facts, *, file_config_id, dir_go_id, current_go, wo
                 out.append("accepted_retained_halt is only for the retained timeout halt")
         if extra:
             pk, sk = sorted(extra)                 # bridge_path, bridge_sha256 / waiver_path, waiver_sha256
+            ln = linked if isinstance(linked, dict) else {}
+            if ln.get("ok") is not True or _norm(ln.get("path")) != _norm(rec.get(pk)) or \
+                    ln.get("sha256") != rec.get(sk) or not HEX64.fullmatch(str(rec.get(sk))):
+                out.append(f"the {pk.split('_')[0]} does not pass or is not the one named")
+    except Exception as exc:                  # noqa: BLE001
+        out.append(f"malformed acceptance facts: {type(exc).__name__}: {exc}")
+    return out
+
+
+def _acceptance2_problems(rec, facts, *, file_config_id, dir_go_id, current_go, work_root, linked, legacy_configs,
+                          halt_configs, adoption, predecessor, policy_halt_configs) -> list:
+    """r12D (R4, amendment 5): the successor GO's reviewer record for an adopted / retained config. Exact keys per
+    disposition and an exact adoption-key shape; it names the historical report (path, recomputed bytes, its actual
+    policy / plan / driver / manifest - never the new driver) and the origin GO, and requires the current validated
+    edge plus the exact adopted G1 acceptance (journal, locks: that /1 record must itself validate as predecessor
+    evidence, ``predecessor``) or the new retention record (trial, ``linked``). Adoption never bypasses the report,
+    state or lineage checks."""
+    out = []
+    try:
+        disp = rec.get("disposition")
+        extra = ACCEPT2_EXTRA.get(disp, frozenset())
+        if set(rec) != set(ACCEPTANCE_KEYS) | {"origin_go_ref", "adoption"} | set(extra):
+            out.append(f"acceptance keys {sorted(rec)} are not the exact {ACCEPT_SCHEMA_V2} schema for {disp!r}")
+        if rec.get("schema") != ACCEPT_SCHEMA_V2 or rec.get("reviewer") != "codex":
+            out.append("acceptance schema / reviewer")
+        if disp not in DISPOSITIONS_V2:
+            out.append(f"disposition {disp!r} is not an adopted / retained disposition {list(DISPOSITIONS_V2)}")
+        cfg = rec.get("config_id")
+        if cfg != file_config_id:
+            out.append("the file name's config id is not the record's")
+        if not (rec.get("go_ref") == dir_go_id == current_go):
+            out.append(f"acceptance go_ref {rec.get('go_ref')} / directory {dir_go_id} / current {current_go}")
+        e = adoption if isinstance(adoption, dict) else None
+        if e is None:
+            return out + [f"an {ACCEPT_SCHEMA_V2} record needs the current GO's validated adoption edge"]
+        pred = e.get("predecessor_go_ref")
+        if not isinstance(pred, str) or current_go == pred:
+            out.append("the current GO is the predecessor (cycle)")
+        if rec.get("origin_go_ref") != pred:
+            out.append(f"origin_go_ref {rec.get('origin_go_ref')!r} is not the adopted predecessor {pred!r}")
+        kind = "retention" if disp == ACCEPTED_RETAINED_POLICY_HALT else "adopted"
+        ad = rec.get("adoption")
+        if not isinstance(ad, dict) or set(ad) != set(ACCEPT2_ADOPTION_KEYS[kind]):
+            out.append(f"the adoption link {ad!r} is not exactly {sorted(ACCEPT2_ADOPTION_KEYS[kind])}")
+            ad = {}
+        if ad.get("predecessor_go_ref") != pred or \
+                ad.get("predecessor_stage_b_sha256") != e.get("predecessor_stage_b_sha256"):
+            out.append("the adoption link names another predecessor GO / stage B")
+        if _norm(rec.get("work_root")) != _norm(work_root):
+            out.append("the acceptance names another work root")
+        f = facts if isinstance(facts, dict) else {}
+        rep = f.get("report") if isinstance(f.get("report"), dict) else {}
+        if _norm(rec.get("report_path")) != _norm(f.get("path")) or f.get("under_work_root") is not True:
+            out.append("report_path is not the config's report under the work root")
+        if rec.get("report_sha256") != f.get("sha256") or not HEX64.fullmatch(str(f.get("sha256"))):
+            out.append("report_sha256 does not recompute")
+        if f.get("state_sha256_ok") is not True:
+            out.append("the report's state sha256 does not recompute")
+        if rep.get("config_id") != cfg:
+            out.append("the report is another config's")
+        for k, actual in (("policy_version", rep.get("policy_version")),
+                          ("plan_sha256", (rep.get("plan") or {}).get("sha256")),
+                          ("driver_sha256", rep.get("driver_sha256")),
+                          ("source_manifest_sha256", (rep.get("manifest") or {}).get("sha256"))):
+            if rec.get(k) != actual or actual is None:
+                out.append(f"{k} {rec.get(k)} is not the report's {actual}")
+        adopted = e.get("adopted") if isinstance(e.get("adopted"), dict) else {}
+        if kind == "adopted":
+            want = (adopted.get("acceptance") or {}).get(cfg)
+            pr = predecessor if isinstance(predecessor, dict) else {}
+            if not isinstance(want, str) or not HEX64.fullmatch(want) or ad.get("adopted_acceptance_sha256") != want \
+                    or pr.get("acceptance_sha256") != want:
+                out.append(f"the adopted G1 acceptance of {cfg} is not the one the edge names ({want})")
+            if not isinstance(pr.get("problems"), list) or pr.get("problems"):
+                out.append(f"the adopted G1 acceptance does not validate as predecessor evidence: "
+                           f"{pr.get('problems')}")
+        if disp == "accepted_legacy_clean":
+            if cfg not in legacy_configs or cfg not in (adopted.get("bridge") or {}) or rep.get("stop") is not None \
+                    or rep.get("policy_version") != LEGACY_POLICY_VERSION:
+                out.append("accepted_legacy_clean is only for the adopted legacy bridge config's clean policy/1 report")
+        elif disp == "accepted_retained_halt":
+            if cfg not in halt_configs or cfg not in (adopted.get("waiver") or {}) or \
+                    (rep.get("stop") or {}).get("kind") != "timeout":
+                out.append("accepted_retained_halt is only for the adopted retained timeout halt")
+        elif disp == ACCEPTED_RETAINED_POLICY_HALT:
+            idn = e.get("predecessor_identities") if isinstance(e.get("predecessor_identities"), dict) else {}
+            tr = e.get("trial") if isinstance(e.get("trial"), dict) else {}
+            acc2 = rep.get("accounting_v2") if isinstance(rep.get("accounting_v2"), dict) else {}
+            if cfg not in tuple(policy_halt_configs) or cfg != tr.get("config_id") or \
+                    (rep.get("stop") or {}).get("kind") != "policy_halt" or not is_int(acc2.get("T")) or \
+                    acc2.get("T") != 0 or f.get("sha256") != tr.get("report_sha256"):
+                out.append(f"{ACCEPTED_RETAINED_POLICY_HALT} is only for the adopted trial's policy-halt report (T 0)")
+            if rep.get("go_ref") != pred or rec.get("driver_sha256") != idn.get("driver_sha256") or \
+                    rec.get("plan_sha256") != idn.get("plan_sha256") or \
+                    (rep.get("timeout_policy") or {}).get("sha256") != idn.get("timeout_policy_sha256"):
+                out.append("the trial acceptance must bind the G1 driver / plan / policy it actually ran under")
+            ln = linked if isinstance(linked, dict) else {}
+            if ad.get("retention_sha256") != rec.get("retention_sha256"):
+                out.append("the adoption link's retention_sha256 is not the record's")
+        if extra:
+            pk, sk = sorted(extra)                 # bridge_path, bridge_sha256 / retention_path, ... / waiver_path, ...
             ln = linked if isinstance(linked, dict) else {}
             if ln.get("ok") is not True or _norm(ln.get("path")) != _norm(rec.get(pk)) or \
                     ln.get("sha256") != rec.get(sk) or not HEX64.fullmatch(str(rec.get(sk))):
@@ -1317,7 +1921,10 @@ def accounting(sample, screening, final, *, quarantined, import_invalid, shards)
 PURE_FUNCTIONS = ("strict_loads", "is_int", "is_finite", "pending_after", "terminal_consistent", "admit",
                   "event_ledger", "within_bounds", "bridge_problems", "bridge_record", "verify_bridge",
                   "waiver_problems", "waiver_record", "verify_waiver", "go_stage_problems", "acceptance_problems",
-                  "chain_problems", "accounting", "event_key_problem", "stage_b_bounds", "import_invalid_problems")
+                  "chain_problems", "accounting", "event_key_problem", "stage_b_bounds", "import_invalid_problems",
+                  # r12D
+                  "policy_halt_problems", "policy_halt_record", "verify_policy_halt", "policy_halt_loss",
+                  "adoption_problems", "go_stage2_problems", "_acceptance2_problems", "_adopted_problem")
 
 
 # ================================================================================================ thin IO layer

@@ -167,7 +167,18 @@ def write_toy_plan(tmp_path, root, configs, work):
         return tmp_path / "plan.json"
     build_sampling_v2.write_plan(tmp_path / "plan_v2.json", plan)
     new = build_sampling_v2p2.rebind(plan, old_rel="plan_v2.json", old_sha256=sha(tmp_path / "plan_v2.json"))
-    build_sampling_v2.write_plan(tmp_path / "plan.json", new)
+    # r12D (R1): the driver reads the SUCCESSOR plan (v2p3), rebound from the v2p2 plan by the same rebinder as the
+    # real plans/sampling_v2p3.json; the toy's v2p2 stays next to it as its predecessor_plan.
+    try:
+        import build_sampling_v2p3
+    except ImportError:
+        build_sampling_v2p3 = None
+    if build_sampling_v2p3 is None:
+        build_sampling_v2.write_plan(tmp_path / "plan.json", new)
+        return tmp_path / "plan.json"
+    build_sampling_v2.write_plan(tmp_path / "plan_v2p2.json", new)
+    new3 = build_sampling_v2p3.rebind(new, old_rel="plan_v2p2.json", old_sha256=sha(tmp_path / "plan_v2p2.json"))
+    build_sampling_v2.write_plan(tmp_path / "plan.json", new3)
     return tmp_path / "plan.json"
 
 

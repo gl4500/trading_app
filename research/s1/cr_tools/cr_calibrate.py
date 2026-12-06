@@ -159,11 +159,28 @@ facts from disk, calls it, and acts. POLICY_VERSION a3-t15cp2-policy/2, TIMEOUT_
    - Admission also verifies each earlier import-invalid done item's diagnosis lineage end to end and the state /
      policy_result.json semantic binding; the continuation time check refuses invalid clocks.
 
+Round 12D (continuation D; spec task-15cP3-r12D-spec.md + Codex agreement c711e172, amendments 1-6):
+ * Successor plan plans/sampling_v2p3.json (P3_PLAN_SCHEMA, rebound from the frozen G1 plan v2p2 04985158... by
+   build_sampling_v2p3.py): plan_pin_problems also requires predecessor_plan {path, sha256} to resolve to those bytes
+   in the plan's own directory and the two plans to differ only in SUCCESSOR_PLAN_TOP / SUCCESSOR_PLAN_NESTED.
+ * Successor GO G2 (s1-t15c-go-stage/2): ONE hash-bound adoption edge to G1 (tp.G2_ADOPTION), re-verified on disk
+   at every gate (G1 stage A / B bytes and /1 shape without adoption, adopted bridge / waiver / acceptances, the
+   trial report / state, the G1 plan). Stage A: only retain-policy-halt for s1_trial, zero sampled jobs. Stage B:
+   only the 9 configs after (s1_journal, s1_locks, s1_trial), binding stage A, the edge, the retention bytes, the
+   adopted bridge / waiver and all three s1-t15c-acceptance/2 hashes; re-verified again just before any work.
+ * retain-policy-halt: the write-once s1_trial/policy_halt_retention.json (tp.RETAINED_POLICY_HALTS; no timeout
+   event, no resolution / retry / resume / cap / new result), recomputed twice (read drift refuses). s1_trial is
+   never run again (session refuses it; no stage B may list it).
+ * Order: under G2, the G1 bridge / waiver pass only through the edge naming their exact sha256, their G1 /1
+   acceptances are re-validated as predecessor evidence, and s1_trial passes as lineage retained_policy_halt with
+   its loss facts (19 observed, 5 unrun ids, no calibration, no cap) in order.earlier.
+
 CLI (by path, with the testenv interpreter and -B; no PYTHONPATH needed - the harness comes from --src-root, which
 must not be inside a git tree; use a short --work-root, see the path budget):
     cr_calibrate.py session --src-root R --work-root W --config <module>[/<shard>] [--go-ref GO]
     cr_calibrate.py bridge-legacy --config s1_journal --go-ref GO        (stage A; work root from the table)
     cr_calibrate.py waive-halt --config s1_locks --go-ref GO --operator-ref REF      (stage A)
+    cr_calibrate.py retain-policy-halt --config s1_trial --go-ref G2          (G2 stage A; r12D)
     cr_calibrate.py derive-cap --session-root S --config <module>[/<shard>]
 """
 import argparse
@@ -173,10 +190,12 @@ import hashlib
 import importlib
 import inspect
 import json
+import os
 import re
 import sys
 import time
 import tokenize
+import warnings
 from pathlib import Path
 
 import cr_timeout_policy as tp                 # 15c-P3: the policy/2 module (pure validation + thin IO); no harness
@@ -203,8 +222,16 @@ GO_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # (plans/sampling_v2p2.json) that also pins the timeout-policy module; the historically referenced plan
 # (plans/sampling_v2.json, schema a3-t15cp2-sampling/2, sha256 89457cfa...) stays immutable at its original path.
 PLAN_SCHEMA = "a3-t15cp2-sampling/2"
-P2_PLAN_SCHEMA = "a3-t15cp3-sampling-v2p2/1"
+P2_PLAN_SCHEMA = "a3-t15cp3-sampling-v2p2/1"          # the G1 plan (executed history, 04985158..., never rewritten)
 P2_PLAN_VERSION = "2p2"
+# r12D (R1, amendment 1): the successor plan plans/sampling_v2p3.json, REBOUND from the frozen v2p2 by
+# build_sampling_v2p3.py. It may differ from its predecessor ONLY in the allowlist below; everything else (config
+# order, samples, eligibility, roots, inventories, measurement floor, budgets, probe) is the predecessor's.
+P3_PLAN_SCHEMA = "a3-t15cp3-sampling-v2p3/1"
+P3_PLAN_VERSION = "2p3"
+SUCCESSOR_PLAN_TOP = ("schema", "plan_version", "status", "rebinder", "predecessor_plan")
+SUCCESSOR_PLAN_NESTED = {"driver": ("sha256",), "timeout_policy": ("sha256",)}
+_PLAN_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\.json")
 ALGORITHM_REVISION = "two-strata-midpoint/1"
 CLASSIFIER_VERSION = "body-position/1"
 PROBE_SCHEMA = "a3-t15cp2-probe/2"           # fix round 1: pre-import validation + amended A2 barrier
@@ -221,7 +248,8 @@ PROBE_SCOPE = ("probe context matches the selected import path / environment fac
                "sqlite3, ctypes and ctypes.wintypes (and Cosmic Ray) before the target in both modes, so the set of "
                "modules present before the import differs from collection (fix round 4, m4)")
 TOOLS_DIR = Path(__file__).resolve().parent
-PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2p2.json"           # fix round 3: the policy/2 plan identity
+PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2p3.json"           # r12D: the successor plan (G2); v2p2 is G1's
+G1_PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2p2.json"        # the G1 plan, executed history, never rewritten
 LEGACY_PLAN_PATH = TOOLS_DIR / "plans" / "sampling_v2.json"      # the historical plan, never rewritten
 PROBE_PATH = TOOLS_DIR / "cr_import_probe.py"
 POLICY_MODULE_REL = "research/s1/cr_tools/cr_timeout_policy.py"
@@ -563,15 +591,65 @@ def policy_module_pin() -> dict:
             "policy_version": POLICY_VERSION}
 
 
-def plan_pin_problems(plan) -> list:
+def successor_diff_problems(new, old) -> list:
+    """r12D (R1, amendment 1): the successor plan may differ from its predecessor ONLY in SUCCESSOR_PLAN_TOP and the
+    nested SUCCESSOR_PLAN_NESTED keys; the predecessor must itself be a v2p2 plan (one hop, no chain)."""
+    if not isinstance(new, dict) or not isinstance(old, dict):
+        return ["the successor / predecessor plan is not a record"]
+    out = []
+    if old.get("schema") != P2_PLAN_SCHEMA or old.get("plan_version") != P2_PLAN_VERSION or "predecessor_plan" in old:
+        out.append(f"the predecessor plan is not a {P2_PLAN_SCHEMA} plan (one hop)")
+    for k in sorted(set(new) | set(old), key=str):
+        if k in SUCCESSOR_PLAN_TOP:
+            continue
+        a, b = new.get(k), old.get(k)
+        if k in SUCCESSOR_PLAN_NESTED:
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                out.append(f"the successor plan changes {k}")
+                continue
+            a = {x: y for x, y in a.items() if x not in SUCCESSOR_PLAN_NESTED[k]}
+            b = {x: y for x, y in b.items() if x not in SUCCESSOR_PLAN_NESTED[k]}
+        if k not in new or k not in old or not tp._same(a, b):
+            out.append(f"the successor plan changes {k} (only {list(SUCCESSOR_PLAN_TOP)} and "
+                       f"{ {n: list(v) for n, v in SUCCESSOR_PLAN_NESTED.items()} } may differ)")
+    return out
+
+
+def _predecessor_plan_problems(plan: dict, plan_path) -> list:
+    """r12D (R1): predecessor_plan is exactly {path, sha256}; path is a bare file name resolved in the plan's own
+    directory (no separator, no escape); its bytes hash to the recorded sha256 and the plans differ only in the
+    allowlist. Which predecessor (the G1 plan 04985158...) is bound at every G2 gate (go_stage2_problems)."""
+    pp = plan.get("predecessor_plan")
+    if not isinstance(pp, dict) or set(pp) != {"path", "sha256"} or not isinstance(pp.get("path"), str) or \
+            not _PLAN_NAME.fullmatch(pp["path"]) or not isinstance(pp.get("sha256"), str) or \
+            not tp.HEX64.fullmatch(pp["sha256"]):
+        return [f"predecessor_plan {pp!r} is not exactly {{path: a sibling plan file name, sha256}}"]
+    base = (Path(plan_path).resolve().parent if plan_path is not None else PLAN_PATH.resolve().parent)
+    f = base / pp["path"]
+    if f.resolve().parent != base or not f.is_file():
+        return [f"predecessor_plan path {pp['path']!r} is not a file in the plan's directory {base}"]
+    raw = f.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pp["sha256"]:
+        return [f"the predecessor plan {f} is not the recorded bytes {pp['sha256']}"]
+    try:
+        old = tp.strict_loads(raw)
+    except tp.StrictJSONError as exc:
+        return [f"the predecessor plan {f} is not strict JSON: {exc}"]
+    return successor_diff_problems(plan, old)
+
+
+def plan_pin_problems(plan, plan_path=None, *, successor: bool = True) -> list:
     """Fix round 3 (review R2, Plan binding): the policy/2 plan identity and its code pins - driver, import probe,
     AST classifier AND the timeout-policy module (path + sha256) - against the bytes this process runs. Checked at
-    plan validation, at both GO gates, at execution admission and at the predecessor-chain acceptance."""
+    plan validation, at both GO gates, at execution admission and at the predecessor-chain acceptance. r12D: the
+    successor identity (P3_PLAN_SCHEMA / P3_PLAN_VERSION) and its predecessor_plan (``plan_path`` locates the plan's
+    directory; default PLAN_PATH's). validate_plan passes ``successor=False`` and checks the predecessor diff LAST,
+    after its own recomputation (so a binding mismatch is reported by its specific check first)."""
     if not isinstance(plan, dict):
         return ["the plan is not a record"]
     out = []
-    if plan.get("schema") != P2_PLAN_SCHEMA or plan.get("plan_version") != P2_PLAN_VERSION:
-        out.append(f"schema is not {P2_PLAN_SCHEMA} version {P2_PLAN_VERSION} (the policy/2 plan identity)")
+    if plan.get("schema") != P3_PLAN_SCHEMA or plan.get("plan_version") != P3_PLAN_VERSION:
+        out.append(f"schema is not {P3_PLAN_SCHEMA} version {P3_PLAN_VERSION} (the successor plan identity)")
     drv = plan.get("driver") if isinstance(plan.get("driver"), dict) else {}
     if drv.get("sha256") != _sha(__file__):
         out.append("it binds another driver (driver sha256)")
@@ -587,7 +665,16 @@ def plan_pin_problems(plan) -> list:
         out.append(f"the loaded timeout policy module {tp.__file__} is not {POLICY_MODULE_PATH}")
     if not tp._same(plan.get("timeout_policy"), policy_module_pin()):
         out.append("it binds another timeout policy module (timeout_policy rel / sha256 / version)")
+    if successor:
+        out += _successor_pin_problems(plan, plan_path)
     return out
+
+
+def _successor_pin_problems(plan: dict, plan_path) -> list:
+    try:
+        return _predecessor_plan_problems(plan, plan_path)
+    except (OSError, ValueError) as exc:
+        return [f"the predecessor plan cannot be checked: {type(exc).__name__}: {exc}"]
 
 
 def validate_plan(plan_path, src_root, config_id: str) -> tuple:
@@ -602,11 +689,11 @@ def validate_plan(plan_path, src_root, config_id: str) -> tuple:
         plan = json.loads(raw.decode("utf-8"))
     except ValueError as exc:
         _plan_refuse(p, f"unreadable ({exc})")
-    if not isinstance(plan, dict) or plan.get("schema") != P2_PLAN_SCHEMA or plan.get("plan_version") != P2_PLAN_VERSION:
-        _plan_refuse(p, f"schema is not {P2_PLAN_SCHEMA} version {P2_PLAN_VERSION}")
+    if not isinstance(plan, dict) or plan.get("schema") != P3_PLAN_SCHEMA or plan.get("plan_version") != P3_PLAN_VERSION:
+        _plan_refuse(p, f"schema is not {P3_PLAN_SCHEMA} version {P3_PLAN_VERSION}")
     if plan.get("algorithm_revision") != ALGORITHM_REVISION:
         _plan_refuse(p, f"algorithm revision is not {ALGORITHM_REVISION} (schema)")
-    pins = plan_pin_problems(plan)
+    pins = plan_pin_problems(plan, p, successor=False)
     if pins:
         _plan_refuse(p, "; ".join(pins))
     bounds = dict(plan.get("bounds") or {})
@@ -670,8 +757,12 @@ def validate_plan(plan_path, src_root, config_id: str) -> tuple:
         _plan_refuse(p, f"{config_id}: the eligible ids are not the batch's import-stratum ids")
     if entry.get("preflight") != cur["preflight"] or any(recs.get(r) != h for r, h in cur["preflight"].items()):
         _plan_refuse(p, f"{config_id}: its pre-flight records are not the plan's pre-flight record set")
-    summary = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "schema": P2_PLAN_SCHEMA,
-               "plan_version": P2_PLAN_VERSION, "timeout_policy": dict(plan["timeout_policy"]), "config": config_id,
+    succ = _successor_pin_problems(plan, p)                     # r12D (R1): the allowlisted diff, checked last
+    if succ:
+        _plan_refuse(p, "; ".join(succ))
+    summary = {"path": str(p.resolve()), "sha256": hashlib.sha256(raw).hexdigest(), "schema": P3_PLAN_SCHEMA,
+               "plan_version": P3_PLAN_VERSION, "timeout_policy": dict(plan["timeout_policy"]), "config": config_id,
+               "predecessor_plan": plan.get("predecessor_plan"),
                "calibration_batch": entry["calibration_batch"], "eligible": entry["eligible"],
                "strata": entry["strata"], "planned_root": plan["planned_root"],
                "predecessor_root": pred["root"], "eligible_total": plan["eligible_total"]}
@@ -861,13 +952,15 @@ def exception_name(exc: dict) -> str:
 
 
 def gate(rec, *, module_rel: str, pre_text: str, post_text: str, post_sha: str, start, end,
-         collect_names, rendered_origins=None) -> tuple:
+         collect_names, rendered_origins=None, copy_root=None) -> tuple:
     """P3: the structural gate on the mutated probe record. (True, info) only when the INNERMOST frame is the
     target file at the mutation site's actual lexical context, its instruction span overlaps the mutated span, every
     frame from the first target frame on is the target, no barrier refused anything and the original collection
     errors name the same exception class. Fix round 5 (X27): it re-applies qualify's secondary rendered-trace veto -
     one parsed origin per original collection error, each in the target at a line inside the span with the probe's
-    exception class; missing / malformed origins HALT. Fail closed everywhere."""
+    exception class; missing / malformed origins HALT. Fail closed everywhere. r12: a builtins SyntaxError /
+    IndentationError / TabError takes _syntax_gate instead of the frame checks; ``copy_root`` is the driver's own
+    mutated copy root (<dg>/m) that the probe's syntax.filename must name."""
     info: dict = {}
 
     def no(code, detail=""):
@@ -891,7 +984,9 @@ def gate(rec, *, module_rel: str, pre_text: str, post_text: str, post_sha: str, 
     info["exception"] = exception_name(exc)
     info["frames_tail"] = frames[-3:]
     if exc.get("module") == "builtins" and exc.get("qualname") in _SYNTAX:
-        return no("syntax_error", "no executed target frame; no reviewed location rule")
+        return _syntax_gate(rec, exc, frames, info, no, module_rel=module_rel, pre_text=pre_text,
+                            post_text=post_text, post_sha=post_sha, start=start, end=end,
+                            collect_names=collect_names, rendered_origins=rendered_origins, copy_root=copy_root)
     inner = frames[-1]
     info["innermost"] = {k: inner.get(k) for k in ("rel", "co_name", "co_qualname", "co_firstlineno", "co_flags",
                                                    "position", "positions_agree")}
@@ -935,20 +1030,9 @@ def gate(rec, *, module_rel: str, pre_text: str, post_text: str, post_sha: str, 
     info["overlap"] = (ln, c0) < (ml, mc1) and (ml, mc0) < (eln, c1)
     if not info["overlap"]:
         return no("no_overlap", f"frame {info['frame_span']} vs mutation {loc['post_span']}")
-    names = list(collect_names or [])
-    if not names or any(n != info["exception"] for n in names):
-        return no("collection_errors_inconsistent", f"original {names} vs probe {info['exception']}")
-    origins = rendered_origins                             # fix round 5 (X27): the veto, re-applied here
-    if not isinstance(origins, list) or not origins or len(origins) != len(names):
-        return no("rendered_veto", f"{len(origins) if isinstance(origins, list) else None} parsed origins for "
-                                   f"{len(names)} collection errors")
-    target = _rel_norm(module_rel)
-    for o in origins:
-        line = o.get("line") if isinstance(o, dict) else None
-        if (not isinstance(o, dict) or o.get("file") != target or type(line) is not int
-                or not int(start[0]) <= line <= int(end[0]) or o.get("e_name") != info["exception"]):
-            return no("rendered_veto", f"origin {o!r} is not the target span with {info['exception']}")
-    info["rendered_origins"] = [[o["file"], o["line"]] for o in origins]
+    bad = _names_origins_veto(info, collect_names, rendered_origins, module_rel, start, end)
+    if bad:
+        return no(*bad)
     info["reasons"] = ["barriers installed, no refusal", "imported: False (exception at import)",
                        f"innermost frame is the target ({module_rel})", "no dependency frame after the target",
                        "innermost file sha256 == mutated source", f"lexical context {ctx} matches the frame code",
@@ -957,6 +1041,229 @@ def gate(rec, *, module_rel: str, pre_text: str, post_text: str, post_sha: str, 
                        "frame span overlaps the mutated span",
                        f"original collection errors all name {info['exception']} (secondary text consistency)",
                        f"{VETO_NOTE}; origins {info['rendered_origins']}"]
+    return True, info
+
+
+def _names_origins_veto(info: dict, collect_names, rendered_origins, module_rel: str, start, end) -> tuple | None:
+    """The collection-class consistency + fix round 5 (X27) rendered-origin veto, shared by the frame path and the
+    r12 syntax path (unchanged checks). None when it passes (info["rendered_origins"] set), else (code, detail)."""
+    names = list(collect_names or [])
+    if not names or any(n != info["exception"] for n in names):
+        return "collection_errors_inconsistent", f"original {names} vs probe {info['exception']}"
+    origins = rendered_origins                             # fix round 5 (X27): the veto, re-applied here
+    if not isinstance(origins, list) or not origins or len(origins) != len(names):
+        return "rendered_veto", (f"{len(origins) if isinstance(origins, list) else None} parsed origins for "
+                                 f"{len(names)} collection errors")
+    target = _rel_norm(module_rel)
+    for o in origins:
+        line = o.get("line") if isinstance(o, dict) else None
+        if (not isinstance(o, dict) or o.get("file") != target or type(line) is not int
+                or not int(start[0]) <= line <= int(end[0]) or o.get("e_name") != info["exception"]):
+            return "rendered_veto", f"origin {o!r} is not the target span with {info['exception']}"
+    info["rendered_origins"] = [[o["file"], o["line"]] for o in origins]
+    return None
+
+
+# r12 (rule A, Codex ruling s1_p3_r12_design_codex_ruling.md) - paths and the coordinate contract.
+#
+# PATHS. A Windows drive-absolute path only: `X:\seg\seg...`, backslash separators, no forward slash, no '"', ':' after
+# the drive, '*', '?', '<', '>', '|' or control character (so no \\?\ / UNC / device forms), no empty, '.' or '..'
+# segment, no segment ending in ' ' or '.' (Windows would trim it and alias another name). Two paths are the same file
+# only if they are textually equal after os.path.normcase (case folding). Nothing is resolved or rewritten to pass.
+#
+# COORDINATES (one convention, no conversion fallback; anything else HALTS):
+# - lines are 1-based, in Python's line model (split_lines: \r\n, \r, \n), on the DECODED source; the driver's
+#   post_text is read_source() (universal newlines), so a CRLF file and its LF text have the same line numbers;
+# - a mutation span is [start, end) in ZERO-based, half-open CHARACTER columns (Cosmic Ray / parso positions);
+# - SyntaxError.offset / end_offset are ONE-based CHARACTER columns on this interpreter for both compile(str) and the
+#   import of the file's bytes (read-only check 2026-12-03, testenv python: a CRLF file `x = "éé"; def f(a, -, b): pass`
+#   gave lineno 1 / offset 11 / end_offset 14 from compile(str), compile(bytes) AND importlib.import_module - a byte
+#   offset would be 13); so the error columns are [offset - 1, end_offset - 1) in the same units as the span;
+# - supported compiler coordinate shapes (exact, on this interpreter): end_lineno == lineno and end_offset > offset
+#   (a column range, e.g. SyntaxError 'invalid syntax'), or end_lineno == lineno and end_offset in (0, -1) - CPython's
+#   no-end-column values for tokenizer errors (observed: IndentationError 'unexpected indent' -1, TabError 0) - read
+#   as the single column [offset - 1, offset); 1 <= offset <= len(line) + 1. Every other shape is unsupported: HALT;
+# - the probe's syntax.lineno and syntax.offset (and end_lineno / end_offset if the record carries them) must EQUAL the
+#   driver's own compile() result - never converted, never approximated.
+_WIN_ABS = re.compile(r'^[A-Za-z]:\\[^"/:*?<>|\x00-\x1f]+$')
+_SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_NO_END_COLUMN = (0, -1)
+
+
+def _well_formed(path) -> bool:
+    """r12: a Windows drive-absolute path in the one admitted form (see PATHS above). Never raises."""
+    if not isinstance(path, str) or not _WIN_ABS.match(path):
+        return False
+    segs = path[3:].split("\\")
+    return all(s and s not in (".", "..") and not s.endswith((" ", ".")) for s in segs)
+
+
+def _same_file(path, root, module_rel) -> bool:
+    """r12: True only when ``path`` is exactly <root>\\<module_rel> - both well formed, equal after os.path.normcase.
+    No suffix / basename matching, no normalisation that could alias another file. Never raises."""
+    try:
+        if not isinstance(root, str) or not isinstance(module_rel, str) or not _rel_norm(module_rel):
+            return False
+        rel = _rel_norm(module_rel)
+        if any(s in ("", ".", "..") for s in rel.split("/")):
+            return False
+        expected = root.rstrip("\\") + "\\" + rel.replace("/", "\\")
+        return (_well_formed(path) and _well_formed(expected)
+                and os.path.normcase(path) == os.path.normcase(expected))
+    except Exception:                                      # noqa: BLE001 - fail closed, never raise
+        return False
+
+
+def job_copy_root(job_dir, job_id) -> str | None:
+    """r12: the original job's copy root, <session root>/copies/<job> (cr_coord.run_batch: copies and jobs are siblings
+    under the session root), derived from the job dir <session root>/jobs/<job>. None unless job_dir names exactly that
+    job (one safe path segment) under a 'jobs' dir."""
+    try:
+        p = Path(job_dir)
+        if (not isinstance(job_id, str) or not _SAFE_SEGMENT.match(job_id) or p.name != job_id
+                or p.parent.name != "jobs"):
+            return None
+        return str(p.parent.parent / "copies" / job_id)
+    except Exception:                                      # noqa: BLE001 - fail closed
+        return None
+
+
+def _probe_file_problem(filename, copy_root, module_rel: str, post_sha: str) -> str | None:
+    """r12: None only when the probe's syntax.filename is EXACTLY the contained target file of the DRIVER's own mutated
+    copy (``copy_root`` = <dg>/m, passed by Diagnoser - never the record's self-reported scratch_roots): textually
+    <realpath(copy_root)>\\<module_rel> (the probe imports through realpath'd sys.path entries); realpath(filename) is
+    filename itself (no symlink / junction anywhere on it) and inside realpath(copy_root); a regular file whose sha256
+    is post_sha (the mutated bytes the driver hashed). Never raises."""
+    try:
+        if not isinstance(copy_root, str) or not copy_root:
+            return "the driver's mutated copy root was not passed to the gate"
+        root = os.path.realpath(copy_root)
+        if not _same_file(filename, root, module_rel):
+            return f"{str(filename)[:200]!r} is not <{root}>\\{module_rel}"
+        real = os.path.realpath(filename)
+        if os.path.normcase(real) != os.path.normcase(filename):
+            return f"{filename!r} resolves elsewhere ({real!r}): a symlink / junction"
+        if os.path.commonpath([os.path.normcase(real), os.path.normcase(root)]) != os.path.normcase(root):
+            return "the file escapes the copy root"
+        if not os.path.isfile(real) or os.path.islink(real):
+            return "not a regular file"
+        if _sha(real) != post_sha:
+            return "the file's sha256 is not the mutated source's (post_sha)"
+        return None
+    except Exception as e:                                 # noqa: BLE001 - fail closed
+        return f"unverifiable ({type(e).__name__})"
+
+
+def _syntax_coordinates(got, post_text: str) -> tuple:
+    """r12: the compiler error's columns under the coordinate contract above. (columns [c0, c1), None) or
+    (None, why)."""
+    ln, off, eln, eoff = got.lineno, got.offset, getattr(got, "end_lineno", None), getattr(got, "end_offset", None)
+    lines = split_lines(post_text)
+    if type(ln) is not int or not 1 <= ln <= len(lines):
+        return None, f"lineno {ln!r} is not a line of the mutated source"
+    width = len(lines[ln - 1].rstrip("\r\n"))
+    if type(off) is not int or not 1 <= off <= width + 1:
+        return None, f"offset {off!r} is not a 1-based column of line {ln} (width {width})"
+    if type(eln) is not int or eln != ln or type(eoff) is not int:
+        return None, f"end {eln!r}:{eoff!r} is not on line {ln}"
+    if eoff > off:
+        return (off - 1, eoff - 1), None
+    if eoff in _NO_END_COLUMN:
+        return (off - 1, off), None
+    return None, f"end_offset {eoff} for offset {off} is not a supported shape"
+
+
+def _syntax_snippet(post_text: str, ln: int) -> str:
+    """The source line as traceback.format_exception_only renders it (``text.rstrip('\\n').lstrip(' \\n\\f')``)."""
+    return split_lines(post_text)[ln - 1].rstrip("\r\n").lstrip(" \n\f")
+
+
+def _syntax_gate(rec: dict, exc: dict, frames: list, info: dict, no, *, module_rel: str, pre_text: str,
+                 post_text: str, post_sha: str, start, end, collect_names, rendered_origins, copy_root) -> tuple:
+    """r12 (rule A): the location rule for EXACT builtins SyntaxError / IndentationError / TabError, replacing the frame
+    checks (barrier installed, no refusal and imported False were already checked by gate). Primary evidence is the
+    driver's own recomputation, no execution: compile(pre_text) succeeds; compile(post_text) raises the SAME builtin
+    class, at a line inside the item's span, with supported coordinates (see COORDINATES) that overlap the localized
+    post span. Probe record: syntax.filename is exactly the driver's own mutated copy of the target with sha256 ==
+    post_sha (_probe_file_problem); syntax lineno / offset (and end_* if carried) EQUAL the recomputation; no frame is
+    in the target. Then the class consistency + rendered veto as today, plus, per origin: line == the recomputed line
+    and the rendered snippet == the mutated source line. Fail closed, never raises."""
+    cls = exc.get("qualname")
+    try:
+        lo, hi = int(start[0]), int(end[0])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return no("span_invalid", f"{start}-{end}")
+    syn = exc.get("syntax")
+    if not isinstance(syn, dict):
+        return no("syntax_record", "no exception.syntax fields in the probe record")
+    info["syntax_record"] = {k: syn.get(k) for k in ("filename", "lineno", "offset", "end_lineno", "end_offset")}
+    if any(f.get("rel") == module_rel for f in frames):
+        return no("syntax_target_frame", "a target frame exists: target code executed")
+    if rec.get("module_rel") != module_rel:
+        return no("syntax_filename", f"record module_rel {str(rec.get('module_rel'))[:100]!r} is not {module_rel}")
+    why = _probe_file_problem(syn.get("filename"), copy_root, module_rel, post_sha)
+    if why:
+        return no("syntax_filename", why)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                compile(pre_text, module_rel, "exec", dont_inherit=True)
+            except Exception as e:                         # noqa: BLE001 - any failure: the source is not valid
+                return no("syntax_pre_invalid", f"the unmutated source does not compile ({type(e).__name__})")
+            try:
+                compile(post_text, module_rel, "exec", dont_inherit=True)
+            except SyntaxError as e:
+                got = e
+            except Exception as e:                         # noqa: BLE001
+                return no("syntax_post_other", f"the mutated source raised {type(e).__name__}, not {cls}")
+            else:
+                return no("syntax_post_compiles", "the mutated source compiles: not a syntax-class mutant")
+    except Exception as e:                                 # noqa: BLE001 - fail closed
+        return no("syntax_recompute", type(e).__name__)
+    if type(got).__module__ != "builtins" or type(got).__qualname__ != cls:
+        return no("syntax_class_mismatch", f"recomputed {type(got).__qualname__} vs probe {cls}")
+    ln = got.lineno
+    info["syntax_recomputed"] = {"class": type(got).__qualname__, "lineno": ln, "offset": got.offset,
+                                 "end_lineno": getattr(got, "end_lineno", None),
+                                 "end_offset": getattr(got, "end_offset", None)}
+    if type(ln) is not int or not lo <= ln <= hi:
+        return no("syntax_line_outside_span", f"recomputed line {ln} vs span lines {lo}-{hi}")
+    cols, why = _syntax_coordinates(got, post_text)
+    if cols is None:
+        return no("syntax_coordinates_unsupported", why)
+    rc = info["syntax_recomputed"]
+    for k in ("lineno", "offset", "end_lineno", "end_offset"):
+        if k in ("lineno", "offset") or k in syn:
+            v = syn.get(k)
+            if type(v) is not int or v != rc[k]:
+                return no("syntax_lineno" if k == "lineno" else "syntax_offset",
+                          f"probe {k} {v!r} vs recomputed {rc[k]!r}")
+    ok_loc, loc = localize(pre_text, post_text, start, end)
+    if not ok_loc:
+        return no(loc["why"].split(":")[0], loc["why"])
+    (ml, mc0), (_, mc1) = loc["post_span"]
+    info["mutation_span"], info["error_columns"] = loc["post_span"], [ln, cols[0], cols[1]]
+    info["overlap"] = ln == ml and cols[0] < mc1 and mc0 < cols[1]
+    if not info["overlap"]:
+        return no("syntax_no_overlap", f"error {ln}:[{cols[0]},{cols[1]}) vs mutation {loc['post_span']}")
+    bad = _names_origins_veto(info, collect_names, rendered_origins, module_rel, start, end)
+    if bad:
+        return no(*bad)
+    snippet = _syntax_snippet(post_text, ln)
+    for o in rendered_origins:
+        if o.get("line") != ln or o.get("snippet") != snippet:
+            return no("rendered_veto", f"origin {o!r}: not line {ln} with the mutated source line")
+    info["context"] = {"kind": "syntax", "class": cls}   # no executed frame: the disposition's context field
+    info["reasons"] = ["barriers installed, no refusal", f"imported: False ({cls} at import)",
+                       "pre_text compiles; post_text raises the same builtin class (driver recomputation, "
+                       "no execution)",
+                       f"recomputed {ln}:[{cols[0]},{cols[1]}) inside the span and overlapping the mutated span",
+                       "probe syntax.filename is the driver's own mutated copy of the target (sha256 == post_sha); "
+                       "probe lineno / offset == recomputed",
+                       "no target frame (no target code executed)",
+                       f"original collection errors all name {cls} (secondary text consistency)",
+                       f"{VETO_NOTE}; origins {info['rendered_origins']} with the mutated source line"]
     return True, info
 
 
@@ -1019,7 +1326,72 @@ def _rel_norm(p) -> str:
     return s
 
 
-def rendered_origin(longrepr: str, module_rel: str, start, end, *, cap=None) -> tuple:
+# r12 (rule A): the ONE admitted rendering of a syntax-class collection error (pytest short style over
+# traceback.format_exception_only, each exception line prefixed "E   "). With L = the innermost `path:N: in <name>`
+# location line, the text after L must be EXACTLY, to the end of the text (split on "\n" only):
+#   1. one source line of L:          4 spaces, then a non-space            (`    import s1_trial`)
+#   2. one File line:                 `E     File "<path>", line <N>`       (E + 5 spaces; N a positive integer)
+#   3. one snippet line:              `E       <code>`                      (E + 7 spaces; code non-empty, not starting
+#                                                                            with ' ' or \f, never itself a File /
+#                                                                            chaining / exception-class line)
+#   4. at most one caret line:        `E       <spaces>^...^`               (E + 7 spaces, spaces, one or more '^')
+#   5. one final line, the LAST line: `E   <Class>: <msg>`                  (E + 3 spaces; Class one of _SYNTAX)
+# and no other line anywhere in the text may start with "E " or be a chaining line ("During handling of the above
+# exception", "The above exception was the direct cause"). Anything else - a second File line, a missing location, a
+# location line naming the target, extra / missing lines, another class, truncation (checked before) - HALTS.
+_SYN_SRC = re.compile(r"^    \S.*$")
+_SYN_FILE = re.compile(r'^E     File "(?P<path>[^"]+)", line (?P<line>[1-9][0-9]*)$')
+_SYN_SNIP = re.compile(r"^E       (?P<code>[^ \f].*)$")
+_SYN_CARET = re.compile(r"^E {7} *\^+$")
+_SYN_FINAL = re.compile(r"^E   (?P<cls>SyntaxError|IndentationError|TabError): .*$")
+_CHAINING = ("During handling of the above exception", "The above exception was the direct cause")
+
+
+def _syntax_origin(lines: list, last: int, locs: list, target: str, lo: int, hi: int, copy_root, info: dict,
+                   no) -> tuple:
+    """r12 (rule A): the origin of a syntax-class collection error, from the one admitted rendering above. The File
+    path must be exactly <the original job's copy root>\\<module_rel> (_same_file: well-formed drive path, no
+    suffix/basename match), N inside the mutation's line span. Records file (the target rel), line, e_name and the
+    rendered snippet (the gate compares it with the mutated source line). Secondary evidence: it can only reject."""
+    if any(p == target for p, _, _ in locs):
+        return no("target_location", "a location line names the target: not a syntax-class import failure")
+    if not isinstance(copy_root, str) or not copy_root:
+        return no("syntax_copy_root", "the job's copy root is not known: the File line cannot be bound")
+    if any(ln.startswith(_CHAINING) for ln in lines):
+        return no("syntax_chained", "a chained exception is rendered")
+    tail = lines[last + 1:]
+    e_outside = [i for i, ln in enumerate(lines[:last + 2]) if ln.startswith("E ")]
+    if e_outside:
+        return no("syntax_production", f"an E line before the syntax block (line {e_outside[0] + 1})")
+    if len(tail) not in (4, 5):
+        return no("syntax_production", f"{len(tail)} lines after the innermost location (4 or 5 admitted)")
+    src, fl, snip, rest = tail[0], tail[1], tail[2], tail[3:]
+    caret, final = (rest[0], rest[1]) if len(rest) == 2 else (None, rest[0])
+    if not _SYN_SRC.match(src):
+        return no("syntax_production", f"not the location's source line: {src[:120]!r}")
+    m = _SYN_FILE.match(fl)
+    if not m:
+        return no("syntax_file_malformed" if fl.startswith("E ") else "syntax_file_missing", fl[:200])
+    s = _SYN_SNIP.match(snip)
+    if not s or s.group("code").startswith(('File "', "File '")) or _SYN_FINAL.match("E   " + s.group("code")) \
+            or s.group("code").startswith(_CHAINING):
+        return no("syntax_production", f"not an admitted snippet line: {snip[:120]!r}")
+    if caret is not None and not _SYN_CARET.match(caret):
+        return no("syntax_production", f"not a caret line: {caret[:120]!r}")
+    f = _SYN_FINAL.match(final)
+    if not f:
+        return no("syntax_production", f"the last line is not 'E   <syntax class>: msg': {final[:120]!r}")
+    path, line = m.group("path"), int(m.group("line"))
+    info.update(rendered_file=path, line=line, e_name=f.group("cls"), snippet=s.group("code"))
+    if not _same_file(path, copy_root, target):
+        return no("syntax_file_not_target", f"{path[:200]} is not <{copy_root}>\\{target}")
+    if not lo <= line <= hi:
+        return no("line_outside_span", f"{target}:{line} vs span lines {lo}-{hi}")
+    info["file"] = target
+    return True, info
+
+
+def rendered_origin(longrepr: str, module_rel: str, start, end, *, cap=None, copy_root=None) -> tuple:
     """Fix round 5 (X27): the conservative per-error VETO on one original collection error's rendered longrepr.
     (True, origin) only when its `path:lineno: in <name>` location lines parse unambiguously, the innermost (last) one
     names the target (exact relative path after normalisation) at a line inside the mutation's line span, no line
@@ -1074,6 +1446,9 @@ def rendered_origin(longrepr: str, module_rel: str, start, end, *, cap=None) -> 
         return no("e_line_missing", "no E line after the innermost location")
     path, line, _name = locs[-1]
     info.update(file=path, line=line, e_name=e_names[-1])
+    if e_names[-1] in _SYNTAX:                             # r12: the syntax-class File-line rule (rule A)
+        info.update(file=None, line=None)
+        return _syntax_origin(lines, last, locs, target, lo, hi, copy_root, info, no)
     if path != target:
         return no("innermost_not_target", f"{path}:{line}")
     if not lo <= line <= hi:
@@ -1175,14 +1550,17 @@ def qualify(item: dict, result: dict, job_dir: Path, target: str) -> tuple:
     facts["guard_longrepr_cap"] = cap
     for e in errs:
         ok, o = rendered_origin(e["longrepr"], item.get("module_path", ""), item.get("start"), item.get("end"),
-                                cap=cap if cap is not None else 0)
+                                cap=cap if cap is not None else 0,
+                                copy_root=job_copy_root(job_dir, item.get("job_id")))     # r12: syntax rule only
         origins.append(dict(o, nodeid=e["nodeid"]))
         if not ok:
             facts["rendered_veto"] = origins
             return no(f"rendered-trace veto: {e['nodeid']}: {o['why']}")
     facts.update(attempt=att, nodes_sha256=_sha(np_), collect_names=names, classification_sha256=_sha(cp),
                  collect_errors=len(errs),
-                 rendered_origins=[{k: o.get(k) for k in ("nodeid", "file", "line", "e_name")} for o in origins],
+                 rendered_origins=[{k: o.get(k) for k in ("nodeid", "file", "line", "e_name")
+                                    + (("snippet",) if "snippet" in o else ())}       # r12: syntax origins only
+                                   for o in origins],
                  rendered_veto=VETO_NOTE)
     return None, facts
 
@@ -1272,7 +1650,8 @@ class Diagnoser:
         pre_path = self._check_preimport(mut, mut_path, loc)
         passed, info = gate(mut, module_rel=mod_rel, pre_text=pre_text, post_text=post_text, post_sha=post_sha,
                             start=item["start"], end=item["end"], collect_names=facts.get("collect_names"),
-                            rendered_origins=facts.get("rendered_origins"))
+                            rendered_origins=facts.get("rendered_origins"),
+                            copy_root=str(dg / "m"))                 # r12: the driver's own mutated copy root
         if not passed:
             raise DiagnosisHalt(info["why"].split(":")[0], gate=info, frames_tail=info.get("frames_tail"),
                                 record=str(mut_path))
@@ -1776,7 +2155,8 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
             plan=PLAN_PATH, _test_exec_factory=None, _test_harness_anywhere: bool = False,
             _test_allow_git_src_root: bool = False, _test_long_paths_reader=None, _test_diag_runner=None,
             _test_protected=None, _test_coord_root=None, _test_stage_b_required=None,
-            _test_legacy_bridges=None, _test_retained_halts=None) -> dict:
+            _test_legacy_bridges=None, _test_retained_halts=None, _test_policy_halts=None,
+            _test_adoption=None) -> dict:
     """One calibration session. See the module docstring. ``_test_exec_factory``, ``_test_harness_anywhere``,
     ``_test_diag_runner`` and the ``_test_coord_root`` / ``_test_stage_b_required`` / ``_test_legacy_bridges`` /
     ``_test_retained_halts`` tables are TEST-ONLY (the CLI cannot pass them); the real path is real_exec with the
@@ -1792,7 +2172,7 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
                            _test_allow_git_src_root=_test_allow_git_src_root)
     base_factory = _test_exec_factory or cr_coord.real_exec
     diag_box: dict = {}
-    tables = _tables(_test_legacy_bridges, _test_retained_halts)
+    tables = _tables(_test_legacy_bridges, _test_retained_halts, _test_policy_halts, _test_adoption)
     coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
     required = tp.STAGE_B_ACCEPTANCES if _test_stage_b_required is None else tuple(_test_stage_b_required)
 
@@ -1804,6 +2184,8 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
     conf = _conf(src_root, config)
     cfg = cr_preflight.config_from_toml(conf["dir"] / "cr.toml")
     cfg_id = conf["rel"][len(EVID_REL) + 1:]
+    if cfg_id in tables["policy_halts"]:          # r12D (R2): no new run, retry, resume or rerun of a retained halt
+        _refuse(f"{cfg_id} is a retained policy halt (progression only): no session of it is ever run again")
     identity = cr_coord.config_identity(cfg, conf["dir"] / "cr.toml", config_id=cfg_id)
     cp = cr_preflight.copy_paths_for(src_root, cfg)
     inv_p, inv = _calibration(conf)
@@ -1831,6 +2213,11 @@ def session(src_root, work_root, config: str, *, clock=time.monotonic, go_ref: s
     if croot.exists():
         _refuse(f"config root {croot} already exists: one fresh session root per session (no rerun, no retry, no "
                 f"resume, no new root)")
+    if stage is not None and stage.get("schema") == tp.GO_SCHEMA_V2:     # r12D (amendment 4): re-verified just
+        again = _check_stage(coord, go_ref, "B", "session", plan, required, work_root=work_root,  # before any work
+                             src_root=src_root, tables=tables, config=cfg_id)
+        if not tp._same(again, stage):
+            _refuse(f"GO {go_ref} stage B: the bindings changed between the gate and admission ({again} / {stage})")
     croot.mkdir(parents=True)
     sroot = croot / "session-000"
     probe_sha = _sha(PROBE_PATH)
@@ -1967,10 +2354,13 @@ def _tag(cfg_id: str) -> str:
     return cfg_id.replace("/", "__")
 
 
-def _tables(legacy=None, halts=None) -> dict:
-    """The legacy-bridge and retained-halt identity tables: the module's hard-coded ones, or TEST-ONLY tables."""
+def _tables(legacy=None, halts=None, policy_halts=None, adoption=None) -> dict:
+    """The legacy-bridge, retained-halt and (r12D) retained-policy-halt identity tables and the reviewed G2 adoption
+    edge: the module's hard-coded ones, or TEST-ONLY tables (unreachable from the CLI)."""
     return {"legacy": dict(tp.LEGACY_BRIDGES if legacy is None else legacy),
-            "halts": dict(tp.RETAINED_HALTS if halts is None else halts)}
+            "halts": dict(tp.RETAINED_HALTS if halts is None else halts),
+            "policy_halts": dict(tp.RETAINED_POLICY_HALTS if policy_halts is None else policy_halts),
+            "adoption": json.loads(json.dumps(tp.G2_ADOPTION if adoption is None else adoption))}
 
 
 class _Capture:
@@ -2436,7 +2826,7 @@ def _admission_pin_problems(ctx: dict, capture: "_Capture | None" = None) -> lis
         cap = capture if capture is not None else _Capture()
         if cap.sha(p) != ctx["plan_sha"]:
             return [f"the plan {p} is not the bytes validated at session start"]
-        return plan_pin_problems(cap.parse(p))
+        return plan_pin_problems(cap.parse(p), p)
     except Exception as exc:                  # noqa: BLE001 - unreadable plan: no admission
         return [f"the plan pins cannot be re-checked: {type(exc).__name__}: {exc}"]
 
@@ -2600,9 +2990,12 @@ def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required, *
         plan_doc = tp.read_strict(Path(plan))
     except (OSError, tp.StrictJSONError) as exc:
         _refuse(f"GO {go_ref} stage {stage}: the plan {plan} is unreadable: {exc}")
-    pins = plan_pin_problems(plan_doc)
+    pins = plan_pin_problems(plan_doc, plan)
     if pins:
         _refuse(f"GO {go_ref} stage {stage} refused: the plan's pins do not hold for the running code: {pins}")
+    if isinstance(rec, dict) and rec.get("schema") == tp.GO_SCHEMA_V2:          # r12D: a successor (adopting) GO
+        return _check_stage2(coord, go_ref, stage, action, plan, plan_doc, p, raw_sha, rec, work_root=work_root,
+                             src_root=src_root, tables=tables, config=config)
     kw = dict(work_root=work_root, src_root=src_root, tables=tables, required=required)
     cur = _stage_current(stage, coord, Path(plan), plan_doc, config=config, **kw)
     out = {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha}
@@ -2617,6 +3010,9 @@ def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required, *
         out["stage_a_sha256"] = a_sha
     bad = tp.go_stage_problems(rec, go_ref=go_ref, stage=stage, action=action, current=cur,
                                required_acceptances=tuple(required))
+    if isinstance(rec, dict) and isinstance(rec.get("configs"), list) and \
+            set(map(str, rec["configs"])) & set(tables["policy_halts"]):           # r12D (R2): never run again
+        bad = list(bad) + [f"stage B lists a retained policy halt {sorted(set(map(str, rec['configs'])) & set(tables['policy_halts']))}"]
     if bad:
         _refuse(f"GO {go_ref} stage {stage} refused: {bad}")
     if stage == "B":
@@ -2627,15 +3023,117 @@ def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required, *
     return out
 
 
+def _hash_or_none(p) -> str | None:
+    return _sha(p) if Path(p).is_file() else None
+
+
+def _adoption_facts(coord: Path, work_root, tables: dict) -> dict:
+    """r12D (R3, amendment 4): the driver's on-disk recomputation behind the ONE adoption edge, located from the
+    REVIEWED edge table (never from a record): the predecessor stage A / B bytes (one read each: sha256 + strict
+    parse), the predecessor GO and acceptance directory listings, the adopted bridge / waiver / acceptance bytes,
+    the trial report / state bytes and the predecessor plan bytes. Read-only; missing or unreadable is None."""
+    e = tables["adoption"]
+    f = {"stage": {}, "go_dir_entries": None, "acceptance_dir_entries": None, "adopted": None, "trial": None,
+         "plan_sha256": None}
+    try:
+        pred = e["predecessor_go_ref"]
+        if not isinstance(pred, str) or not GO_REF.fullmatch(pred):
+            return dict(f, error=f"predecessor go_ref {pred!r} is not a valid GO id")
+        for st in ("A", "B"):
+            sp = _stage_path(coord, pred, st)
+            x = {"sha256": None, "record": None}
+            if sp.is_file():
+                raw = sp.read_bytes()
+                x["sha256"] = hashlib.sha256(raw).hexdigest()
+                try:
+                    x["record"] = tp.strict_loads(raw)
+                except tp.StrictJSONError as exc:
+                    x["error"] = str(exc)
+            f["stage"][st] = x
+        gd, ad = Path(coord) / GO_DIR / pred, Path(coord) / ACCEPT_DIR / pred
+        f["go_dir_entries"] = sorted(q.name for q in gd.iterdir()) if gd.is_dir() else None
+        f["acceptance_dir_entries"] = sorted(q.name for q in ad.iterdir()) if ad.is_dir() else None
+        wr = Path(work_root)
+        adopted = e["adopted"]
+        f["adopted"] = {"bridge": {c: _hash_or_none(wr / _tag(c) / "legacy_bridge.json") for c in adopted["bridge"]},
+                        "waiver": {c: _hash_or_none(wr / _tag(c) / "halt_waiver.json") for c in adopted["waiver"]},
+                        "acceptance": {c: _hash_or_none(ad / f"{_tag(c)}.json") for c in adopted["acceptance"]}}
+        cid = e["trial"]["config_id"]
+        ph = tables["policy_halts"].get(cid)
+        if isinstance(ph, dict):
+            f["trial"] = {"config_id": cid, "report_sha256": _hash_or_none(wr / ph["report_rel"]),
+                          "state_sha256": _hash_or_none(wr / ph["state_rel"])}
+        f["plan_sha256"] = _hash_or_none(TOOLS_DIR / e["predecessor_identities"]["plan_rel"])
+    except (OSError, KeyError, TypeError, AttributeError) as exc:
+        f["error"] = f"{type(exc).__name__}: {exc}"
+    return f
+
+
+def _stage2_current(stage: str, coord: Path, plan_path: Path, plan_doc: dict, *, work_root, src_root, tables: dict,
+                    required, config, facts: dict) -> dict:
+    """r12D: the driver's recomputation of everything an s1-t15c-go-stage/2 record binds (never read from it)."""
+    cur = _stage_current(stage, coord, plan_path, plan_doc, work_root=work_root, src_root=src_root, tables=tables,
+                         required=required, config=config)
+    pp = plan_doc.get("predecessor_plan")
+    cur.update(adoption=tables["adoption"], adoption_facts=facts, policy_halts=tables["policy_halts"],
+               plan_predecessor_sha256=pp.get("sha256") if isinstance(pp, dict) else None)
+    if stage == "A":
+        cur.update(configs={"retain-policy-halt": sorted(tables["policy_halts"])}, bounds=dict(tp.STAGE_A_BOUNDS))
+    else:
+        cur["retention_sha256"] = {c: _hash_or_none(Path(work_root) / _tag(c) / tp.RETENTION_FILE)
+                                   for c in tables["policy_halts"]}
+    return cur
+
+
+def _check_stage2(coord: Path, go_ref, stage: str, action, plan, plan_doc: dict, p: Path, raw_sha: str, rec: dict, *,
+                  work_root, src_root, tables: dict, config) -> dict:
+    """r12D (R3, amendments 3/4): the successor GO gate. The stage record must be s1-t15c-go-stage/2 with the ONE
+    reviewed adoption edge, re-verified on disk (G1 stage A / B bytes and /1 shape, adopted outputs / acceptances,
+    trial report / state, the G1 plan) at EVERY gate, plus every current-code check of /1. Stage B also needs a /2
+    stage A (whose bytes it binds and whose edge it repeats), the retention bytes and the acceptance bytes of exactly
+    the retained prefix (journal, locks, trial); it allows only the configs after that prefix. Read-only."""
+    names = [c.get("config") for c in plan_doc.get("configs") or [] if isinstance(c, dict)]
+    e = tables["adoption"]
+    acc = ((e.get("adopted") or {}).get("acceptance") or {}) if isinstance(e, dict) else {}
+    required = [c for c in names if c in acc or c in tables["policy_halts"]]
+    facts = _adoption_facts(coord, work_root, tables)
+
+    def cur_for(st, cfg):
+        return _stage2_current(st, coord, Path(plan), plan_doc, work_root=work_root, src_root=src_root,
+                               tables=tables, required=required, config=cfg, facts=facts)
+    cur = cur_for(stage, config)
+    out = {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha, "schema": tp.GO_SCHEMA_V2}
+    if stage == "B":
+        pa, a_sha, rec_a = _read_stage(coord, go_ref, "A", None)
+        bad_a = tp.go_stage2_problems(rec_a, go_ref=go_ref, stage="A", action=None, current=cur_for("A", None),
+                                      required=required)
+        if bad_a:
+            _refuse(f"GO {go_ref} stage B refused: its stage A record {pa} does not validate: {bad_a}")
+        cur.update(stage_a_sha256=a_sha, stage_a_adoption=rec_a.get("adoption") if isinstance(rec_a, dict) else None)
+        out["stage_a_sha256"] = a_sha
+    bad = tp.go_stage2_problems(rec, go_ref=go_ref, stage=stage, action=action, current=cur, required=required)
+    if bad:
+        _refuse(f"GO {go_ref} stage {stage} refused: {bad}")
+    if stage == "B":
+        for cid, h in sorted(rec["acceptance_sha256"].items()):
+            ap = Path(coord) / ACCEPT_DIR / go_ref / f"{_tag(cid)}.json"
+            if not ap.is_file() or _sha(ap) != h:
+                _refuse(f"GO {go_ref} stage B: the acceptance record of {cid} ({ap}) is not the bytes it binds")
+    out.update(adoption=json.loads(json.dumps(rec["adoption"])), required=list(required))
+    return out
+
+
 def create_go_stage(coord, rec: dict) -> Path:
     """Fix round 3 (ruling c33b0e84/R1): write-once creation of a stage record at its canonical path; creation
     REFUSES an existing destination (a change of scope or code needs a new reviewed go_ref, never an overwrite).
     Library-only, never a CLI subcommand, and it confers NO authority: it checks only that the record names a valid
     go_ref, stage and the schema; whether it authorizes anything is decided at every gate by _check_stage, and its
     free-text decision / authorization references are recorded, never treated as authority."""
-    if not isinstance(rec, dict) or rec.get("schema") != tp.GO_SCHEMA or rec.get("stage") not in ("A", "B") or \
+    if not isinstance(rec, dict) or rec.get("schema") not in (tp.GO_SCHEMA, tp.GO_SCHEMA_V2) or \
+            rec.get("stage") not in ("A", "B") or \
             not isinstance(rec.get("go_ref"), str) or not GO_REF.fullmatch(rec["go_ref"]):
-        _refuse(f"create_go_stage: not an {tp.GO_SCHEMA} record with a valid go_ref / stage: refused")
+        _refuse(f"create_go_stage: not an {tp.GO_SCHEMA} / {tp.GO_SCHEMA_V2} record with a valid go_ref / stage: "
+                f"refused")
     p = _stage_path(Path(coord), rec["go_ref"], rec["stage"])
     if p.exists():
         _refuse(f"create_go_stage: {p} already exists: a stage record is write-once (new go_ref for new scope)")
@@ -2769,13 +3267,14 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
     status = {}
     plans = {c.get("config"): c for c in plan_doc.get("configs") or [] if isinstance(c, dict)}
     if earlier:                               # fix round 3 (Plan binding): the predecessor-chain acceptance boundary
-        pins = plan_pin_problems(plan_doc)
+        pins = plan_pin_problems(plan_doc, plan_sum["path"])
         if not Path(plan_sum["path"]).is_file() or _sha(plan_sum["path"]) != plan_sum["sha256"]:
             pins = pins + ["the plan file is not the bytes validated at session start"]
         if pins:
             _refuse(f"progression past {[c['rel'][len(EVID_REL) + 1:] for c in earlier]} refused: the plan's pins "
                     f"do not hold for the running code: {pins}")
     pinned_module = (plan_doc.get("timeout_policy") or {}).get("sha256")
+    adoption = (stage or {}).get("adoption") if (stage or {}).get("schema") == tp.GO_SCHEMA_V2 else None
     for c in earlier:
         cid = c["rel"][len(EVID_REL) + 1:]
         croot = Path(work_root) / _tag(cid)
@@ -2784,13 +3283,36 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
                     f"accept: policy/2 progression needs --go-ref (a stage B GO), a verified lineage and a reviewer "
                     f"acceptance record (design v2 §4, one config at a time, C1/C7)")
         legacy, halt = tables["legacy"].get(cid), tables["halts"].get(cid)
-        linked, want = None, ("accepted_clean", "accepted_censored")
-        if legacy is not None:
+        phalt = tables["policy_halts"].get(cid)
+        linked, want, pred, extra = None, ("accepted_clean", "accepted_censored"), None, {}
+        if phalt is not None:                 # r12D (R2/R4/R5): the retained policy halt, only under the G2 edge
+            if adoption is None:
+                _refuse(f"earlier config {cid} is a retained policy halt: it passes only under a successor GO's "
+                        f"validated adoption edge (s1-t15c-go-stage/2)")
+            rp = croot / tp.RETENTION_FILE
+            if not rp.is_file():
+                _refuse(f"earlier config {cid}: no retention record {rp} (retain-policy-halt under G2 stage A first)")
+            raw = rp.read_bytes()
+            try:
+                rrec = tp.strict_loads(raw)
+            except tp.StrictJSONError as exc:
+                _refuse(f"earlier config {cid}: retention record {rp} is not strict JSON: {exc}")
+            r_sha = hashlib.sha256(raw).hexdigest()
+            bad = tp.verify_policy_halt(rrec, _policy_halt_facts(work_root, phalt), phalt, go_ref=go_ref,
+                                        stage_a_sha256=(stage or {}).get("stage_a_sha256"), adoption=adoption,
+                                        allowed=tuple(tables["policy_halts"]))
+            if bad:
+                _refuse(f"earlier config {cid}: the retained policy halt does not verify: {bad}")
+            linked, want = {"path": str(rp), "sha256": r_sha, "ok": True}, (tp.ACCEPTED_RETAINED_POLICY_HALT,)
+            extra = {"retention": str(rp), "retention_sha256": r_sha, "loss": rrec["loss"],
+                     "observed": rrec["observed"], "unrun_ids": rrec["unrun_ids"], "origin": rrec["origin"]}
+            facts = _report_facts(work_root, croot, phalt["report_rel"], base=Path(work_root))
+        elif legacy is not None:
             bp = croot / "legacy_bridge.json"
             if not bp.is_file():
                 _refuse(f"earlier config {cid}: no legacy bridge {bp} (bridge-legacy under stage A first)")
             bad = tp.verify_bridge(tp.read_strict(bp), _bridge_facts(work_root, legacy), legacy, go_ref=go_ref,
-                                   allowed=tuple(tables["legacy"]))
+                                   allowed=tuple(tables["legacy"]), adoption=adoption, rec_sha256=_sha(bp))
             if bad:
                 _refuse(f"earlier config {cid}: the legacy bridge does not verify: {bad}")
             linked, want = {"path": str(bp), "sha256": _sha(bp), "ok": True}, ("accepted_legacy_clean",)
@@ -2800,7 +3322,7 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
             if not wp.is_file():
                 _refuse(f"earlier config {cid}: no halt waiver {wp} (waive-halt under stage A first)")
             bad = tp.verify_waiver(tp.read_strict(wp), _waiver_facts(work_root, halt), halt, go_ref=go_ref,
-                                   allowed=tuple(tables["halts"]))
+                                   allowed=tuple(tables["halts"]), adoption=adoption, rec_sha256=_sha(wp))
             if bad:
                 _refuse(f"earlier config {cid}: the halt waiver does not verify: {bad}")
             linked, want = {"path": str(wp), "sha256": _sha(wp), "ok": True}, ("accepted_retained_halt",)
@@ -2841,20 +3363,53 @@ def _check_order(src_root: Path, work_root: Path, conf: dict, go_ref, *, coord: 
             acc = tp.read_strict(ap)
         except tp.StrictJSONError as exc:
             _refuse(f"earlier config {cid}: acceptance record {ap} is not strict JSON: {exc}")
+        if adoption is not None and (legacy is not None or halt is not None):     # r12D: the adopted G1 record
+            pred = _predecessor_acceptance(coord, adoption, cid, facts, work_root=work_root, linked=linked,
+                                           want=want, tables=tables)
         bad = tp.acceptance_problems(acc, facts, file_config_id=cid, dir_go_id=ap.parent.name, current_go=go_ref,
                                      work_root=work_root, linked=linked, legacy_configs=tuple(tables["legacy"]),
-                                     halt_configs=tuple(tables["halts"]))
+                                     halt_configs=tuple(tables["halts"]), adoption=adoption, predecessor=pred,
+                                     policy_halt_configs=tuple(tables["policy_halts"]))
         if not bad and acc.get("disposition") not in want:
             bad = [f"disposition {acc.get('disposition')} is not one of {list(want)} for this lineage"]
+        if not bad and adoption is not None and (legacy or halt or phalt) and acc.get("schema") != tp.ACCEPT_SCHEMA_V2:
+            bad = [f"an adopted / retained config needs an {tp.ACCEPT_SCHEMA_V2} acceptance"]
         if bad:
             _refuse(f"earlier config {cid}: acceptance record {ap} refused: {bad}")
         status[cid] = {"status": acc["disposition"], "acceptance": str(ap), "acceptance_sha256": _sha(ap),
-                       "lineage": "legacy_bridge" if legacy else "retained_halt" if halt else "policy2_chain"}
+                       "lineage": ("retained_policy_halt" if phalt else "legacy_bridge" if legacy else
+                                   "retained_halt" if halt else "policy2_chain"), **extra}
+        if pred is not None:
+            status[cid]["adopted_acceptance_sha256"] = pred["acceptance_sha256"]
     return {"earlier": status, "go_ref": go_ref}
 
 
+def _predecessor_acceptance(coord: Path, adoption: dict, cid: str, facts: dict, *, work_root, linked, want,
+                            tables: dict) -> dict:
+    """r12D (amendment 5): the adopted G1 /1 acceptance of ``cid``, re-hashed and re-validated as predecessor
+    evidence (under ITS GO, bound to the same historical report and the same bridge / waiver) - never rewritten."""
+    pg = adoption["predecessor_go_ref"]
+    ap = Path(coord) / ACCEPT_DIR / pg / f"{_tag(cid)}.json"
+    if not ap.is_file():
+        return {"acceptance_sha256": None, "problems": [f"no predecessor acceptance {ap}"]}
+    raw = ap.read_bytes()
+    try:
+        rec = tp.strict_loads(raw)
+    except tp.StrictJSONError as exc:
+        return {"acceptance_sha256": hashlib.sha256(raw).hexdigest(), "problems": [f"not strict JSON: {exc}"]}
+    probs = [] if isinstance(rec, dict) and rec.get("schema") == tp.ACCEPT_SCHEMA else \
+        [f"the predecessor acceptance is not an {tp.ACCEPT_SCHEMA} record"]
+    probs += tp.acceptance_problems(rec, facts, file_config_id=cid, dir_go_id=ap.parent.name, current_go=pg,
+                                    work_root=work_root, linked=linked, legacy_configs=tuple(tables["legacy"]),
+                                    halt_configs=tuple(tables["halts"]))
+    if isinstance(rec, dict) and rec.get("disposition") not in want:
+        probs.append(f"the predecessor disposition {rec.get('disposition')} is not one of {list(want)}")
+    return {"acceptance_sha256": hashlib.sha256(raw).hexdigest(), "problems": probs}
+
+
 # --------------------------------------------------------------------- 15c-P3: stage A writes (bridge / waiver)
-_ROOT_FILES = ("halt_waiver.json", "legacy_bridge.json", "derived_cap.json", "cap_measurements.json")
+_ROOT_FILES = ("halt_waiver.json", "legacy_bridge.json", "derived_cap.json", "cap_measurements.json",
+               tp.RETENTION_FILE)                                # r12D (R2): the retained policy-halt record
 
 
 def _root_facts(work_root, idn: dict) -> tuple:
@@ -2952,6 +3507,77 @@ def waive_halt(work_root, config: str, *, go_ref: str, operator_ref: str, plan=P
     rec = tp.waiver_record(facts, idn, go_ref=go_ref, operator_ref=operator_ref)
     tp.write_once(Path(work_root) / _tag(config) / "halt_waiver.json", rec)
     return rec
+
+
+def _policy_halt_facts(work_root, idn: dict) -> dict:
+    """r12D (R2): every retained policy-halt fact recomputed from disk - each record read ONCE (its sha256 and its
+    strict parse are of the same bytes), the config root's top-level entries and session-000's batch records
+    (no resolution, no later batch), the halted job's attempt identity (guard.json == classification)."""
+    wr, croot, canonical, existing, reports = _root_facts(work_root, idn)
+    f = {"work_root": str(wr), "work_root_canonical": canonical, "existing": existing, "reports": reports,
+         "entries": sorted(q.name for q in croot.iterdir()) if croot.is_dir() else None,
+         "session_entries": sorted(q.name for q in (croot / "session-000").glob("batch_*")) if
+         (croot / "session-000").is_dir() else None,
+         "sha256": {}, "report": None, "state": None, "batch_spec": None,
+         "attempt_id": _attempt_of(croot / "session-000", idn.get("job_id"))}
+    for k, rel in (("report", idn["report_rel"]), ("state", idn["state_rel"]), ("batch_spec", idn["batch_spec_rel"])):
+        q = wr / rel
+        if not q.is_file():
+            f["sha256"][k] = None
+            continue
+        raw = q.read_bytes()
+        f["sha256"][k] = hashlib.sha256(raw).hexdigest()
+        try:
+            f[k] = tp.strict_loads(raw)
+        except tp.StrictJSONError as exc:
+            f.setdefault("error", {})[k] = str(exc)
+    return f
+
+
+def preview_policy_halt_retention(work_root, config: str, *, go_ref: str, plan=PLAN_PATH, _test_coord_root=None,
+                                  _test_policy_halts=None, _test_adoption=None) -> dict:
+    """r12D: the READ-ONLY preview of the one G2 stage A write: the stage A gate (adoption re-verified on disk),
+    the recomputed facts, the problems and the exact record that would be written, and whether the destination is
+    absent. Writes nothing; refuses (raises) wherever the write would."""
+    tables = _tables(None, None, _test_policy_halts, _test_adoption)
+    idn = tables["policy_halts"].get(config)
+    if idn is None:
+        _refuse(f"{config} has no retained policy halt (only {sorted(tables['policy_halts'])}): refused")
+    coord = Path(_test_coord_root) if _test_coord_root is not None else COORD_ROOT
+    stage = _check_stage(coord, go_ref, "A", "retain-policy-halt", plan, (), work_root=work_root,
+                         src_root=idn.get("src_root") or "", tables=tables, config=config)
+    if stage.get("schema") != tp.GO_SCHEMA_V2:
+        _refuse(f"GO {go_ref}: retain-policy-halt needs an {tp.GO_SCHEMA_V2} stage A with the adoption edge")
+    facts = _policy_halt_facts(work_root, idn)
+    bad = tp.policy_halt_problems(facts, idn, allowed=tuple(tables["policy_halts"]), adoption=stage["adoption"])
+    dest = Path(work_root) / _tag(config) / tp.RETENTION_FILE
+    return {"stage": stage, "facts": facts, "problems": bad, "destination": str(dest),
+            "destination_absent": not dest.exists(),
+            "record": tp.policy_halt_record(facts, idn, go_ref=go_ref, stage_a_sha256=stage["sha256"])}
+
+
+def retain_policy_halt(work_root, config: str, *, go_ref: str, plan=PLAN_PATH, _test_coord_root=None,
+                       _test_policy_halts=None, _test_adoption=None) -> dict:
+    """r12D (R2, G2 stage A): write <work_root>/<config>/policy_halt_retention.json ONCE for the one retained policy
+    halt, after the stage A gate and every fact recompute; then everything is recomputed AGAIN immediately before
+    the write and any change (read drift) refuses. Writes nothing else; no resolution, no rerun, no timeout event."""
+    kw = dict(go_ref=go_ref, plan=plan, _test_coord_root=_test_coord_root, _test_policy_halts=_test_policy_halts,
+              _test_adoption=_test_adoption)
+    first = preview_policy_halt_retention(work_root, config, **kw)
+    if first["problems"]:
+        _refuse(f"retained policy halt for {config} refused: {first['problems']}")
+    if not first["destination_absent"]:
+        _refuse(f"{first['destination']} already exists: the retention record is write-once")
+    again = preview_policy_halt_retention(work_root, config, **kw)
+    if again["problems"] or not tp._same(again["record"], first["record"]) or \
+            not tp._same(again["stage"], first["stage"]) or not tp._same(again["facts"], first["facts"]):
+        _refuse(f"retained policy halt for {config} refused: the bindings changed between preview and write "
+                f"(read drift) {again['problems']}")
+    try:
+        tp.write_once(Path(first["destination"]), first["record"])
+    except FileExistsError:
+        _refuse(f"{first['destination']} already exists: the retention record is write-once")
+    return first["record"]
 
 
 def _read_long_paths(_winreg=None):
@@ -3123,6 +3749,9 @@ def main(argv=None) -> int:
     w.add_argument("--config", required=True)
     w.add_argument("--go-ref", required=True)
     w.add_argument("--operator-ref", required=True)
+    r = sub.add_parser("retain-policy-halt", help="r12D (G2 stage A): the one retained policy-halt record (s1_trial)")
+    r.add_argument("--config", required=True)
+    r.add_argument("--go-ref", required=True)
     d = sub.add_parser("derive-cap", help="runbook step 5 on a finished calibration session")
     d.add_argument("--session-root", required=True, type=Path)
     d.add_argument("--config", required=True)
@@ -3138,6 +3767,15 @@ def main(argv=None) -> int:
             rec = bridge_legacy(Path(idn["work_root"]), args.config, go_ref=args.go_ref)
         else:
             rec = waive_halt(Path(idn["work_root"]), args.config, go_ref=args.go_ref, operator_ref=args.operator_ref)
+        print(json.dumps({"written": args.cmd, "config": args.config, "go_ref": rec.get("go_ref")}, sort_keys=True))
+        return 0
+    if args.cmd == "retain-policy-halt":            # r12D: the work root and src_root are the table's
+        idn = tp.RETAINED_POLICY_HALTS.get(args.config)
+        if idn is None:
+            raise HarnessRefused(f"{args.config}: no retained policy halt (only {sorted(tp.RETAINED_POLICY_HALTS)}): "
+                                 f"refused")
+        load_harness(Path(idn["src_root"]), fresh=True)
+        rec = retain_policy_halt(Path(idn["work_root"]), args.config, go_ref=args.go_ref)
         print(json.dumps({"written": args.cmd, "config": args.config, "go_ref": rec.get("go_ref")}, sort_keys=True))
         return 0
     if args.cmd == "session":

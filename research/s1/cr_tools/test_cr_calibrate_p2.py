@@ -1068,6 +1068,14 @@ def _set_cap_min(tmp_path, n):
     p = tmp_path / "plan.json"
     plan = json.loads(p.read_text(encoding="utf-8"))
     plan["bounds"]["cap_min_measurements"] = n
+    # r12D (R1, amendment 1): a successor plan may not change the floor of its predecessor, so a toy floor change is
+    # made in the toy's predecessor plan too (and its recorded sha256 follows): the floor stays a plan-pair bound
+    pp = tmp_path / "plan_v2p2.json"
+    if isinstance(plan.get("predecessor_plan"), dict) and pp.is_file():
+        old = json.loads(pp.read_text(encoding="utf-8"))
+        old["bounds"]["cap_min_measurements"] = n
+        pp.write_text(json.dumps(old), encoding="utf-8")
+        plan["predecessor_plan"]["sha256"] = sha(pp)
     p.write_text(json.dumps(plan), encoding="utf-8")
 
 

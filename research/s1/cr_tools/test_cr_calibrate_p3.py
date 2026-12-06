@@ -1044,11 +1044,12 @@ def test_R2_the_historical_plan_keeps_its_original_path_and_bytes():
 
 
 def test_R2_the_policy2_plan_is_a_distinct_identity_that_pins_the_policy_module():
+    # r12D (R1): PLAN_PATH is now the successor plan sampling_v2p3.json (P3 identity); the G1 plan v2p2 is history
     new = Path(_fn("PLAN_PATH"))
-    assert new.name == "sampling_v2p2.json" and new.resolve() != (_plans() / "sampling_v2.json").resolve()
+    assert new.name == "sampling_v2p3.json" and new.resolve() != (_plans() / "sampling_v2.json").resolve()
     plan = json.loads(new.read_text(encoding="utf-8"))
-    assert plan["schema"] == _fn("P2_PLAN_SCHEMA") and plan["schema"] != "a3-t15cp2-sampling/2"
-    assert plan["plan_version"] == _fn("P2_PLAN_VERSION") and plan["plan_version"] != 2
+    assert plan["schema"] == _fn("P3_PLAN_SCHEMA") and plan["schema"] != "a3-t15cp2-sampling/2"
+    assert plan["plan_version"] == _fn("P3_PLAN_VERSION") and plan["plan_version"] != 2
     assert plan["timeout_policy"] == {"rel": "research/s1/cr_tools/cr_timeout_policy.py",
                                       "sha256": sha(_tp().__file__), "version": "timeout-nonkill/1",
                                       "policy_version": "a3-t15cp2-policy/2"}
@@ -1075,7 +1076,7 @@ def test_R2_the_rebuild_changed_bindings_only_and_the_frozen_selection_is_identi
         assert n == o, o["config"]
     changed = {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
     assert changed == {"schema", "plan_version", "status", "driver", "timeout_policy", "rebinder",
-                       "supersedes"}, changed
+                       "supersedes", "predecessor_plan"}, changed          # r12D: + the successor's predecessor_plan
 
 
 DRIFT = "ab" * 32
