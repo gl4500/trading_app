@@ -205,6 +205,20 @@ def test_R1_the_stage_gate_itself_refuses_every_v1_record(tmp_path, monkeypatch,
                        tables=tables, config="s1_x/d" if stage == "B" else "s1_x/c")
 
 
+@pytest.mark.parametrize("stage,action", [("A", "bridge-legacy"), ("A", "waive-halt"), ("A", "retain-policy-halt"),
+                                          ("B", "session")])
+def test_R1_the_gate_refusal_names_the_operation_it_refused(tmp_path, monkeypatch, stage, action):
+    """Final driver CR (job 340ef67d): the /1 refusal names the operation that was refused (every entry point passes
+    its action), never a generic 'stage B' - the diagnostic is part of the refusal contract."""
+    w = d12.g2_world(tmp_path, monkeypatch)
+    d12._wr(w.coord / "s1_t15c_policy2_go" / d12.GO2 / f"stage_{stage}.json", _v1_from_g2(w, stage))
+    d = _drv()
+    tables = d._tables(w.t["_test_legacy_bridges"], w.t["_test_retained_halts"], w.policy_halts, w.edge)
+    with pytest.raises(_refusal(), match=NOT_V2 + r".*never as a current authorization of " + action + r"\)$"):
+        d._check_stage(w.coord, d12.GO2, stage, action, w.plan2, (), work_root=w.work, src_root=w.root,
+                       tables=tables, config="s1_x/d" if stage == "B" else "s1_x/c")
+
+
 @pytest.mark.parametrize("schema", [None, "s1-t15c-go-stage/3", "", 1])
 def test_R1_any_non_v2_schema_is_refused_at_the_gate(tmp_path, monkeypatch, schema):
     w = d12.g2_world(tmp_path, monkeypatch)
