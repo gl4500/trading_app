@@ -154,6 +154,8 @@ facts from disk, calls it, and acts. POLICY_VERSION a3-t15cp2-policy/2, TIMEOUT_
      identities, the operations, config ids and bounds and two free-text references (recorded, never authority).
      Stage A: only the two named writes, zero sampled jobs. Stage B: stage A's record sha256, the bridge / waiver /
      acceptance hashes, the allowlisted configs in order. create_go_stage is write-once (library only, no CLI).
+     Since r12 fix R1 a /1 record is never a current authorization: it is validated only as the bound G1
+     predecessor inside the /2 adoption edge (every gate refuses any stage record that is not /2).
    - The event ledger: any missing / malformed identity, unknown source or non-list input is UNCERTAIN (HALT); the
      keyless count is diagnostic only. An attempt id counts only when verified (guard.json == classification).
    - Admission also verifies each earlier import-invalid done item's diagnosis lineage end to end and the state /
@@ -2977,15 +2979,20 @@ def _read_stage(coord: Path, go_ref: str, stage: str, action) -> tuple:
 
 def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required, *, work_root, src_root,
                  tables: dict, config) -> dict:
-    """The two-stage GO (Codex 9f68eb98; fix round 3, review R3 / ruling c33b0e84/R1):
-    <coord>/<GO_DIR>/<go_ref>/stage_<stage>.json must authorize ``action`` for ``config`` and bind the canonical
-    roots, this driver, the policy module, the plan (whose own pins must hold - Plan binding), its inventory map, the
-    src_root manifest, the allowlisted configs and the bounds. Stage B also binds the bytes of the stage A record
-    (which must itself validate as stage A), the bridge / waiver bytes and the acceptance records, whose hashes must
-    recompute. Read-only: a stage record is never rewritten here."""
+    """The ONE current-authorization gate (every entry point: session stage B at the gate and again before
+    admission, bridge-legacy, waive-halt, preview / retain-policy-halt): <coord>/<GO_DIR>/<go_ref>/stage_<stage>.json
+    must be an s1-t15c-go-stage/2 record (r12 fix R1, agreement c711e172 clause 3: /1 is supported SOLELY where the
+    exact bound G1 predecessor is validated, inside the adoption edge - tp.adoption_problems - never as a current
+    authorization), the plan's pins must hold for the running code, and _check_stage2 decides the rest. Any other
+    schema is refused here, before any write or job. Read-only: a stage record is never rewritten here."""
     if not isinstance(go_ref, str) or not GO_REF.fullmatch(go_ref):
         _refuse(f"GO reference {go_ref!r} is not a valid GO id")
     p, raw_sha, rec = _read_stage(coord, go_ref, stage, action)
+    schema = rec.get("schema") if isinstance(rec, dict) else None
+    if schema != tp.GO_SCHEMA_V2:                         # r12 fix R1: never a /1 (or any other) current authority
+        _refuse(f"GO {go_ref} stage {stage} refused: the record's schema {schema!r} is not {tp.GO_SCHEMA_V2} "
+                f"(a {tp.GO_SCHEMA} record is only ever validated as the bound G1 predecessor, never as a current "
+                f"authorization of {action or 'stage B'})")
     try:
         plan_doc = tp.read_strict(Path(plan))
     except (OSError, tp.StrictJSONError) as exc:
@@ -2993,34 +3000,8 @@ def _check_stage(coord: Path, go_ref, stage: str, action: str, plan, required, *
     pins = plan_pin_problems(plan_doc, plan)
     if pins:
         _refuse(f"GO {go_ref} stage {stage} refused: the plan's pins do not hold for the running code: {pins}")
-    if isinstance(rec, dict) and rec.get("schema") == tp.GO_SCHEMA_V2:          # r12D: a successor (adopting) GO
-        return _check_stage2(coord, go_ref, stage, action, plan, plan_doc, p, raw_sha, rec, work_root=work_root,
-                             src_root=src_root, tables=tables, config=config)
-    kw = dict(work_root=work_root, src_root=src_root, tables=tables, required=required)
-    cur = _stage_current(stage, coord, Path(plan), plan_doc, config=config, **kw)
-    out = {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha}
-    if stage == "B":
-        pa, a_sha, rec_a = _read_stage(coord, go_ref, "A", None)
-        bad_a = tp.go_stage_problems(rec_a, go_ref=go_ref, stage="A", action=None,
-                                     current=_stage_current("A", coord, Path(plan), plan_doc, config=None, **kw),
-                                     required_acceptances=tuple(required))
-        if bad_a:
-            _refuse(f"GO {go_ref} stage B refused: its stage A record {pa} does not validate: {bad_a}")
-        cur["stage_a_sha256"] = a_sha
-        out["stage_a_sha256"] = a_sha
-    bad = tp.go_stage_problems(rec, go_ref=go_ref, stage=stage, action=action, current=cur,
-                               required_acceptances=tuple(required))
-    if isinstance(rec, dict) and isinstance(rec.get("configs"), list) and \
-            set(map(str, rec["configs"])) & set(tables["policy_halts"]):           # r12D (R2): never run again
-        bad = list(bad) + [f"stage B lists a retained policy halt {sorted(set(map(str, rec['configs'])) & set(tables['policy_halts']))}"]
-    if bad:
-        _refuse(f"GO {go_ref} stage {stage} refused: {bad}")
-    if stage == "B":
-        for cid, h in sorted(rec["acceptance_sha256"].items()):
-            ap = Path(coord) / ACCEPT_DIR / go_ref / f"{_tag(cid)}.json"
-            if not ap.is_file() or _sha(ap) != h:
-                _refuse(f"GO {go_ref} stage B: the acceptance record of {cid} ({ap}) is not the bytes it binds")
-    return out
+    return _check_stage2(coord, go_ref, stage, action, plan, plan_doc, p, raw_sha, rec, work_root=work_root,
+                         src_root=src_root, tables=tables, config=config)
 
 
 def _hash_or_none(p) -> str | None:

@@ -17,8 +17,9 @@ from pathlib import Path
 import pytest
 
 import cr_coord
-from test_cr_calibrate import (CLEAN_KILL, CLEAN_SURV, EVID_REL, GUARD_TIMEOUT, UNCERTAIN_SURV, _drv, _run, factory,
-                               sha, toy)
+from test_cr_calibrate import (CLEAN_KILL, CLEAN_SURV, EVID_REL, GUARD_ERROR, GUARD_TIMEOUT, UNCERTAIN_SURV, _drv,
+                               _run, factory, sha)
+from test_cr_calibrate import toy as _base_toy
 
 IDS = [f"{i:02d}" + "c" * 30 for i in range(24)]
 GO = "GO-T15CP3-TOY"
@@ -122,6 +123,49 @@ def coord(tmp_path) -> Path:
     return tmp_path / "coord"
 
 
+def g1_check_stage(coord, go_ref, stage, action, plan, required, *, work_root, src_root, tables, config):
+    """TEST-ONLY simulation of the FROZEN G1 driver's /1 stage gate (the /1 body of cr_calibrate._check_stage as G1
+    ran it, up to 6085813). r12 fix R1 removed /1 current authorization from the successor driver; the toy worlds
+    still need a G1 predecessor that ran under /1 GOs, exactly as the real G1 did. It is patched in only while a toy
+    G1 is being BUILT (test_cr_calibrate_r12d._g1_mode / g1_mode below), never while the successor gate is tested."""
+    d = _drv()
+    if not isinstance(go_ref, str) or not d.GO_REF.fullmatch(go_ref):
+        d._refuse(f"GO reference {go_ref!r} is not a valid GO id")
+    p, raw_sha, rec = d._read_stage(coord, go_ref, stage, action)
+    try:
+        plan_doc = _tp().read_strict(Path(plan))
+    except (OSError, _tp().StrictJSONError) as exc:
+        d._refuse(f"GO {go_ref} stage {stage}: the plan {plan} is unreadable: {exc}")
+    pins = d.plan_pin_problems(plan_doc, plan)
+    if pins:
+        d._refuse(f"GO {go_ref} stage {stage} refused: the plan's pins do not hold for the running code: {pins}")
+    kw = dict(work_root=work_root, src_root=src_root, tables=tables, required=required)
+    cur = d._stage_current(stage, coord, Path(plan), plan_doc, config=config, **kw)
+    out = {"go_ref": go_ref, "stage": stage, "record": str(p), "sha256": raw_sha}
+    if stage == "B":
+        pa, a_sha, rec_a = d._read_stage(coord, go_ref, "A", None)
+        bad_a = _tp().go_stage_problems(rec_a, go_ref=go_ref, stage="A", action=None,
+                                        current=d._stage_current("A", coord, Path(plan), plan_doc, config=None, **kw),
+                                        required_acceptances=tuple(required))
+        if bad_a:
+            d._refuse(f"GO {go_ref} stage B refused: its stage A record {pa} does not validate: {bad_a}")
+        cur["stage_a_sha256"] = a_sha
+        out["stage_a_sha256"] = a_sha
+    bad = _tp().go_stage_problems(rec, go_ref=go_ref, stage=stage, action=action, current=cur,
+                                  required_acceptances=tuple(required))
+    if isinstance(rec, dict) and isinstance(rec.get("configs"), list) and \
+            set(map(str, rec["configs"])) & set(tables["policy_halts"]):
+        bad = list(bad) + ["stage B lists a retained policy halt"]
+    if bad:
+        d._refuse(f"GO {go_ref} stage {stage} refused: {bad}")
+    if stage == "B":
+        for cid, h in sorted(rec["acceptance_sha256"].items()):
+            ap = Path(coord) / d.ACCEPT_DIR / go_ref / f"{d._tag(cid)}.json"
+            if not ap.is_file() or sha(ap) != h:
+                d._refuse(f"GO {go_ref} stage B: the acceptance record of {cid} ({ap}) is not the bytes it binds")
+    return out
+
+
 def _toy_tables(tmp_path):
     """The identity tables of this toy tree (written by _retained_setup), else the module's real tables."""
     p = tmp_path / "toy_tables.json"
@@ -130,13 +174,16 @@ def _toy_tables(tmp_path):
     return {"legacy": dict(_tp().LEGACY_BRIDGES), "halts": dict(_tp().RETAINED_HALTS)}
 
 
-def stage_rec(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, **over):
+def stage_rec_v1(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, plan=None, tables=None,
+                 **over):
     """Fix round 3 (review R3): an s1-t15c-go-stage/1 record built from the toy's OWN files (roots, plan, inventory,
-    manifest, stage A bytes, bridge / waiver bytes) - written by the test as the reviewer / operator would."""
-    plan = Path(root).parent / "plan.json"
+    manifest, stage A bytes, bridge / waiver bytes) - written by the test as the reviewer / operator would.
+    r12 fix R1: the successor driver refuses every /1 record as a current authorization; /1 records are written
+    only for a toy G1 predecessor (``plan`` / ``tables`` = G1's) or to show that refusal."""
+    plan = Path(plan) if plan is not None else Path(root).parent / "plan.json"
     pd = json.loads(plan.read_text(encoding="utf-8"))
     names = [c["config"] for c in pd["configs"]]
-    tables = _toy_tables(tmp_path)
+    tables = tables if tables is not None else _toy_tables(tmp_path)
     work = tmp_path / "work"
     rec = {"schema": "s1-t15c-go-stage/1", "go_ref": go, "stage": stage,
            "roots": {"work_root": str(work.resolve()), "src_root": str(Path(root).resolve()),
@@ -165,6 +212,14 @@ def stage_rec(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, 
     return rec
 
 
+def stage_rec(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, **over):
+    """r12 fix R1: in a toy with the G2 prefix (toy(..., g2=True), the default) the s1-t15c-go-stage/2 record of the
+    successor GO ``go``; in a toy without it, the /1 record (which the successor driver refuses)."""
+    if prefix(tmp_path) is None:
+        return stage_rec_v1(tmp_path, root, stage, acceptances=acceptances, go=go, required=required, **over)
+    return stage_rec_v2(tmp_path, root, stage, acceptances=acceptances, go=go, **over)
+
+
 def write_stage(tmp_path, root, stage, *, acceptances=None, go=GO, required=None, **over):
     """Writes (or OVERWRITES, to simulate an out-of-band re-issue) a stage record; stage B first writes a missing
     stage A, whose bytes it binds."""
@@ -182,11 +237,246 @@ def write_stage(tmp_path, root, stage, *, acceptances=None, go=GO, required=None
 
 def run(root, tmp_path, config="s1_x/a", *, go=GO, required=(), **kw):
     kw.setdefault("_test_coord_root", coord(tmp_path))
+    for k, v in prefix_kw(tmp_path).items():               # r12 fix R1: the G2 prefix's reviewed tables
+        kw.setdefault(k, v)
     kw.setdefault("_test_stage_b_required", required)
     if go is not None and not (coord(tmp_path) / "s1_t15c_policy2_go" / go / "stage_B.json").exists():
         write_stage(tmp_path, root, "B", go=go, required=required)
     rep = _run(root, tmp_path / "work", config, go_ref=go, **kw)
     return _need(rep, *REPORT_KEYS)
+
+
+# ===================================================== r12 fix R1: the G2 prefix (a toy G1 adopted by the successor GO)
+G1 = "GO-T15CP3-G1-PREFIX"
+PREFIX = ("0a", "0b", "0c")              # G1's legacy bridge, retained timeout halt and policy-halted trial
+PREFIX_CFGS = tuple(f"s1_x/{x}" for x in PREFIX)
+LEG, HALT, TRIAL = PREFIX_CFGS
+V2 = "s1-t15c-go-stage/2"
+
+
+def toy(tmp_path, *, screens=("a",), g2=True, **kw):
+    """The test_cr_calibrate toy. r12 fix R1: the successor driver authorizes only through an s1-t15c-go-stage/2 GO
+    adopting a G1, so by default the toy's plan starts with the G1 prefix 0a / 0b / 0c (sorted before every test
+    config), built here exactly as G1 ran (a toy G1 under /1 GOs, the frozen G1 gate simulated) and adopted by the
+    successor GO ``GO`` (/2 stage A, the retention, the three /2 acceptances). The test's own configs run after it
+    under a /2 stage B. ``g2=False``: the bare toy (no GO can authorize anything in it)."""
+    if not g2:
+        return _base_toy(tmp_path, screens=screens, **kw)
+    root, its = _base_toy(tmp_path, screens=PREFIX + tuple(screens), **kw)
+    build_prefix(tmp_path, root)
+    return root, its
+
+
+def prefix(tmp_path):
+    p = tmp_path / "g2_prefix.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+
+
+def prefix_events(tmp_path) -> list:
+    """The ledger event(s) the adopted prefix contributes: G1's waived timeout of 0b (as s1_locks in the campaign)."""
+    return [read(tmp_path / "work" / HALT.replace("/", "__") / "halt_waiver.json")["event_key"]]
+
+
+def prefix_kw(tmp_path) -> dict:
+    pf = prefix(tmp_path)
+    if pf is None:
+        return {}
+    return {"_test_legacy_bridges": pf["legacy"], "_test_retained_halts": pf["halts"],
+            "_test_policy_halts": pf["policy_halts"], "_test_adoption": pf["adoption"]}
+
+
+def g1_mode(m):
+    """TEST-ONLY simulation of the frozen G1 driver: the v2p2 plan identity (no predecessor_plan) and the /1 gate."""
+    d = _drv()
+    m.setattr(d, "P3_PLAN_SCHEMA", d.P2_PLAN_SCHEMA)
+    m.setattr(d, "P3_PLAN_VERSION", d.P2_PLAN_VERSION)
+    m.setattr(d, "_successor_pin_problems", lambda plan, plan_path: [])
+    m.setattr(d, "_check_stage", g1_check_stage)
+
+
+def _halt_factory(job):
+    """factory() whose ``job`` returns the guard error (a policy halt), with its attempt identity records."""
+    base = factory(screen={job: GUARD_ERROR})
+
+    def make(cfg):
+        inner = base(cfg)
+
+        def seam(item, copy_root, job_dir):
+            if item["job_id"] == job:
+                job_identity(Path(job_dir), job, att("attempt" + job))
+            return inner(item, copy_root, job_dir)
+        seam.synthetic = True
+        return seam
+    return make
+
+
+def _rw(p, obj):
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    Path(p).write_text(json.dumps(obj, indent=1, sort_keys=True), encoding="utf-8")
+    return Path(p)
+
+
+def build_prefix(tmp_path, root):
+    """G1 (under /1, the frozen G1 gate simulated): 0a legacy-clean, 0b halted on a timeout, bridge + waiver under
+    G1 stage A, both G1 acceptances, G1 stage B, 0c policy-halted. Then the successor GO adopts it: the edge,
+    /2 stage A, retain-policy-halt of 0c and the three /2 acceptances (as the reviewer / operator would)."""
+    d, work, c = _drv(), tmp_path / "work", coord(tmp_path)
+    plan1, plan2 = tmp_path / "plan_v2p2.json", tmp_path / "plan.json"
+    cal = {x["config"]: x["calibration_batch"] for x in read(plan2)["configs"]}
+    job_b = cal[HALT][min(19, len(cal[HALT]) - 2)]
+    job_c = cal[TRIAL][min(18, len(cal[TRIAL]) - 2)]
+    tag = lambda cfg: cfg.replace("/", "__")                      # noqa: E731
+    with pytest.MonkeyPatch.context() as m:
+        g1_mode(m)
+        with pytest.MonkeyPatch.context() as off:
+            off.setattr(d, "_check_order", lambda *a, **k: {"earlier": {}})
+            _run(root, work, LEG, go_ref=None, plan=plan1, _test_coord_root=c, _test_exec_factory=factory())
+            _run(root, work, HALT, go_ref=None, plan=plan1, _test_coord_root=c,
+                 _test_exec_factory=tfactory([job_b]))
+        ra = work / tag(LEG) / "report_session-000.json"
+        rep = read(ra)
+        rep.update(policy_version="a3-t15cp2-policy/1", review_ref=None)          # synthetic policy/1-shaped
+        _rw(ra, rep)
+        old_go, old_acc = tmp_path / "old_go.txt", tmp_path / "old_acc.txt"
+        old_go.write_text("toy old GO\n", encoding="utf-8")
+        old_acc.write_text("toy old acceptance\n", encoding="utf-8")
+        legacy = {LEG: {
+            "config_id": LEG, "work_root": str(work), "report_rel": f"{tag(LEG)}/report_session-000.json",
+            "report_sha256": sha(ra), "state_rel": f"{tag(LEG)}/session-000/batch_000_state.json",
+            "state_sha256": sha(work / tag(LEG) / "session-000/batch_000_state.json"),
+            "batch_spec_rel": f"{tag(LEG)}/batch_000.json",
+            "batch_spec_sha256": sha(work / tag(LEG) / "batch_000.json"),
+            "policy_version": "a3-t15cp2-policy/1", "plan_path": str(plan1), "plan_sha256": sha(plan1),
+            "driver_sha256": rep["driver_sha256"], "source_manifest_sha256": rep["manifest"]["sha256"],
+            "src_root": str(root), "old_go_path": str(old_go), "old_go_sha256": sha(old_go),
+            "old_acceptance_path": str(old_acc), "old_acceptance_sha256": sha(old_acc), "sample": cal[LEG],
+            "grants": {"progression_only": True, "cap_eligible": False, "new_result": False}}}
+        stb = work / tag(HALT) / "session-000/batch_000_state.json"
+        halts = {HALT: {
+            "config_id": HALT, "work_root": str(work), "report_rel": f"{tag(HALT)}/report_session-000.json",
+            "report_sha256": sha(work / tag(HALT) / "report_session-000.json"),
+            "state_rel": f"{tag(HALT)}/session-000/batch_000_state.json", "state_sha256": sha(stb),
+            "batch_id": "000", "job_id": job_b, "attempt_id": att(job_b), "counts": _tp()._counts(read(stb)),
+            "src_root": str(root)}}
+        tables = {"legacy": legacy, "halts": halts}
+        t = {"_test_legacy_bridges": legacy, "_test_retained_halts": halts, "plan": plan1, "_test_coord_root": c}
+        go1 = c / "s1_t15c_policy2_go" / G1
+        _rw(go1 / "stage_A.json", stage_rec_v1(tmp_path, root, "A", go=G1, plan=plan1, tables=tables))
+        d.bridge_legacy(work, LEG, go_ref=G1, **t)
+        d.waive_halt(work, HALT, go_ref=G1, operator_ref="op-toy-g1", **t)
+        bp, wp = work / tag(LEG) / "legacy_bridge.json", work / tag(HALT) / "halt_waiver.json"
+        pa = _acceptance(tmp_path, LEG, "accepted_legacy_clean", go=G1, bridge_path=str(bp), bridge_sha256=sha(bp))
+        pb = _acceptance(tmp_path, HALT, "accepted_retained_halt", go=G1, waiver_path=str(wp), waiver_sha256=sha(wp))
+        _rw(go1 / "stage_B.json", stage_rec_v1(tmp_path, root, "B", go=G1, plan=plan1, tables=tables,
+                                                acceptances={LEG: sha(pa), HALT: sha(pb)}))
+        rep_c = _run(root, work, TRIAL, go_ref=G1, _test_stage_b_required=(LEG, HALT),
+                     _test_exec_factory=_halt_factory(job_c), **t)
+    assert rep_c["stop"]["kind"] == "policy_halt" and job_c in rep_c["stop"]["detail"], rep_c["stop"]
+    cr = work / tag(TRIAL)
+    st, rc = read(cr / "session-000/batch_000_state.json"), read(cr / "report_session-000.json")
+    labels = {k: list(st["labels"].values()).count(k) for k in ("killed", "survived", "error")}
+    acc = rc["accounting_v2"]
+    policy_halts = {TRIAL: {
+        "config_id": TRIAL, "work_root": str(work), "src_root": str(root),
+        "report_rel": f"{tag(TRIAL)}/report_session-000.json", "report_sha256": sha(cr / "report_session-000.json"),
+        "state_rel": f"{tag(TRIAL)}/session-000/batch_000_state.json",
+        "state_sha256": sha(cr / "session-000/batch_000_state.json"),
+        "batch_spec_rel": f"{tag(TRIAL)}/batch_000.json", "batch_spec_sha256": sha(cr / "batch_000.json"),
+        "batch_id": "000", "job_id": job_c, "attempt_id": att("attempt" + job_c), "stop": rc["stop"],
+        "state_stop_reason": st["stop_reason"], "done": st["done"], "quarantined_error": st["quarantined"],
+        "pending": st["pending"], "labels": labels, "accounting": {k: acc[k] for k in ("K", "S", "T", "P", "Q", "N")},
+        "go_ref": G1, "go_stage_b_sha256": sha(go1 / "stage_B.json"),
+        "driver_sha256": rc["driver_sha256"], "timeout_policy_sha256": rc["timeout_policy"]["sha256"],
+        "plan_sha256": rc["plan"]["sha256"], "probe_sha256": rc["probe_sha256"],
+        "policy_version": rc["policy_version"], "operator_acceptance_ref": "operator-toy: prefix adopted",
+        "campaign_planned_configs": len(cal)}}
+    b1 = read(go1 / "stage_B.json")
+    acc1 = c / "s1_t15c_policy2_acceptance" / G1
+    edge = {"predecessor_go_ref": G1, "predecessor_stage_a_sha256": sha(go1 / "stage_A.json"),
+            "predecessor_stage_b_sha256": sha(go1 / "stage_B.json"),
+            "predecessor_identities": {"driver_sha256": b1["driver_sha256"],
+                                       "timeout_policy_sha256": b1["timeout_policy_sha256"],
+                                       "plan_rel": str(plan1.resolve()), "plan_sha256": b1["plan_sha256"],
+                                       "probe_sha256": rc["probe_sha256"],
+                                       "source_manifest_sha256": b1["source_manifest_sha256"]},
+            "adopted": {"bridge": {LEG: sha(bp)}, "waiver": {HALT: sha(wp)},
+                        "acceptance": {LEG: sha(acc1 / f"{tag(LEG)}.json"), HALT: sha(acc1 / f"{tag(HALT)}.json")}},
+            "trial": {"config_id": TRIAL, "report_sha256": policy_halts[TRIAL]["report_sha256"],
+                      "state_sha256": policy_halts[TRIAL]["state_sha256"]}}
+    pf = {"legacy": legacy, "halts": halts, "policy_halts": policy_halts, "adoption": edge, "acceptances": {}}
+    _rw(tmp_path / "g2_prefix.json", pf)
+    _rw(c / "s1_t15c_policy2_go" / GO / "stage_A.json", stage_rec_v2(tmp_path, root, "A"))
+    d.retain_policy_halt(work, TRIAL, go_ref=GO, plan=plan2, _test_coord_root=c, _test_policy_halts=policy_halts,
+                         _test_adoption=edge)
+    for cfg in PREFIX_CFGS:
+        pf["acceptances"][cfg] = sha(prefix_acceptance(tmp_path, cfg))
+    _rw(tmp_path / "g2_prefix.json", pf)
+
+
+def prefix_acceptance(tmp_path, cfg, go=GO, **over) -> Path:
+    """The successor GO's s1-t15c-acceptance/2 record of an adopted / retained prefix config (as the reviewer would)."""
+    pf, work = prefix(tmp_path), tmp_path / "work"
+    croot = work / cfg.replace("/", "__")
+    rp = croot / "report_session-000.json"
+    rep = read(rp)
+    rec = {"schema": "s1-t15c-acceptance/2", "reviewer": "codex", "config_id": cfg, "work_root": str(work),
+           "report_path": str(rp), "report_sha256": sha(rp),
+           "disposition": {LEG: "accepted_legacy_clean", HALT: "accepted_retained_halt",
+                           TRIAL: "accepted_retained_policy_halt"}[cfg],
+           "source_manifest_sha256": rep["manifest"]["sha256"], "plan_sha256": rep["plan"]["sha256"],
+           "driver_sha256": rep["driver_sha256"], "policy_version": rep["policy_version"], "go_ref": go,
+           "decision_ref": "codex-toy-g2", "origin_go_ref": G1}
+    edge = pf["adoption"]
+    link = {"predecessor_go_ref": G1, "predecessor_stage_b_sha256": edge["predecessor_stage_b_sha256"]}
+    if cfg == TRIAL:
+        r = croot / "policy_halt_retention.json"
+        rec.update(retention_path=str(r), retention_sha256=sha(r) if r.is_file() else None)
+        link["retention_sha256"] = rec["retention_sha256"]
+    else:
+        link["adopted_acceptance_sha256"] = edge["adopted"]["acceptance"][cfg]
+        k = "bridge" if cfg == LEG else "waiver"
+        f = croot / ("legacy_bridge.json" if cfg == LEG else "halt_waiver.json")
+        rec.update({f"{k}_path": str(f), f"{k}_sha256": sha(f)})
+    rec["adoption"] = link
+    rec.update(over)
+    return _rw(coord(tmp_path) / "s1_t15c_policy2_acceptance" / go / f"{cfg.replace('/', '__')}.json", rec)
+
+
+def stage_rec_v2(tmp_path, root, stage, *, acceptances=None, go=GO, **over):
+    """The successor GO's s1-t15c-go-stage/2 record built from the toy's OWN files and the prefix's reviewed edge.
+    Stage B: exactly the configs after the prefix; it binds stage A's bytes, the adopted bridge / waiver, the
+    retention and the prefix acceptances (``acceptances`` overrides those hashes)."""
+    pf, work, c = prefix(tmp_path), tmp_path / "work", coord(tmp_path)
+    plan = Path(root).parent / "plan.json"
+    pd = read(plan)
+    names = [x["config"] for x in pd["configs"]]
+    rec = {"schema": V2, "go_ref": go, "stage": stage,
+           "roots": {"work_root": str(work.resolve()), "src_root": str(Path(root).resolve()),
+                     "coord_root": str(c.resolve())},
+           "driver_sha256": sha(_drv().__file__), "timeout_policy_sha256": sha(_tp().__file__),
+           "plan_sha256": sha(plan), "inventory_sha256": {x["config"]: x["inventory_sha256"] for x in pd["configs"]},
+           "source_manifest_sha256": sha(Path(root) / "research/s1/s1_evidence/a3/t15c_prep_hashes.txt"),
+           "reviewer_decision_ref": "codex-toy-decision", "operator_authorization_ref": "operator-toy",
+           "adoption": pf["adoption"]}
+    if stage == "A":
+        rec.update(operations=["retain-policy-halt"], configs={"retain-policy-halt": [TRIAL]},
+                   bounds={"sampled_jobs": 0, "completions": 0})
+    else:
+        a = c / "s1_t15c_policy2_go" / go / "stage_A.json"
+        rp = work / TRIAL.replace("/", "__") / "policy_halt_retention.json"
+        accd = c / "s1_t15c_policy2_acceptance" / go
+        acc = {x: sha(accd / f"{x.replace('/', '__')}.json") for x in PREFIX_CFGS
+               if (accd / f"{x.replace('/', '__')}.json").is_file()}
+        acc.update(acceptances or {})
+        rec.update(operations=["session"], configs=names[len(PREFIX_CFGS):],
+                   bounds={"max_events": 4, "max_cfg_admitted": 2, "guard_deadline_s": 240, "elapsed_slack_s": 45,
+                           "continuation_reserve_s": 1050.0},
+                   stage_a_sha256=sha(a) if a.is_file() else None,
+                   bridge_sha256=dict(pf["adoption"]["adopted"]["bridge"]),
+                   waiver_sha256=dict(pf["adoption"]["adopted"]["waiver"]),
+                   retention_sha256={TRIAL: sha(rp) if rp.is_file() else None}, acceptance_sha256=acc)
+    rec.update(over)
+    return rec
 
 
 def sroot(tmp_path, cfg="s1_x__a"):
@@ -295,7 +585,7 @@ def test_P3_a_missing_attempt_identity_is_refused_and_recorded_without_an_event_
 
 
 def test_P3_without_a_GO_a_timeout_halts_as_before_and_nothing_is_adjudicated(tmp_path):
-    root, _ = toy(tmp_path, items=items(), completion=False)
+    root, _ = toy(tmp_path, items=items(), completion=False, g2=False)       # r12 fix R1: no GO, no G2 prefix
     rep = run(root, tmp_path, go=None, _test_exec_factory=tfactory([IDS[5]]))
     assert rep["stop"]["kind"] == "timeout" and not (sroot(tmp_path) / "adjudication").exists()
     assert _need(rep, "continuations", "go_ref") and rep["continuations"] == [] and rep["go_ref"] is None
@@ -493,28 +783,35 @@ def test_P3_policy2_has_no_review_ref_and_no_mtime_selection():
 def test_P3_stage_B_must_bind_the_acceptance_hashes_it_names(tmp_path, monkeypatch):
     """Stage B binds the acceptances of the configs NOT run under it (the legacy bridge and the retained halt);
     fix round 1: rewritten on the bridge / waiver setup, since a stage B re-issued after a config ran under it now
-    breaks that config's lineage (finding 2)."""
-    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
-    pa = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO / "s1_x__a.json"
-    pb = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO / "s1_x__b.json"
-    write_stage(tmp_path, root, "B", acceptances={"s1_x/a": "0" * 64, "s1_x/b": sha(pb)})
+    breaks that config's lineage (finding 2). r12 fix R1: on the /2 chain - the adopted prefix's acceptances."""
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
+    pf = prefix(tmp_path)["acceptances"]
+    write_stage(tmp_path, root, "B", acceptances={LEG: "0" * 64})
     with pytest.raises(cr_coord.CoordError, match=r"stage B"):
-        run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)
-    write_stage(tmp_path, root, "B", acceptances={"s1_x/a": sha(pa), "s1_x/b": sha(pb)})
-    assert run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)["stop"] is None
+        run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
+    write_stage(tmp_path, root, "B", acceptances=dict(pf))
+    assert run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())["stop"] is None
     (coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_B.json").unlink()
     import shutil
-    shutil.rmtree(tmp_path / "work" / "s1_x__c")
+    shutil.rmtree(tmp_path / "work" / "s1_x__a")
     with pytest.raises(cr_coord.CoordError, match=r"stage B"):
-        _run(root, tmp_path / "work", "s1_x/c", go_ref=GO, _test_coord_root=coord(tmp_path),
-             _test_stage_b_required=req, _test_exec_factory=factory(), **t)
+        _run(root, tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path),
+             _test_exec_factory=factory(), **prefix_kw(tmp_path))
 
 
 # ------------------------------------------------- D1 + v2 §2: the legacy bridge, the waiver and config 3
-def _retained_setup(tmp_path, monkeypatch, state_elsewhere=False):
+def _retained_setup(tmp_path, monkeypatch, state_elsewhere=False, g1=False):
     """Configs a (legacy clean, policy/1-shaped) and b (retained timeout halt), built with the order check off
-    (test SETUP only); then the test-only identity tables for both."""
-    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b", "c"))
+    (test SETUP only); then the test-only identity tables for both.
+    r12 fix R1: bridge-legacy / waive-halt and a progression past a bridge / waiver under a /1 GO exist only as G1
+    history now (the successor driver refuses every /1 record). ``g1=True`` reproduces that era for the rest of the
+    test (the frozen G1 driver simulated: its v2p2 plan as plan.json, the /1 gate), as the toy G1 builders do."""
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b", "c"), g2=False)
+    if g1:
+        import shutil
+        shutil.copyfile(tmp_path / "plan.json", tmp_path / "plan_g2.json")
+        shutil.copyfile(tmp_path / "plan_v2p2.json", tmp_path / "plan.json")
+        g1_mode(monkeypatch)
     with monkeypatch.context() as m:
         m.setattr(_drv(), "_check_order", lambda *a, **k: {"earlier": {}})
         _run(root, tmp_path / "work", "s1_x/a", go_ref=None, _test_coord_root=coord(tmp_path),
@@ -563,34 +860,31 @@ def _tables(legacy, halts):
 
 
 def test_P3_config_3_passes_the_genuine_bridge_and_waiver_and_refuses_either_missing(tmp_path, monkeypatch):
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
-    t = _tables(legacy, halts)
-    write_stage(tmp_path, root, "A")
-    br = _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
-    wv = _fn("waive_halt")(tmp_path / "work", "s1_x/b", go_ref=GO, operator_ref="op-toy",
-                           _test_coord_root=coord(tmp_path), **t)
-    bp, wp = tmp_path / "work/s1_x__a/legacy_bridge.json", tmp_path / "work/s1_x__b/halt_waiver.json"
+    """r12 fix R1: on the /2 chain - the bridge and waiver are G1's (written in the toy G1, adopted by the edge);
+    the next config passes them and refuses either missing."""
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
+    bp, wp = tmp_path / "work/s1_x__0a/legacy_bridge.json", tmp_path / "work/s1_x__0b/halt_waiver.json"
+    br, wv = read(bp), read(wp)
     assert _need(br, "grants") and br["grants"] == {"progression_only": True, "cap_eligible": False, "new_result": False}
-    assert wv["timeouts_counted"] == 1 and not (tmp_path / "work/s1_x__b/session-000/batch_000_resolution.json").exists()
-    pa = _acceptance(tmp_path, "s1_x/a", "accepted_legacy_clean", bridge_path=str(bp), bridge_sha256=sha(bp))
-    pb = _acceptance(tmp_path, "s1_x/b", "accepted_retained_halt", waiver_path=str(wp), waiver_sha256=sha(wp))
-    write_stage(tmp_path, root, "B", acceptances={"s1_x/a": sha(pa), "s1_x/b": sha(pb)})
-    req = ("s1_x/a", "s1_x/b")
-    rep = run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)
-    assert rep["stop"] is None and rep["order"]["earlier"]["s1_x/a"]["status"] == "accepted_legacy_clean"
-    assert rep["order"]["earlier"]["s1_x/b"]["status"] == "accepted_retained_halt"
+    assert wv["timeouts_counted"] == 1 and not (tmp_path / "work/s1_x__0b/session-000/batch_000_resolution.json").exists()
+    rep = run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
+    assert rep["stop"] is None and rep["order"]["earlier"][LEG]["status"] == "accepted_legacy_clean"
+    assert rep["order"]["earlier"][HALT]["status"] == "accepted_retained_halt"
     for missing in (bp, wp):                                   # rejects either missing bridge / waiver
         saved = missing.read_bytes()
         missing.unlink()
         import shutil
-        shutil.rmtree(tmp_path / "work" / "s1_x__c", ignore_errors=True)
+        shutil.rmtree(tmp_path / "work" / "s1_x__a", ignore_errors=True)
         with pytest.raises(cr_coord.CoordError, match=r"bridge|waiver"):
-            run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)
+            run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
         missing.write_bytes(saved)
 
 
 def test_P3_bridge_creation_refuses_a_second_write_and_needs_stage_A(tmp_path, monkeypatch):
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
+    """r12 fix R1: a G1-era write (bridge-legacy / waive-halt have no successor authority: test_cr_calibrate_r12r1
+    shows the current gate refuses them), so its behaviour is reproduced under the simulated frozen G1 gate - the
+    code that builds every toy G1 predecessor."""
+    root, legacy, halts = _retained_setup(tmp_path, monkeypatch, g1=True)
     t = _tables(legacy, halts)
     with pytest.raises(cr_coord.CoordError, match=r"stage A"):
         _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
@@ -613,7 +907,10 @@ def test_P3_bridge_creation_refuses_a_second_write_and_needs_stage_A(tmp_path, m
 
 
 def test_P3_the_bridge_and_waiver_write_nothing_else_and_change_no_retained_file(tmp_path, monkeypatch):
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
+    """r12 fix R1: a G1-era write (bridge-legacy / waive-halt have no successor authority: test_cr_calibrate_r12r1
+    shows the current gate refuses them), so its behaviour is reproduced under the simulated frozen G1 gate - the
+    code that builds every toy G1 predecessor."""
+    root, legacy, halts = _retained_setup(tmp_path, monkeypatch, g1=True)
     t = _tables(legacy, halts)
     write_stage(tmp_path, root, "A")
     work = tmp_path / "work"
@@ -632,7 +929,10 @@ def test_P3_the_bridge_and_waiver_write_nothing_else_and_change_no_retained_file
 
 
 def test_P3_a_waiver_with_a_tampered_retained_state_is_refused(tmp_path, monkeypatch):
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
+    """r12 fix R1: a G1-era write (bridge-legacy / waive-halt have no successor authority: test_cr_calibrate_r12r1
+    shows the current gate refuses them), so its behaviour is reproduced under the simulated frozen G1 gate - the
+    code that builds every toy G1 predecessor."""
+    root, legacy, halts = _retained_setup(tmp_path, monkeypatch, g1=True)
     write_stage(tmp_path, root, "A")
     halts["s1_x/b"]["counts"]["K"] += 1
     with pytest.raises(cr_coord.CoordError, match=r"waiver"):
@@ -903,38 +1203,57 @@ def test_F3_a_stage_A_body_in_the_stage_B_file_is_refused(tmp_path):
 
 
 def test_F3_a_stage_B_body_in_the_stage_A_file_refuses_the_bridge_write(tmp_path, monkeypatch):
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
+    """r12 fix R1: on the /2 chain - a /2 stage B body in the stage A file refuses the one stage A write
+    (retain-policy-halt, and its preview) and the G1-only bridge write; nothing is written."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
     b = write_stage(tmp_path, root, "B")
     a = coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_A.json"
     a.write_bytes(b.read_bytes())
+    work = tmp_path / "work"
+    before = {q: q.read_bytes() for q in work.rglob("*") if q.is_file()}
+    kw = dict(_test_coord_root=coord(tmp_path), **prefix_kw(tmp_path))
+    for fn in ("preview_policy_halt_retention", "retain_policy_halt"):
+        with pytest.raises(cr_coord.CoordError, match=r"stage A"):
+            _fn(fn)(work, TRIAL, go_ref=GO, _test_coord_root=coord(tmp_path), _test_policy_halts=kw[
+                "_test_policy_halts"], _test_adoption=kw["_test_adoption"])
     with pytest.raises(cr_coord.CoordError, match=r"stage A"):
-        _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path),
-                             **_tables(legacy, halts))
-    assert not (tmp_path / "work/s1_x__a/legacy_bridge.json").exists()
+        _fn("bridge_legacy")(work, LEG, go_ref=GO, _test_coord_root=coord(tmp_path),
+                             _test_legacy_bridges=kw["_test_legacy_bridges"],
+                             _test_retained_halts=kw["_test_retained_halts"])
+    assert {q: q.read_bytes() for q in work.rglob("*") if q.is_file()} == before
 
 
 @pytest.mark.parametrize("which", ["bridge", "waiver"])
 def test_F3_a_tampered_bridge_or_waiver_is_refused_at_progression_even_when_reaccepted(tmp_path, monkeypatch, which):
     """Finding 3: the record is edited AFTER the stage A write and the acceptance + stage B are re-issued over the
     new bytes - only tp.verify_bridge / tp.verify_waiver can see it."""
-    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
-    assert run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)["stop"] is None
+    # r12 fix R1: on the /2 chain - the G1 bridge / waiver edited after their write; the /2 acceptance and stage B
+    # are re-issued over the new bytes (the edge, a reviewed table, still names the original ones)
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
+    assert run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())["stop"] is None
     import shutil
-    shutil.rmtree(tmp_path / "work" / "s1_x__c")
-    _retamper(bp if which == "bridge" else wp, note="edited after the stage A write")
-    accept()
+    shutil.rmtree(tmp_path / "work" / "s1_x__a")
+    cfg = LEG if which == "bridge" else HALT
+    rp = tmp_path / "work" / cfg.replace("/", "__") / ("legacy_bridge.json" if which == "bridge" else
+                                                       "halt_waiver.json")
+    _retamper(rp, note="edited after the stage A write")
+    acc = prefix_acceptance(tmp_path, cfg)
+    write_stage(tmp_path, root, "B", acceptances={cfg: sha(acc)})
     with pytest.raises(cr_coord.CoordError, match=which):
-        run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)
+        run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
 
 
 def test_F3_the_progression_calls_the_modules_verify_predicates(tmp_path, monkeypatch):
-    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
+    """r12 fix R1: on the /2 chain - the stage gate's predicate is tp.go_stage2_problems (tp.go_stage_problems is no
+    current gate any more and must not be consulted)."""
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
     seen = []
-    for name in ("verify_bridge", "verify_waiver", "go_stage_problems"):
+    for name in ("verify_bridge", "verify_waiver", "go_stage2_problems", "go_stage_problems"):
         real = getattr(_tp(), name)
         monkeypatch.setattr(_tp(), name, lambda *a, _r=real, _n=name, **k: seen.append(_n) or _r(*a, **k))
-    assert run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)["stop"] is None
-    assert {"verify_bridge", "verify_waiver", "go_stage_problems"} <= set(seen), seen
+    assert run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())["stop"] is None
+    assert {"verify_bridge", "verify_waiver", "go_stage2_problems"} <= set(seen), seen
+    assert "go_stage_problems" not in seen, seen
 
 
 def test_F4_the_timing_summary_is_marked_censored_when_T_is_positive(tmp_path):
@@ -951,16 +1270,20 @@ def test_F4_a_session_without_timeouts_has_an_uncensored_timing_summary(tmp_path
 
 
 def test_F10_a_legacy_report_whose_state_lies_outside_its_config_root_is_refused(tmp_path, monkeypatch):
-    """Finding 10: the acceptance's state check is contained in the CONFIG root, not the work root."""
-    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch, state_elsewhere=True)
+    """Finding 10: the acceptance's state check is contained in the CONFIG root, not the work root. r12 fix R1: a
+    G1-era progression (the G1 acceptance containment; under G2 the same tp.acceptance_problems check re-validates
+    the adopted G1 acceptance as predecessor evidence), reproduced under the simulated frozen G1 gate."""
+    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch, state_elsewhere=True, g1=True)
     with pytest.raises(cr_coord.CoordError, match=r"s1_x/a.*acceptance"):
         run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(), **t)
 
 
 # ===================================================================================== fix round 2 (re-review 1)
 def test_R1_the_recorded_stage_hash_is_of_exactly_the_bytes_validated(tmp_path, monkeypatch):
-    """R1: the stage record is read ONCE; validation, parsing and the recorded sha256 use that one buffer. A second
-    read of the file (here returning other bytes) must not be what the report records."""
+    """R1: the stage record is read ONCE per gate; validation, parsing and the recorded sha256 use that one buffer.
+    A further read of the file (here returning other bytes) must not be what the report records. r12 fix R1 (/2
+    chain): the /2 session gate runs twice (at the gate and again just before admission, amendment 4), so the file
+    is read exactly twice, each time the validated bytes."""
     root, _ = toy(tmp_path, items=items(), completion=False)
     p = write_stage(tmp_path, root, "B")
     good = p.read_bytes()
@@ -970,13 +1293,13 @@ def test_R1_the_recorded_stage_hash_is_of_exactly_the_bytes_validated(tmp_path, 
     def read_bytes(self):
         if Path(self) == p:
             reads.append(1)
-            return good if len(reads) == 1 else good + b"\n "       # a later read sees different bytes
+            return good if len(reads) <= 2 else good + b"\n "       # a later read sees different bytes
         return real(self)
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     rep = run(root, tmp_path, "s1_x/a", _test_exec_factory=factory())
     monkeypatch.setattr(Path, "read_bytes", real)
     assert rep["go_stage"]["sha256"] == hashlib.sha256(good).hexdigest(), "the hash is of the validated bytes"
-    assert len(reads) == 1, f"the stage record was read {len(reads)} times"
+    assert len(reads) == 2, f"the stage record was read {len(reads)} times (once per gate)"
 
 
 def test_R2_an_earlier_report_with_an_edited_identity_is_refused_even_when_reaccepted(tmp_path):
@@ -1017,7 +1340,8 @@ def test_R1_one_keyless_event_elsewhere_rejects_admission_despite_abundant_capac
     a = adj(tmp_path, "000")
     bad = {k for k, v in a["checks"].items() if not v["ok"]}
     assert a["result"] == "refused" and bad == {"A8"} and "uncertain" in a["checks"]["A8"]["why"], a["checks"]
-    assert a["budget"]["used_before"] in (None, 0, 1), "nominal capacity was abundant (at most 1 of 4 used)"
+    # r12 fix R1 (/2 chain): the adopted G1 waiver of the prefix is one more counted event (as s1_locks is)
+    assert a["budget"]["used_before"] in (None, 0, 1, 2), "nominal capacity was abundant (at most 2 of 4 used)"
     assert not (sroot(tmp_path) / "batch_000_resolution.json").exists()
     assert not (tmp_path / "work/s1_x__a/batch_001.json").exists() and screen_calls(calls) == IDS[:6]
     assert rep["stop"]["kind"] == "timeout" and "refused" in rep["stop"]["detail"]
@@ -1121,18 +1445,19 @@ def test_PB_plan_validation_refuses_a_policy_module_only_drift(tmp_path, monkeyp
 
 
 def test_PB_the_stage_A_gate_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
-    """Stage A re-issued over the drifted module (so the GO's own module hash matches): only the plan pin sees it."""
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
-    t = _tables(legacy, halts)
+    """Stage A re-issued over the drifted module (so the GO's own module hash matches): only the plan pin sees it.
+    r12 fix R1: on the /2 chain - the stage A gate of retain-policy-halt (its preview and the write)."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    rp = tmp_path / "work" / "s1_x__0c" / "policy_halt_retention.json"
+    rp.unlink()                                              # the one stage A write is pending again
     write_stage(tmp_path, root, "A", timeout_policy_sha256=DRIFT)
     _drift(monkeypatch)
-    with pytest.raises(_refusal(), match=r"stage A.*pin"):
-        _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
-    with pytest.raises(_refusal(), match=r"stage A.*pin"):
-        _fn("waive_halt")(tmp_path / "work", "s1_x/b", go_ref=GO, operator_ref="op", _test_coord_root=coord(tmp_path),
-                          **t)
-    assert not (tmp_path / "work/s1_x__a/legacy_bridge.json").exists()
-    assert not (tmp_path / "work/s1_x__b/halt_waiver.json").exists()
+    kw = prefix_kw(tmp_path)
+    for fn in ("preview_policy_halt_retention", "retain_policy_halt"):
+        with pytest.raises(_refusal(), match=r"stage A.*pin"):
+            _fn(fn)(tmp_path / "work", TRIAL, go_ref=GO, _test_coord_root=coord(tmp_path),
+                    _test_policy_halts=kw["_test_policy_halts"], _test_adoption=kw["_test_adoption"])
+    assert not rp.exists()
 
 
 def test_PB_the_stage_B_gate_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
@@ -1169,9 +1494,9 @@ def test_PB_admission_refuses_a_policy_module_only_drift(tmp_path, monkeypatch):
 @pytest.mark.parametrize("lineage", ["bridge_and_waiver", "policy2_chain"])
 def test_PB_predecessor_chain_acceptance_refuses_a_policy_module_only_drift(tmp_path, monkeypatch, lineage):
     """The drift starts after both GO gates passed: only the pin check of the progression boundary sees it."""
-    if lineage == "bridge_and_waiver":
-        root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
-        cfg, kw = "s1_x/c", dict(required=req, **t)
+    if lineage == "bridge_and_waiver":                   # r12 fix R1: the adopted G1 prefix on the /2 chain
+        root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
+        cfg, kw = "s1_x/a", {}
     else:
         root, _ = toy(tmp_path, items=items(), completion=False, screens=("a", "b"))
         run(root, tmp_path, "s1_x/a", _test_exec_factory=tfactory([IDS[5]]))
@@ -1194,14 +1519,25 @@ def test_PB_predecessor_chain_acceptance_refuses_a_policy_module_only_drift(tmp_
 
 # --- review R3 / ruling c33b0e84/R1: stage records bind roots, scope, identities; write-once; wired in the driver
 def test_R3_create_go_stage_is_write_once_and_validation_never_rewrites(tmp_path):
+    # r12 fix R1 (/2 chain): stage A was created when the prefix was adopted (it binds the retention), so the
+    # creation of stage A is exercised in the bare toy (write-once), then on the /2 chain the creation of stage B
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    broot, _ = toy(bare, items=items(), completion=False, g2=False)
+    ba = _fn("create_go_stage")(coord(bare), stage_rec(bare, broot, "A"))
+    before_ba = Path(ba).read_bytes()
+    with pytest.raises(_refusal(), match=r"exists"):
+        _fn("create_go_stage")(coord(bare), stage_rec(bare, broot, "A", reviewer_decision_ref="another"))
+    assert Path(ba).read_bytes() == before_ba, "creation refuses an existing destination"
     root, _ = toy(tmp_path, items=items(), completion=False)
-    pa = _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "A"))
-    assert Path(pa) == coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_A.json"
+    pa = coord(tmp_path) / "s1_t15c_policy2_go" / GO / "stage_A.json"
     before_a = Path(pa).read_bytes()
     with pytest.raises(_refusal(), match=r"exists"):
         _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "A", reviewer_decision_ref="another"))
     assert Path(pa).read_bytes() == before_a, "creation refuses an existing destination"
     pb = _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "B"))
+    with pytest.raises(_refusal(), match=r"exists"):
+        _fn("create_go_stage")(coord(tmp_path), stage_rec(tmp_path, root, "B", reviewer_decision_ref="another"))
     before_b, m = Path(pb).read_bytes(), (Path(pa).stat().st_mtime_ns, Path(pb).stat().st_mtime_ns)
     rep = run(root, tmp_path, _test_exec_factory=factory())
     assert rep["stop"] is None and rep["go_stage"]["sha256"] == sha(pb) and rep["go_stage"]["stage_a_sha256"] == sha(pa)
@@ -1211,7 +1547,7 @@ def test_R3_create_go_stage_is_write_once_and_validation_never_rewrites(tmp_path
 
 @pytest.mark.parametrize("over", [{"schema": "x"}, {"stage": "C"}, {"go_ref": "../escape"}, {"go_ref": None}])
 def test_R3_create_go_stage_refuses_a_record_that_is_not_a_stage_record(tmp_path, over):
-    root, _ = toy(tmp_path, items=items(), completion=False)
+    root, _ = toy(tmp_path, items=items(), completion=False, g2=False)     # r12 fix R1: an empty coord root
     with pytest.raises(_refusal()):
         _fn("create_go_stage")(coord(tmp_path), dict(stage_rec(tmp_path, root, "A"), **over))
     assert not list((coord(tmp_path)).rglob("stage_*.json"))
@@ -1256,42 +1592,45 @@ def test_R3_stage_B_refuses_a_config_outside_its_allowlist(tmp_path):
 
 
 @pytest.mark.parametrize("over", [{"bounds": {"sampled_jobs": 1, "completions": 0}},
-                                  {"configs": {"bridge-legacy": [], "waive-halt": ["s1_x/b"]}},
-                                  {"configs": {"bridge-legacy": ["s1_x/a", "s1_x/c"], "waive-halt": ["s1_x/b"]}},
+                                  {"configs": {"retain-policy-halt": []}},
+                                  {"configs": {"retain-policy-halt": [TRIAL, "s1_x/a"]}},
                                   {"inventory_sha256": {}}, {"source_manifest_sha256": "0" * 64}])
 def test_R3_stage_A_refuses_any_write_outside_its_named_scope(tmp_path, monkeypatch, over):
-    root, legacy, halts = _retained_setup(tmp_path, monkeypatch)
-    t = _tables(legacy, halts)
+    """r12 fix R1: on the /2 chain - the stage A scope is the one named write (retain-policy-halt of the trial)."""
+    root, _ = toy(tmp_path, items=items(), completion=False)
+    rp = tmp_path / "work" / "s1_x__0c" / "policy_halt_retention.json"
+    rp.unlink()                                              # the one stage A write is pending again
     write_stage(tmp_path, root, "A", **over)
-    with pytest.raises(_refusal(), match=r"stage A"):
-        _fn("bridge_legacy")(tmp_path / "work", "s1_x/a", go_ref=GO, _test_coord_root=coord(tmp_path), **t)
-    with pytest.raises(_refusal(), match=r"stage A"):
-        _fn("waive_halt")(tmp_path / "work", "s1_x/b", go_ref=GO, operator_ref="op", _test_coord_root=coord(tmp_path),
-                          **t)
-    assert not (tmp_path / "work/s1_x__a/legacy_bridge.json").exists()
-    assert not (tmp_path / "work/s1_x__b/halt_waiver.json").exists()
+    kw = prefix_kw(tmp_path)
+    for fn in ("preview_policy_halt_retention", "retain_policy_halt"):
+        with pytest.raises(_refusal(), match=r"stage A"):
+            _fn(fn)(tmp_path / "work", TRIAL, go_ref=GO, _test_coord_root=coord(tmp_path),
+                    _test_policy_halts=kw["_test_policy_halts"], _test_adoption=kw["_test_adoption"])
+    assert not rp.exists()
 
 
 @pytest.mark.parametrize("which", ["bridge_sha256", "waiver_sha256"])
 def test_R3_stage_B_binds_the_bridge_and_waiver_bytes(tmp_path, monkeypatch, which):
-    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
-    pa = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO / "s1_x__a.json"
-    pb = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO / "s1_x__b.json"
-    cid = "s1_x/a" if which == "bridge_sha256" else "s1_x/b"
-    write_stage(tmp_path, root, "B", acceptances={"s1_x/a": sha(pa), "s1_x/b": sha(pb)}, **{which: {cid: "0" * 64}})
+    # r12 fix R1: on the /2 chain - the adopted G1 bridge / waiver bytes
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
+    cid = LEG if which == "bridge_sha256" else HALT
+    write_stage(tmp_path, root, "B", **{which: {cid: "0" * 64}})
     calls = []
     with pytest.raises(cr_coord.CoordError, match=r"stage B"):
-        run(root, tmp_path, "s1_x/c", required=req, _test_exec_factory=factory(calls=calls), **t)
+        run(root, tmp_path, "s1_x/a", _test_exec_factory=factory(calls=calls))
     assert calls == []
 
 
 def test_R3_the_session_validates_stage_A_and_stage_B_through_the_module(tmp_path, monkeypatch):
+    """r12 fix R1: on the /2 chain the module predicate is tp.go_stage2_problems; the session gate runs twice (at
+    the gate and again before admission), each time validating stage A then stage B."""
     root, _ = toy(tmp_path, items=items(), completion=False)
     seen = []
-    real = _tp().go_stage_problems
-    monkeypatch.setattr(_tp(), "go_stage_problems", lambda rec, **k: seen.append(k["stage"]) or real(rec, **k))
+    real = _tp().go_stage2_problems
+    monkeypatch.setattr(_tp(), "go_stage2_problems", lambda rec, **k: seen.append(k["stage"]) or real(rec, **k))
+    monkeypatch.setattr(_tp(), "go_stage_problems", lambda *a, **k: seen.append("v1") or [])
     assert run(root, tmp_path, _test_exec_factory=factory())["stop"] is None
-    assert sorted(seen) == ["A", "B"], seen
+    assert seen == ["A", "B", "A", "B"], seen
 
 
 # --- ruling c33b0e84/R3: the read-only continuation time check (645 + 405 = 1050 s) and its durable refusal
@@ -1317,8 +1656,9 @@ def test_TR3_the_continuation_time_check_boundaries(tmp_path, left, continues):
     assert st["labels"][IDS[5]] == "timeout" and st["stop_reason"] == f"timeout: {IDS[5]}", "the raw timeout is kept"
     assert disk["screening"]["state_sha256"] == sha(s / "batch_000_state.json"), "state bytes preserved"
     led = _fn("ledger_from_disk")(tmp_path / "work", exclude=None)
-    assert led["uncertain"] is None and led["events"] == [["s1_x/a", "000", IDS[5], att(IDS[5])]], \
-        "the keyed raw unadjudicated timeout counts once"
+    # r12 fix R1 (/2 chain): the adopted G1 waiver of the prefix counts its one event too (as s1_locks does)
+    assert led["uncertain"] is None and led["events"] == prefix_events(tmp_path) + [
+        ["s1_x/a", "000", IDS[5], att(IDS[5])]], "the keyed raw unadjudicated timeout counts once"
 
 
 def _rem(sroot_, clock):
@@ -1366,7 +1706,8 @@ def test_TR3_a_crash_before_the_refusal_is_published_halts_the_next_config(tmp_p
     monkeypatch.setattr(_drv(), "_finish", real)
     assert not (tmp_path / "work/s1_x__a/report_session-000.json").exists()
     _acceptance_dir = coord(tmp_path) / "s1_t15c_policy2_acceptance" / GO
-    assert not _acceptance_dir.exists()
+    # r12 fix R1 (/2 chain): it holds only the adopted prefix's acceptances, none of s1_x/a
+    assert sorted(q.name for q in _acceptance_dir.iterdir()) == [f"{c.replace('/', '__')}.json" for c in PREFIX_CFGS]
     with pytest.raises(cr_coord.CoordError, match=r"s1_x/a"):
         run(root, tmp_path, "s1_x/b", _test_exec_factory=factory())
 
@@ -1436,10 +1777,13 @@ def test_R4_1_connected_an_earlier_import_invalid_item_must_verify_end_to_end(tm
 def test_R3_stage_B_refuses_a_session_of_a_bridged_or_waived_config(tmp_path, monkeypatch):
     """The allowlist itself is the plan's (configs after the bridged / waived prefix), so only the per-session
     config check sees a stage B session of config 1 or 2 (here s1_x/a, s1_x/b) - refused before any work."""
-    root, t, bp, wp, req, accept = _progression(tmp_path, monkeypatch)
-    for cfg in ("s1_x/a", "s1_x/b"):
+    # r12 fix R1: on the /2 chain - the adopted G1 bridged / waived configs (s1_x/0a, s1_x/0b)
+    root, _ = toy(tmp_path, items=items(), completion=False, screens=("a",))
+    for cfg in (LEG, HALT):
+        calls = []
         with pytest.raises(cr_coord.CoordError, match=r"stage B.*session of"):
-            run(root, tmp_path, cfg, required=req, _test_exec_factory=factory(), **t)
+            run(root, tmp_path, cfg, _test_exec_factory=factory(calls=calls))
+        assert calls == []
 
 
 # ---- fix round 3, coordinator addition: the P2 admission fence's clock (same weakness as _remaining) --------------
@@ -1706,6 +2050,11 @@ def test_R5_the_adjudication_names_exactly_the_captured_evidence(tmp_path):
     want = {s / "batch_000_state.json", root / "research/s1/s1_evidence/a3/t15c_prep_hashes.txt",
             tmp_path / "plan.json", s / "session.json"} | {jd / n for n in ("guard.json", "classification.json", "policy_result.json",
                                                          "cr_exec_run.json", "session.sqlite")}
+    # r12 fix R1 (/2 chain): the ledger also reads the adopted prefix's persisted sources (G1's batch states and the
+    # waiver), each captured once
+    want |= {tmp_path / "work" / r for r in ("s1_x__0a/session-000/batch_000_state.json", "s1_x__0b/halt_waiver.json",
+                                              "s1_x__0b/session-000/batch_000_state.json",
+                                              "s1_x__0c/session-000/batch_000_state.json")}
     assert {p.resolve() for p in want} == set(cap), sorted(str(p) for p in cap)
     for p, h in cap.items():
         assert sha(p) == h, p
@@ -2368,7 +2717,7 @@ def test_R11_F4_an_accounting_failure_is_a_recorded_stop_never_a_clean_session(t
 
 
 def test_R11_F4_an_accounting_failure_after_another_stop_keeps_the_first_stop(tmp_path, monkeypatch):
-    root, _ = toy(tmp_path, items=items(), completion=False)
+    root, _ = toy(tmp_path, items=items(), completion=False, g2=False)       # r12 fix R1: no GO, no G2 prefix
     monkeypatch.setattr(_tp(), "accounting", lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
     rep = run(root, tmp_path, go=None, _test_exec_factory=tfactory([IDS[5]]))
     assert rep["stop"]["kind"] == "timeout" and rep["stop"]["accounting_error"] == "ValueError: x", rep["stop"]

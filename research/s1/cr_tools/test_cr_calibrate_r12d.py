@@ -81,6 +81,7 @@ def _g1_mode(m):
     m.setattr(d, "P3_PLAN_SCHEMA", d.P2_PLAN_SCHEMA)
     m.setattr(d, "P3_PLAN_VERSION", d.P2_PLAN_VERSION)
     m.setattr(d, "_successor_pin_problems", lambda plan, plan_path: [])     # G1's plan had no predecessor_plan
+    m.setattr(d, "_check_stage", p3.g1_check_stage)      # r12 fix R1: G1 ran under /1 GOs (frozen G1 gate, simulated)
 
 
 def _attempt(job):
@@ -119,6 +120,7 @@ def g1_world(tmp_path, monkeypatch, *, halt_at=18) -> World:
 
     def toy4(tp_, **kw):
         kw["screens"] = ("a", "b", "c", "d")
+        kw["g2"] = False                                 # r12 fix R1: the bare toy (G1 built below)
         root, its = real_toy(tp_, **kw)
         # the G1 plan is the toy's v2p2 plan (G1 ran with it); the successor v2p3 is kept for G2
         shutil.copyfile(tp_ / "plan.json", tp_ / "plan_g2.json")
@@ -939,13 +941,14 @@ def test_R2_a_retention_record_in_an_adopted_root_refuses(tmp_path, monkeypatch)
 
 
 def test_R3_a_v1_stage_B_listing_a_retained_halt_is_refused_at_the_gate(tmp_path):
-    """Even a /1 (non-adopting) stage B may never list a retained policy-halt config (no new run of it anywhere)."""
+    """Even a /1 (non-adopting) stage B may never list a retained policy-halt config (no new run of it anywhere).
+    r12 fix R1: a /1 stage B authorizes no session at all - with or without a listed retained halt it is refused at
+    the schema boundary, before any work (formerly the same /1 record without the policy-halt table ran)."""
     _fn("retain_policy_halt")
-    root, _ = p3.toy(tmp_path, items=p3.items(), completion=False, screens=("a", "b"))
+    root, _ = p3.toy(tmp_path, items=p3.items(), completion=False, screens=("a", "b"), g2=False)
     p3.write_stage(tmp_path, root, "B", required=())
-    calls = []
-    with pytest.raises(_refusal(), match=r"retained policy halt"):
-        p3.run(root, tmp_path, "s1_x/a", required=(), _test_exec_factory=factory(calls=calls),
-               _test_policy_halts={"s1_x/b": {}})
-    assert calls == [] and not (tmp_path / "work" / "s1_x__a").exists()
-    assert p3.run(root, tmp_path, "s1_x/a", required=(), _test_exec_factory=factory())["stop"] is None
+    for kw in ({"_test_policy_halts": {"s1_x/b": {}}}, {}):
+        calls = []
+        with pytest.raises(_refusal(), match=r"is not s1-t15c-go-stage/2"):
+            p3.run(root, tmp_path, "s1_x/a", required=(), _test_exec_factory=factory(calls=calls), **kw)
+        assert calls == [] and not (tmp_path / "work" / "s1_x__a").exists()

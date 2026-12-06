@@ -799,7 +799,9 @@ def test_crb_admission_an_unreadable_plan_is_a_problem_never_a_raise(tmp_path):
     assert len(out) == 1 and out[0].startswith("the plan pins cannot be re-checked: FileNotFoundError"), out
 
 
-# ============================================================================================== _check_stage (/1)
+# ============================================================================================== _check_stage
+# r12 fix R1: _check_stage refuses every record that is not s1-t15c-go-stage/2 (the /1 current-authorization path
+# is gone); the former /1-path unit tests below are migrated to the /2 path or to that refusal.
 def _stage_fakes(monkeypatch, recs: dict):
     d = _d()
     monkeypatch.setattr(d, "cr_coord", cr_coord)
@@ -809,12 +811,16 @@ def _stage_fakes(monkeypatch, recs: dict):
     monkeypatch.setattr(d, "plan_pin_problems", lambda doc, plan: [])
     monkeypatch.setattr(d, "_stage_current", lambda *a, **k: {})
     monkeypatch.setattr(tp, "go_stage_problems", lambda *a, **k: [])
+    monkeypatch.setattr(d, "_adoption_facts", lambda *a, **k: {})
+    monkeypatch.setattr(d, "_stage2_current", lambda *a, **k: {})
+    monkeypatch.setattr(tp, "go_stage2_problems", lambda *a, **k: [])
 
 
 def _cs(tmp_path, stage, *, tables=None, go_ref=GO):
     return _d()._check_stage(tmp_path / "coord", go_ref, stage, "x", tmp_path / "plan.json", (),
                              work_root=tmp_path / "w", src_root=tmp_path / "s",
-                             tables=tables or {"policy_halts": {}, "legacy": {}, "halts": {}}, config="c")
+                             tables=tables or {"policy_halts": {}, "legacy": {}, "halts": {}, "adoption": {}},
+                             config="c")
 
 
 def test_crb_check_stage_a_non_str_go_ref_is_refused(tmp_path):
@@ -825,7 +831,7 @@ def test_crb_check_stage_a_non_str_go_ref_is_refused(tmp_path):
 def test_crb_check_stage_an_unreadable_plan_is_refused(tmp_path, monkeypatch):
     d = _d()
     monkeypatch.setattr(d, "cr_coord", cr_coord)
-    monkeypatch.setattr(d, "_read_stage", lambda *a: (Path("stage_A.json"), "sha-A", {"schema": tp.GO_SCHEMA}))
+    monkeypatch.setattr(d, "_read_stage", lambda *a: (Path("stage_A.json"), "sha-A", {"schema": tp.GO_SCHEMA_V2}))
     with pytest.raises(_refusal(), match="is unreadable"):
         _cs(tmp_path, "A")
 
@@ -836,37 +842,70 @@ def test_crb_check_stage_a_plan_that_is_not_strict_json_is_refused_not_raised(tm
     attribute-form handler; the hand replay survived every behaviour test)."""
     d = _d()
     monkeypatch.setattr(d, "cr_coord", cr_coord)
-    monkeypatch.setattr(d, "_read_stage", lambda *a: (Path("stage_A.json"), "sha-A", {"schema": tp.GO_SCHEMA}))
+    monkeypatch.setattr(d, "_read_stage", lambda *a: (Path("stage_A.json"), "sha-A", {"schema": tp.GO_SCHEMA_V2}))
     (tmp_path / "plan.json").write_text('{"schema": "x", "schema": "y"}', encoding="utf-8")
     with pytest.raises(_refusal(), match="is unreadable"):
         _cs(tmp_path, "A")
 
 
-def test_crb_check_stage_a_stage_A_gate_reads_no_stage_A_binding(tmp_path, monkeypatch):
-    _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA}})
-    assert _cs(tmp_path, "A") == {"go_ref": GO, "stage": "A", "record": "stage_A.json", "sha256": "sha-A"}
+def _never(*a, **k):
+    raise AssertionError("a /1 (non-/2) record reached a validator: it must be refused at the schema boundary")
 
 
-def test_crb_check_stage_only_the_exact_v2_schema_is_a_successor_go(tmp_path, monkeypatch):
-    _stage_fakes(monkeypatch, {"A": {"schema": "s1-t15c-go-stage/3"}})
+@pytest.mark.parametrize("stage", ["A", "B"])
+def test_crb_check_stage_a_v1_record_is_refused_before_any_validator(tmp_path, monkeypatch, stage):
+    """r12 fix R1 (was test_crb_check_stage_a_stage_A_gate_reads_no_stage_A_binding, the /1 stage A output shape): a
+    /1 record that every validator would pass is refused, and no /1 or /2 validator is consulted."""
+    _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA}, "B": {"schema": tp.GO_SCHEMA}})
+    for name in ("_stage_current", "_check_stage2", "plan_pin_problems"):
+        monkeypatch.setattr(_d(), name, _never)
+    monkeypatch.setattr(tp, "go_stage_problems", _never)
+    with pytest.raises(_refusal(), match=r"schema 's1-t15c-go-stage/1' is not s1-t15c-go-stage/2"):
+        _cs(tmp_path, stage)
 
-    def never(*a, **k):
-        raise AssertionError("routed to the successor (/2) gate")
-    monkeypatch.setattr(_d(), "_check_stage2", never)
-    assert _cs(tmp_path, "A")["stage"] == "A"
+
+@pytest.mark.parametrize("schema", ["s1-t15c-go-stage/3", None, "s1-t15c-go-stage/2 ", 2])
+def test_crb_check_stage_only_the_exact_v2_schema_is_a_successor_go(tmp_path, monkeypatch, schema):
+    """r12 fix R1: anything but the exact /2 schema is refused (formerly: routed to the /1 gate, never to /2)."""
+    _stage_fakes(monkeypatch, {"A": {"schema": schema}})
+    monkeypatch.setattr(_d(), "_check_stage2", _never)
+    with pytest.raises(_refusal(), match=r"is not s1-t15c-go-stage/2"):
+        _cs(tmp_path, "A")
 
 
-def test_crb_check_stage_names_exactly_the_listed_retained_policy_halts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rec", [["s1-t15c-go-stage/2"], "s1-t15c-go-stage/2", None, 2])
+def test_crb_check_stage_a_record_that_is_not_an_object_is_refused_not_raised(tmp_path, monkeypatch, rec):
+    """r12 fix R1: a strict-JSON stage file whose top level is not an object has no schema: refused, never a raise."""
+    _stage_fakes(monkeypatch, {"A": rec})
+    monkeypatch.setattr(_d(), "_check_stage2", _never)
+    with pytest.raises(_refusal(), match=r"schema None is not s1-t15c-go-stage/2"):
+        _cs(tmp_path, "A")
+
+
+def test_crb_check_stage_a_v2_record_reaches_the_successor_gate(tmp_path, monkeypatch):
+    """The positive side of the boundary: the exact /2 schema is handed to _check_stage2 with the read bytes."""
+    _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA_V2}})
+    seen = []
+    monkeypatch.setattr(_d(), "_check_stage2", lambda *a, **k: seen.append(a) or {"ok": True})
+    assert _cs(tmp_path, "A") == {"ok": True}
+    assert seen and seen[0][6:9] == (Path("stage_A.json"), "sha-A", {"schema": tp.GO_SCHEMA_V2})
+
+
+def test_crb_check_stage_a_v1_record_listing_a_retained_policy_halt_is_refused(tmp_path, monkeypatch):
+    """r12 fix R1 (was test_crb_check_stage_names_exactly_the_listed_retained_policy_halts, a /1-path check that no
+    longer exists): the /1 record is refused at the schema boundary; under /2 a stage B listing a retained config is
+    refused by tp.go_stage2_problems (r12d test_R3_a_stage_B_cannot_admit_the_trial)."""
     _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA, "configs": ["s1_x/c", "s1_x/d"]}})
     tables = {"policy_halts": {"s1_x/c": {}, "s1_x/z": {}}, "legacy": {}, "halts": {}}
-    with pytest.raises(_refusal()) as e:
+    with pytest.raises(_refusal(), match=r"is not s1-t15c-go-stage/2"):
         _cs(tmp_path, "A", tables=tables)
-    assert "stage B lists a retained policy halt ['s1_x/c']\"]" in str(e.value), str(e.value)
 
 
 def test_crb_check_stage_b_acceptance_bytes_must_be_exactly_the_bound_hash(tmp_path, monkeypatch):
-    _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA},
-                               "B": {"schema": tp.GO_SCHEMA, "acceptance_sha256": {"s1_x/a": "f" * 64}}})
+    """r12 fix R1: migrated from the /1 path to the /2 path (_check_stage2's acceptance-bytes check)."""
+    _stage_fakes(monkeypatch, {"A": {"schema": tp.GO_SCHEMA_V2},
+                               "B": {"schema": tp.GO_SCHEMA_V2, "acceptance_sha256": {"s1_x/a": "f" * 64},
+                                     "adoption": {}}})
     ap = tmp_path / "coord" / _d().ACCEPT_DIR / GO / "s1_x__a.json"
     ap.parent.mkdir(parents=True)
     ap.write_text("{}", encoding="utf-8")
