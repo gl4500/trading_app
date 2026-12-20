@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import tempfile
-from typing import Iterator, Protocol
+from typing import Callable, Iterator, Optional, Protocol
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -27,7 +27,7 @@ class ObjectStore(Protocol):
     def put_if_absent(self, key: str, src_path: str) -> bool: ...
     def get(self, key: str, dest_path: str) -> None: ...
     def list_keys(self, prefix: str) -> Iterator[str]: ...
-    def total_bytes(self, prefix: str) -> int: ...
+    def total_bytes(self, prefix: str, check: Optional[Callable[[], None]] = None) -> int: ...
 
 
 class LocalDirStore:
@@ -73,8 +73,17 @@ class LocalDirStore:
                 if rel.startswith(prefix):
                     yield rel
 
-    def total_bytes(self, prefix: str) -> int:
-        return sum(os.path.getsize(self._path(k)) for k in self.list_keys(prefix))
+    def total_bytes(self, prefix: str, check: Optional[Callable[[], None]] = None) -> int:
+        total = 0
+        for k in self.list_keys(prefix):
+            if check is not None:
+                check()
+            total += os.path.getsize(self._path(k))
+        return total
+
+
+CONNECT_TIMEOUT_S = 30  # X-33: every R2 call is bounded; no call can hold the lock indefinitely
+READ_TIMEOUT_S = 120
 
 
 class R2Store:
@@ -91,7 +100,8 @@ class R2Store:
             aws_access_key_id=access_key_id,
             aws_secret_access_key=secret_access_key,
             region_name="auto",
-            config=Config(retries={"max_attempts": 3, "mode": "standard"}),
+            config=Config(retries={"max_attempts": 3, "mode": "standard"},
+                          connect_timeout=CONNECT_TIMEOUT_S, read_timeout=READ_TIMEOUT_S),
         )
 
     def __repr__(self) -> str:
@@ -125,9 +135,11 @@ class R2Store:
         with open(dest_path, "wb") as out:
             shutil.copyfileobj(resp["Body"], out)
 
-    def _pages(self, prefix: str) -> Iterator[dict]:
+    def _pages(self, prefix: str, check: Optional[Callable[[], None]] = None) -> Iterator[dict]:
         kwargs = {"Bucket": self.bucket, "Prefix": prefix}
         while True:
+            if check is not None:  # X-33: deadline checked per listing page
+                check()
             page = self.client.list_objects_v2(**kwargs)
             for item in page.get("Contents", []):
                 yield item
@@ -139,5 +151,8 @@ class R2Store:
         for item in self._pages(prefix):
             yield item["Key"]
 
-    def total_bytes(self, prefix: str) -> int:
-        return sum(int(item.get("Size", 0)) for item in self._pages(prefix))
+    def total_bytes(self, prefix: str, check: Optional[Callable[[], None]] = None) -> int:
+        total = 0
+        for item in self._pages(prefix, check=check):
+            total += int(item.get("Size", 0))
+        return total

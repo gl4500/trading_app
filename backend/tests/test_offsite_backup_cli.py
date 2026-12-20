@@ -50,8 +50,10 @@ class CliTests(unittest.TestCase):
 
     def run_cli(self, *argv, lock=None):
         out, err = io.StringIO(), io.StringIO()
+        # fresh runtime strings, as real sys.argv values are (never the interned literals)
+        args = ["".join(list(a)) for a in ("--backend-dir", self.backend, *argv)]
         with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(["--backend-dir", self.backend, *argv], lock=lock or FakeLock())
+            code = cli.main(args, lock=lock or FakeLock())
         return code, out.getvalue(), err.getvalue()
 
     def status(self):
@@ -137,11 +139,221 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["label"], "inspection-only")
         self.assertNotIn("last_drill_label", self.status())
 
+    def test_three_consecutive_backups_with_real_status_files(self) -> None:
+        """X-28: the tool's own status/skip/lock files never block the next run."""
+        gens = []
+        for _ in range(3):
+            code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+            self.assertEqual(code, 0, err)
+            gens.append(self.status()["last_success_generation"])
+        self.assertEqual(len(set(gens)), 3)
+        self.assertTrue(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
+
+    def test_failed_first_then_corrected_then_success_preserves_status(self) -> None:
+        bad = os.path.join(self.backend, "data", "unknown.bin")
+        with open(bad, "wb") as f:
+            f.write(b"x")
+        code, _, _ = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 2)
+        self.assertNotIn("last_success_generation", self.status())
+        os.remove(bad)
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 0, err)
+        first = self.status()["last_success_generation"]
+        with open(bad, "wb") as f:
+            f.write(b"x")
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 2)
+        self.assertEqual(self.status()["last_success_generation"], first)
+        os.remove(bad)
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        self.assertNotEqual(self.status()["last_success_generation"], first)
+
+    def test_unrelated_unknown_top_level_json_still_refuses(self) -> None:
+        self.run_cli("backup", "--store", f"local:{self.store}")
+        with open(os.path.join(self.backend, "offsite_backup_status.json.bak"), "w") as f:
+            f.write("{}")
+        with open(os.path.join(self.backend, "surprise.json"), "w") as f:
+            f.write("{}")
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 2)
+        self.assertIn("surprise.json", err)
+
+    def test_refused_drill_exit2_records_failed_drill(self) -> None:
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        st = self.status()
+        code, _, err = self.run_cli("drill", "--store", f"local:{self.store}", "--generation",
+                                    st["last_success_generation"], "--target", os.path.join(self.tmp.name, "t"),
+                                    "--expect-digest", "0" * 64, "--expect-sha", SRC.git_sha)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(err)["result"], "refused")
+        st2 = self.status()
+        self.assertEqual((st2["last_drill_label"], st2["last_drill_generation"]),
+                         ("failed", st["last_success_generation"]))
+        self.assertEqual(st2["last_success_generation"], st["last_success_generation"])
+
+    def test_lock_unavailable_exit1_without_traceback(self) -> None:
+        from offsite_backup.lock import LockUnavailable
+
+        class BrokenLock(FakeLock):
+            def acquire(self):
+                raise LockUnavailable("no mutex")
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", lock=BrokenLock())
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(err), {"result": "lock_unavailable", "error": "no mutex"})
+        self.assertFalse(os.path.exists(os.path.join(self.store)) and os.listdir(self.store))
+
+    def test_budget_warning_threshold_is_8_gib_exclusive(self) -> None:
+        from offsite_backup.store import LocalDirStore
+        for total, warn in ((8 * 1024 ** 3, False), (8 * 1024 ** 3 + 1, True)):
+            with mock.patch.object(LocalDirStore, "total_bytes", lambda self_, prefix, check=None, t=total: t):
+                self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+            st = self.status()
+            self.assertEqual((st["bucket_bytes"], st["budget_warning"]), (total, warn))
+
+    def test_default_run_timeout_is_one_hour(self) -> None:
+        self.assertEqual(cli.RUN_TIMEOUT_SECONDS, 3600)
+
+    def owner(self):
+        with open(os.path.join(self.backend, ".offsite_backup.lock")) as f:
+            return json.load(f)
+
+    def test_owner_file_records_abandoned_previous_owner(self) -> None:
+        from offsite_backup.lock import ABANDONED
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}", lock=FakeLock(ABANDONED))[0], 0)
+        self.assertIs(self.owner()["previous_owner_abandoned"], True)
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}", lock=FakeLock(ACQUIRED))[0], 0)
+        self.assertIs(self.owner()["previous_owner_abandoned"], False)
+
+    def test_deadline_is_exclusive_at_exactly_the_limit(self) -> None:
+        with mock.patch.object(cli.time, "monotonic", return_value=100.0):
+            code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", "--timeout-seconds", "0")
+        self.assertEqual(code, 0, err)  # elapsed 0 is not past a 0 s limit
+
+    def test_normal_backup_never_sleeps(self) -> None:
+        with mock.patch.object(cli.time, "sleep") as slept:
+            self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        slept.assert_not_called()
+
+    def test_completed_failed_drill_exits_2(self) -> None:
+        dirty = SourceIdentity(SRC.git_sha, True, SRC.requirements_sha256, SRC.python_version)
+        with mock.patch.object(cli, "source_identity", return_value=dirty):
+            self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        st = self.status()
+        code, out, _ = self.run_cli("drill", "--store", f"local:{self.store}", "--generation",
+                                    st["last_success_generation"], "--target", os.path.join(self.tmp.name, "t"),
+                                    "--expect-digest", st["last_success_digest"], "--expect-sha", SRC.git_sha)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["label"], "failed")
+        self.assertEqual(self.status()["last_drill_label"], "failed")
+
+    def test_refused_inspect_does_not_touch_drill_status(self) -> None:
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        target = os.path.join(self.tmp.name, "busy")
+        os.makedirs(target)
+        with open(os.path.join(target, "keep.txt"), "w") as f:
+            f.write("x")
+        code, _, err = self.run_cli("inspect", "--store", f"local:{self.store}", "--generation",
+                                    self.status()["last_success_generation"], "--target", target)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(json.loads(err)["result"], "refused")
+        self.assertNotIn("last_drill_label", self.status())
+
+    def test_required_restore_arguments(self) -> None:
+        base = ["--store", f"local:{self.store}", "--target", os.path.join(self.tmp.name, "t")]
+        t = ["--target", os.path.join(self.tmp.name, "t")]
+        for argv in ([], ["backup"], ["inspect", "--generation", "g", *t], ["drill", "--generation", "g", *t,
+                     "--expect-digest", "d", "--expect-sha", "a"],
+                     ["inspect", *base], ["inspect", "--store", f"local:{self.store}", "--generation", "g"],
+                     ["drill", *base, "--generation", "g", "--expect-sha", "a"],
+                     ["drill", *base, "--generation", "g", "--expect-digest", "d"]):
+            with self.assertRaises(SystemExit, msg=argv) as cm, redirect_stderr(io.StringIO()):
+                cli.main(["--backend-dir", self.backend, *argv], lock=FakeLock())
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_status_works_while_a_backup_holds_the_lock(self) -> None:
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        busy = FakeLock(BUSY)
+        code, out, _ = self.run_cli("status", lock=busy)
+        self.assertEqual(code, 0)
+        self.assertIn("last_success_generation", json.loads(out))
+
+    def test_small_bucket_never_warns(self) -> None:
+        from offsite_backup.store import LocalDirStore
+        with mock.patch.object(LocalDirStore, "total_bytes", lambda self_, prefix, check=None: 1000):
+            self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        self.assertIs(self.status()["budget_warning"], False)
+
+    def test_hold_lock_with_local_store_holds(self) -> None:
+        with mock.patch.object(cli.time, "sleep") as slept:
+            code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", "--hold-lock-seconds", "2")
+        self.assertEqual(code, 0, err)
+        slept.assert_called_once_with(2)
+
+    def test_r2_spec_reports_missing_keys_by_name_only(self) -> None:
+        empty_repo = os.path.join(self.tmp.name, "norepo")  # no .env here; the real .env is never read
+        os.makedirs(empty_repo)
+        with self.assertRaises(KeyError) as cm:
+            cli.make_store("".join(["r", "2"]), empty_repo)  # a runtime string, like argv: not the interned literal
+        self.assertIn("R2_ENDPOINT", str(cm.exception))
+        for bad in ("s3", "C:/backups", "R2", "local"):  # sorts after and before "r2"; a missing "local:" prefix
+            with self.assertRaisesRegex(ValueError, "local:<dir> or r2", msg=bad):
+                cli.make_store(bad, empty_repo)
+
+    def test_unexpected_backup_error_exit1_records_type_only(self) -> None:
+        with mock.patch.object(cli, "run_backup", side_effect=RuntimeError("boom secret-ish detail")):
+            code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(err), {"result": "failed", "error": "RuntimeError"})
+        self.assertEqual(self.status()["last_attempt_result"], "failed")
+
+    def test_restore_os_error_exit1_json(self) -> None:
+        code, _, err = self.run_cli("inspect", "--store", f"local:{self.store}", "--generation", "missing",
+                                    "--target", os.path.join(self.tmp.name, "t"))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(err)["result"], "failed")
+
     def test_stale_flag(self) -> None:
         now = datetime(2026, 12, 21, tzinfo=timezone.utc)
         self.assertTrue(is_stale({}, now))
         self.assertTrue(is_stale({"last_success_utc": "2026-12-19T00:00:00Z"}, now))
         self.assertFalse(is_stale({"last_success_utc": "2026-12-20T12:00:00Z"}, now))
+
+
+class StatusRound3GapTests(unittest.TestCase):
+    """X-34 round 3 survivors in status.py."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "s.json")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_thresholds_pinned(self) -> None:
+        from offsite_backup import status
+        self.assertEqual((status.STALE_AFTER, status.HUNG_AFTER), (timedelta(hours=26), timedelta(hours=2)))
+
+    def test_stale_exclusive_at_26_hours(self) -> None:
+        t = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+        st = {"last_success_utc": "2026-12-20T00:00:00Z"}
+        self.assertFalse(is_stale(st, t + timedelta(hours=26)))
+        self.assertTrue(is_stale(st, t + timedelta(hours=26, seconds=1)))
+
+    def test_hung_exclusive_at_2_hours(self) -> None:
+        t = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+        log = os.path.join(self.tmp.name, "skips.log")
+        self.assertFalse(append_skip(log, "skipped-overlap", "2026-12-20T00:00:00Z", t + timedelta(hours=2))
+                         ["hung_owner_suspected"])
+        self.assertTrue(append_skip(log, "skipped-overlap", "2026-12-20T00:00:00Z", t + timedelta(hours=2, seconds=1))
+                        ["hung_owner_suspected"])
+
+    def test_explicit_none_never_clears_preserved_records(self) -> None:
+        write_status(self.path, {"last_success_generation": "g1", "last_drill_label": "recovery-point"})
+        merged = write_status(self.path, {"last_success_generation": None, "last_drill_label": None,
+                                          "last_attempt_result": "failed"})
+        self.assertEqual((merged["last_success_generation"], merged["last_drill_label"]), ("g1", "recovery-point"))
+        with open(self.path) as f:
+            self.assertEqual(json.load(f)["last_success_generation"], "g1")
 
 
 if __name__ == "__main__":

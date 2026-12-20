@@ -12,7 +12,6 @@ import ctypes
 from typing import Any, Optional
 
 MUTEX_NAME = "Global\\trading_app_offsite_backup"
-ERROR_ALREADY_EXISTS = 183
 WAIT_OBJECT_0 = 0x0
 WAIT_ABANDONED = 0x80
 WAIT_TIMEOUT = 0x102
@@ -27,6 +26,8 @@ class LockUnavailable(Exception):
 
 
 def _kernel32() -> Any:
+    if not hasattr(ctypes, "WinDLL"):
+        raise LockUnavailable("Windows kernel mutex API not available on this platform")
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateMutexW.restype = ctypes.c_void_p
     k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
@@ -39,14 +40,18 @@ def _kernel32() -> Any:
 
 class NamedMutexLock:
     def __init__(self, name: str = MUTEX_NAME, kernel32: Optional[Any] = None,
-                 get_last_error=ctypes.get_last_error) -> None:
+                 get_last_error: Optional[Any] = None) -> None:
+        # Windows-only APIs are resolved lazily (X-29) so the module imports anywhere; real use
+        # off Windows raises LockUnavailable at acquire() - fail closed, never a substitute lock.
         self.name = name
-        self._k = kernel32 if kernel32 is not None else _kernel32()
-        self._last_error = get_last_error
+        self._k = kernel32
+        self._last_error = get_last_error or getattr(ctypes, "get_last_error", lambda: -1)
         self._handle: Optional[int] = None
         self._owned = False
 
     def acquire(self) -> str:
+        if self._k is None:
+            self._k = _kernel32()
         handle = self._k.CreateMutexW(None, 0, self.name)
         if not handle:
             raise LockUnavailable(f"CreateMutexW failed (error {self._last_error()})")

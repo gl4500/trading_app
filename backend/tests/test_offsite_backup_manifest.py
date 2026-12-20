@@ -135,5 +135,18 @@ class ManifestMutationGuidedTests(unittest.TestCase):
         self.assertEqual(self.bad(lambda m: m["artifacts"]["learning.json"].__setitem__("size", 0)), [])
 
 
+class ManifestRound3GapTests(unittest.TestCase):
+    def test_non_string_paths_rejected(self) -> None:
+        from offsite_backup.manifest import _path_syntax_ok
+        for bad in (5, None, b"data/x", ["a"]):
+            self.assertFalse(_path_syntax_ok(bad), repr(bad))
+
+    def test_source_identity_is_immutable(self) -> None:
+        import dataclasses
+        src = SourceIdentity("a" * 40, False, "b" * 64, "3.12.12")
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            src.dirty = True
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from typing import Dict, List, Optional
 
 from .capture import sha256_file, validate_member
 from .db_snapshot import db_facts, facts_to_dict
-from .labels import UNAVAILABLE, business_diagnostics, compute_label, to_discrepancies
+from .labels import baseline_problems, UNAVAILABLE, business_diagnostics, compute_label, to_discrepancies
 from .manifest import manifest_digest, validate_manifest
 from .publish import manifest_key
 from .store import ObjectStore, object_key
@@ -46,7 +46,7 @@ def validate_member_path(rel: str, root: str) -> Optional[str]:
     """Return a problem string, or None if ``rel`` is safe to write under ``root``."""
     if not isinstance(rel, str) or not rel or "\0" in rel or "\\" in rel or ":" in rel:
         return f"unsafe path {rel!r}"
-    if rel.startswith("/") or rel.startswith("//"):
+    if rel.startswith("/"):  # also covers "//" UNC-style roots
         return f"absolute path {rel!r}"
     parts = rel.split("/")
     for part in parts:
@@ -108,6 +108,26 @@ def _prechecks(manifest: dict, generation_id: str, target_dir: str, expected_dig
             raise RestoreRefused("target must be absent or an empty, non-link directory")
 
 
+def _load_baseline(path: Optional[str], expected_sha256: Optional[str]):
+    """X-32: a baseline is used only if its digest equals the operator-approved digest and it is valid."""
+    if not path:
+        return None, None
+    if not expected_sha256:
+        raise RestoreRefused("a baseline needs its approved sha256 (--baseline-sha256)")
+    actual = sha256_file(path)
+    if actual != expected_sha256:
+        raise RestoreRefused("baseline digest does not match the approved digest")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except ValueError as e:
+        raise RestoreRefused(f"baseline is not JSON: {e}") from e
+    problems = baseline_problems(obj)
+    if problems:
+        raise RestoreRefused("invalid baseline: " + "; ".join(problems))
+    return obj["entries"], actual
+
+
 def _fetch(store: ObjectStore, sha: str, size: int, dest: str) -> bool:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     store.get(object_key(sha), dest)
@@ -116,10 +136,11 @@ def _fetch(store: ObjectStore, sha: str, size: int, dest: str) -> bool:
 
 def restore(store: ObjectStore, generation_id: str, target_dir: str, *, expected_manifest_digest: Optional[str],
             expected_source_sha: Optional[str], baseline_path: Optional[str] = None,
-            include_models: bool = False) -> DrillReport:
+            include_models: bool = False, expected_baseline_sha256: Optional[str] = None) -> DrillReport:
     with tempfile.TemporaryDirectory(prefix="offsite-restore-") as scratch:
         manifest = _load_manifest(store, generation_id, scratch)
     _prechecks(manifest, generation_id, target_dir, expected_manifest_digest, expected_source_sha, include_models)
+    baseline, baseline_sha = _load_baseline(baseline_path, expected_baseline_sha256)  # before any write
     mode = "drill" if expected_manifest_digest is not None and expected_source_sha is not None else "inspection"
     os.makedirs(target_dir, exist_ok=True)
     failures: List[str] = []
@@ -167,11 +188,6 @@ def restore(store: ObjectStore, generation_id: str, target_dir: str, *, expected
     if tier1.get("R2_integrity") is True:
         results = business_diagnostics(db_dest)
     discrepancies = to_discrepancies(results)
-    baseline, baseline_sha = None, None
-    if baseline_path:
-        baseline_sha = sha256_file(baseline_path)
-        with open(baseline_path, "r", encoding="utf-8") as f:
-            baseline = json.load(f)["entries"]
     label = compute_label(mode, True, tier1, discrepancies, baseline)
     return DrillReport(generation_id, mode, tier1, [d.to_dict() for d in discrepancies], baseline_sha, label,
                        failures, diags)

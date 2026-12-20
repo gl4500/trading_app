@@ -44,9 +44,16 @@ def _close(a: Optional[float], b: Optional[float], tol: float) -> bool:
     return abs(a - b) <= tol
 
 
+def valid_tolerance(t: object) -> bool:
+    """A tolerance must be a real, finite, non-negative number (never a bool or string) - X-32."""
+    return type(t) in (int, float) and math.isfinite(t) and t >= 0
+
+
 def baseline_matches(d: Discrepancy, entry: dict) -> bool:
     """Full-identity match; values within the entry's tolerance (default exact to 1e-9)."""
-    tol = float(entry.get("tolerance", 1e-9))
+    tol = entry.get("tolerance", 1e-9)
+    if not valid_tolerance(tol):
+        return False
     return (entry.get("check") == d.check and entry.get("agent_id") == d.agent_id
             and entry.get("symbol") == d.symbol and entry.get("category") == d.category
             and _close(entry.get("expected"), d.expected, tol) and _close(entry.get("observed"), d.observed, tol))
@@ -158,3 +165,32 @@ def _agent_results(aid: int, trades: List[Tuple], perf: Optional[Tuple], positio
 def to_discrepancies(results: List[dict]) -> List[Discrepancy]:
     return [Discrepancy(r["check"], r["agent_id"], r["symbol"], r["category"], r["expected"], r["observed"])
             for r in results if r["category"] not in NON_DISCREPANCY]
+
+
+_ENTRY_FIELDS = ("check", "agent_id", "symbol", "category", "expected", "observed")
+
+
+def baseline_problems(obj: object) -> List[str]:
+    """Schema check for an operator-approved baseline file. Empty list means valid."""
+    if not isinstance(obj, dict):
+        return ["baseline is not an object"]
+    errs: List[str] = []
+    v = obj.get("version")
+    if type(v) is not int or v < 1:
+        errs.append("version must be an integer >= 1")
+    entries = obj.get("entries")
+    if not isinstance(entries, list):
+        return errs + ["entries must be a list"]
+    for i, e in enumerate(entries):
+        if not isinstance(e, dict) or any(k not in e for k in _ENTRY_FIELDS):
+            errs.append(f"entry {i}: missing fields")
+            continue
+        if not isinstance(e["check"], str) or not isinstance(e["category"], str) \
+                or type(e["agent_id"]) is not int or not (e["symbol"] is None or isinstance(e["symbol"], str)):
+            errs.append(f"entry {i}: bad identity field types")
+        for k in ("expected", "observed"):
+            if not (e[k] is None or (type(e[k]) in (int, float) and math.isfinite(e[k]))):
+                errs.append(f"entry {i}: {k} must be a finite number or null")
+        if "tolerance" in e and not valid_tolerance(e["tolerance"]):
+            errs.append(f"entry {i}: tolerance must be a finite number >= 0")
+    return errs

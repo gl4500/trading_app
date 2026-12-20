@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from offsite_backup.labels import (
     FAILED,
@@ -11,6 +12,7 @@ from offsite_backup.labels import (
     STRUCTURAL_RECOVERY,
     UNAVAILABLE,
     Discrepancy,
+    baseline_matches,
     business_diagnostics,
     compute_label,
     to_discrepancies,
@@ -248,6 +250,101 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(lag[("shares", "A")]["category"], "lag-explained")
         self.assertEqual(lag[("cash", None)]["category"], "lag-explained")
         self.assertEqual(self.results(t, (99950.0, "t2"), {"A": 5.01})[("shares", "A")]["category"], "unexplained")
+
+
+class ShareToleranceExactBoundaryTests(unittest.TestCase):
+    """X-34: pin <= (not <) at exactly SHARE_TOL, using a tolerance whose arithmetic is exact in binary."""
+
+    def setUp(self) -> None:
+        from offsite_backup import labels
+        patcher = mock.patch.object(labels, "SHARE_TOL", 0.5)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.labels = labels
+
+    def rows(self, perf, positions):
+        t = [("A", "BUY", 5, 10, "t1"), ("A", "SELL", 2, 10, "t3")]
+        return {(r["check"], r["symbol"]): r for r in self.labels._agent_results(1, t, perf, positions)}
+
+    def test_match_inclusive_at_tolerance(self) -> None:
+        self.assertNotIn(("shares", "A"), self.rows((99980.0, "t9"), {"A": 3.5}))   # |3-3.5| == 0.5
+        self.assertIn(("shares", "A"), self.rows((99980.0, "t9"), {"A": 3.625}))    # 0.625 > 0.5
+
+    def test_lag_inclusive_at_tolerance(self) -> None:
+        self.assertEqual(self.rows((99950.0, "t2"), {"A": 5.5})[("shares", "A")]["category"], "lag-explained")
+        self.assertEqual(self.rows((99950.0, "t2"), {"A": 5.625})[("shares", "A")]["category"], "unexplained")
+
+    def test_split_ratio_ignores_values_below_tolerance(self) -> None:
+        self.assertFalse(self.labels._is_split_ratio(0.25, 0.5))
+        self.assertTrue(self.labels._is_split_ratio(0.5, 1.0))
+
+
+class LabelsRound3GapTests(unittest.TestCase):
+    """X-34 round 3 survivors in labels.py."""
+
+    def test_zero_tolerance_is_valid(self) -> None:
+        from offsite_backup.labels import valid_tolerance
+        self.assertTrue(valid_tolerance(0))
+        self.assertTrue(valid_tolerance(0.0))
+
+    def test_discrepancy_is_immutable(self) -> None:
+        import dataclasses
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            D1.observed = 1.0
+
+    def test_unknown_actions_ignored_in_replay(self) -> None:
+        from offsite_backup.labels import STARTING_CASH, _replay
+        cash, held, finite = _replay([("A", "SHORT", 5, 10, "t1"), ("A", "SPLIT", 2, 1, "t2"), ("A", None, 1, 1, "t3")],
+                                     None)
+        self.assertEqual((cash, held, finite), (STARTING_CASH, {}, True))
+
+    def test_split_ratio_edges(self) -> None:
+        from offsite_backup import labels
+        with mock.patch.object(labels, "SHARE_TOL", 0.5):
+            self.assertTrue(labels._is_split_ratio(1.0, 0.5))      # smaller value exactly at tolerance is usable
+        self.assertFalse(labels._is_split_ratio(1.0, -1.0))         # ratio 1 is not a split
+        self.assertTrue(labels._is_split_ratio(1.0, 2.9999999))     # just under a whole ratio
+        self.assertFalse(labels._is_split_ratio(1.0, 2.5))
+
+    def test_expected_cash_rounded_to_6_places(self) -> None:
+        from offsite_backup.labels import STARTING_CASH, _agent_results
+        r = {(x["check"], x["symbol"]): x for x in _agent_results(1, [("A", "BUY", 1, 0.1234567891, "t1")],
+                                                                    (1.0, "t9"), {"A": 1})}
+        self.assertEqual(r[("cash", None)]["expected"], round(STARTING_CASH - 0.1234567891, 6))
+
+    def test_symbol_bought_after_snapshot_is_lag_explained(self) -> None:
+        from offsite_backup.labels import _agent_results
+        r = {(x["check"], x["symbol"]): x for x in _agent_results(
+            1, [("B", "BUY", 1, 10, "t1"), ("A", "BUY", 5, 10, "t3")], (99990.0, "t2"), {"B": 1})}
+        self.assertEqual(r[("shares", "A")]["category"], "lag-explained")
+
+    def test_baseline_schema_each_field_alone(self) -> None:
+        from offsite_backup.labels import baseline_problems
+        ok = {"check": "cash", "agent_id": 1, "symbol": None, "category": "lag-explained", "expected": None,
+              "observed": 2.0}
+        self.assertEqual(baseline_problems({"version": 1, "entries": [ok]}), [])
+        self.assertEqual(baseline_problems({"version": 2, "entries": [{**ok, "symbol": "AAA", "expected": 1}]}), [])
+        for k, v in (("check", 1), ("category", None), ("agent_id", "1"), ("agent_id", True), ("symbol", 5),
+                     ("expected", float("nan")), ("observed", "2"), ("expected", True)):
+            self.assertTrue(baseline_problems({"version": 1, "entries": [{**ok, k: v}]}), f"{k}={v!r}")
+
+    def test_nonfinite_trade_never_matches_even_if_finite_rows_do(self) -> None:
+        from offsite_backup.labels import STARTING_CASH, _agent_results
+        r = {(x["check"], x["symbol"]): x for x in _agent_results(
+            1, [("A", "BUY", float("inf"), 10, "t1")], (STARTING_CASH, "t9"), {})}
+        self.assertEqual((r[("cash", None)]["category"], r[("cash", None)]["expected"]), ("unexplained", None))
+
+    def test_baseline_match_with_large_agent_id(self) -> None:
+        big = int("1000")  # outside CPython's small-int cache, as ids read from a file or DB are
+        d = Discrepancy("cash", big, None, "lag-explained", 100.0, 90.0)
+        self.assertTrue(baseline_matches(d, {**d.to_dict(), "agent_id": int("1000")}))
+
+    def test_baseline_schema_reports_every_bad_entry(self) -> None:
+        from offsite_backup.labels import baseline_problems
+        ok = {"check": "cash", "agent_id": 1, "symbol": None, "category": "x", "expected": 1.0, "observed": 2.0}
+        probs = baseline_problems({"version": 1, "entries": [{"check": "cash"}, {**ok, "tolerance": -1}]})
+        self.assertTrue(any(p.startswith("entry 0") for p in probs), probs)
+        self.assertTrue(any(p.startswith("entry 1") for p in probs), probs)
 
 
 if __name__ == "__main__":

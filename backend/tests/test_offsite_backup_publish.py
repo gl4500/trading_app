@@ -181,5 +181,56 @@ class PublishEqualSizeTests(unittest.TestCase):
             publish_generation(store, self.staging, self.db, self.manifest)
 
 
+class PublishShaOrderTests(unittest.TestCase):
+    """X-34 round 3: wrong same-size bytes refuse whether their sha sorts above or below the expected sha."""
+    setUp, tearDown, make_manifest = PublishTests.setUp, PublishTests.tearDown, PublishTests.make_manifest
+
+    def variants(self):
+        """Same-length learning.json bodies whose sha256 sorts above and below the manifest's."""
+        import hashlib
+        want = self.manifest["artifacts"]["learning.json"]["sha256"]
+        found = {}
+        for ch in "0123456789bcdefghijklmnopqrstuvwxyz":
+            body = ('{"' + ch + '":1}').encode()
+            h = hashlib.sha256(body).hexdigest()
+            if h != want:
+                found.setdefault(h > want, body)
+        self.assertEqual(len(found), 2)
+        return found
+
+    def test_staged_change_refused_either_order(self) -> None:
+        for above, body in self.variants().items():
+            with open(os.path.join(self.staging, "learning.json"), "wb") as f:
+                f.write(body)
+            store = RecordingStore(self.store_root + str(above))
+            with self.assertRaisesRegex(PublishRefused, "no longer matches", msg=f"above={above}"):
+                publish_generation(store, self.staging, self.db, self.manifest)
+            self.assertEqual(store.puts, 0)  # SA-6: refused before any upload
+
+    def test_existing_object_wrong_bytes_refused_either_order(self) -> None:
+        sha = self.manifest["artifacts"]["learning.json"]["sha256"]
+        for above, body in self.variants().items():
+            store = RecordingStore(self.store_root + str(above))
+            bad = os.path.join(self.tmp.name, f"bad{above}")
+            with open(bad, "wb") as f:
+                f.write(body)
+            store.put_if_absent(object_key(sha), bad)
+            with self.assertRaises(PublishRefused, msg=f"above={above}"):
+                publish_generation(store, self.staging, self.db, self.manifest)
+
+    def test_missing_staged_file_refused(self) -> None:
+        os.remove(os.path.join(self.staging, "risk_assessment.json"))
+        store = RecordingStore(self.store_root)
+        with self.assertRaisesRegex(PublishRefused, "no longer matches"):
+            publish_generation(store, self.staging, self.db, self.manifest)
+        self.assertEqual(store.puts, 0)
+
+    def test_publish_result_is_immutable(self) -> None:
+        import dataclasses
+        res = publish_generation(RecordingStore(self.store_root), self.staging, self.db, self.manifest)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            res.uploaded = 0
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,16 @@
 """SA-2..SA-5: classified, coherent artifact capture. Temp trees only."""
+import hashlib
 import json
 import os
 import pickle
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -163,6 +166,33 @@ class CaptureTests(unittest.TestCase):
                 f.write(content)
             with self.assertRaises(CaptureRefused, msg=content):
                 self.run_capture(run_id=f"r-{abs(hash(content))}")
+
+    def test_risk_state_reader_derived_schema(self) -> None:
+        """X-31: risk_assessor creates trade_log and regime_log independently (setdefault); readers use .get."""
+        p = os.path.join(self.backend, "risk_assessment.json")
+        rel = "risk_assessment.json"
+        for content in ("{}", '{"trade_log": {"MR:AAA": ["t"]}}', '{"regime_log": [{"r": 1}]}',
+                        '{"trade_log": {}, "regime_log": [], "extra": 1}'):
+            with open(p, "w") as f:
+                f.write(content)
+            self.assertIsNone(validate_member(p, "S", rel), content)
+        for content in ('{"trade_log": []}', '{"regime_log": {}}', '{"trade_log": {"k": "notalist"}}',
+                        "[]", "null"):
+            with open(p, "w") as f:
+                f.write(content)
+            self.assertIsNotNone(validate_member(p, "S", rel), content)
+
+    def test_learning_state_types_checked(self) -> None:
+        """learning_manager writes data["profitable_trades"].append(...) without a default: keys required, lists."""
+        p = os.path.join(self.backend, "learning.json")
+        for content in ('{"profitable_trades": {}, "loss_trades": []}', '{"profitable_trades": [], "loss_trades": 1}',
+                        '{"profitable_trades": [], "loss_trades": [], "catalyst_outcomes": {}}'):
+            with open(p, "w") as f:
+                f.write(content)
+            self.assertIsNotNone(validate_member(p, "S", "learning.json"), content)
+        with open(p, "w") as f:
+            f.write('{"profitable_trades": [], "loss_trades": []}')
+        self.assertIsNone(validate_member(p, "S", "learning.json"))
 
     def test_derived_invalid_is_diagnostic_only(self) -> None:
         """SA-3: an invalid D-class file does not refuse; it is reported."""
@@ -439,6 +469,113 @@ class CaptureMutationGuidedTests(unittest.TestCase):
         cap = self.run_capture(_after_copy=remove)
         self.assertNotIn("data/models/z.pt", cap.files)
         self.assertTrue(cap.staged_dir.endswith("attempt-2"))
+
+    def test_learning_requires_profitable_trades_alone(self) -> None:
+        p = os.path.join(self.backend, "learning.json")
+        with open(p, "w") as f:
+            f.write('{"loss_trades": []}')
+        self.assertIn("profitable_trades", validate_member(p, "S", "learning.json") or "")
+
+    def test_git_status_failure_makes_nothing_tracked_clean(self) -> None:
+        from offsite_backup import capture as c
+
+        def fake(argv, capture_output, check):
+            if "status" in argv:
+                if check:
+                    raise subprocess.CalledProcessError(128, argv)
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal")
+            return subprocess.CompletedProcess(argv, 0, b"backend/learning.json\0backend/data/module.py\0", b"")
+        with mock.patch.object(c.subprocess, "run", fake):
+            self.assertEqual(c._tracked_clean(self.backend), set())
+
+    def test_sidecar_newer_than_model_is_not_suspect(self) -> None:
+        model = os.path.join(self.backend, "data", "models", "m.json")
+        now = time.time()
+        os.utime(model, (now - 600, now - 600))
+        os.utime(model + ".meta.json", (now, now))
+        self.assertEqual([d for d in self.run_capture().diagnostics if d["kind"] == "suspect_pair"], [])
+
+    def test_change_report_independent_of_hash_order(self) -> None:
+        target = os.path.join(self.backend, "data", "models", "m.json")
+        for descending in (True, False):
+            bodies = sorted((('{"v": %d}' % i).encode() for i in range(40)),
+                            key=lambda b: hashlib.sha256(b).hexdigest(), reverse=descending)
+            it = iter(bodies)
+
+            done = set()
+
+            def mutate(rel, attempt, it=it, done=done):
+                # change m.json after hash a but BEFORE its own copy (on the first, earlier-sorted file), so
+                # a != b while b == c: only the a-vs-b comparison can report it
+                if attempt not in done:
+                    done.add(attempt)
+                    self.assertLess(rel, "data/models/m.json")  # first copied file sorts before m.json
+                    with open(target, "wb") as f:
+                        f.write(next(it))
+            with open(target, "wb") as f:
+                f.write(next(it))
+            with self.assertRaises(CaptureRefused, msg=f"descending={descending}") as cm:
+                self.run_capture(run_id=f"o{descending}", _after_copy=mutate)
+            self.assertIn("['data/models/m.json']", str(cm.exception))
+
+    def test_change_after_copy_reported_independent_of_hash_order(self) -> None:
+        target = os.path.join(self.backend, "data", "models", "m.json")
+        for descending in (True, False):
+            bodies = sorted((('{"w": %d}' % i).encode() for i in range(40)),
+                            key=lambda b: hashlib.sha256(b).hexdigest(), reverse=descending)
+            it = iter(bodies)
+
+            def mutate(rel, attempt, it=it):  # after m.json's own copy: a == b, b != c
+                if rel == "data/models/m.json":
+                    with open(target, "wb") as f:
+                        f.write(next(it))
+            with open(target, "wb") as f:
+                f.write(next(it))
+            with self.assertRaises(CaptureRefused, msg=f"descending={descending}") as cm:
+                self.run_capture(run_id=f"p{descending}", _after_copy=mutate)
+            self.assertIn("['data/models/m.json']", str(cm.exception))
+
+    def test_file_vanishing_while_hashing_retries(self) -> None:
+        from offsite_backup import capture as c
+        real, fired = c.sha256_file, []
+
+        def flaky(path):
+            if path.endswith("m.json") and self.backend in path and not fired:
+                fired.append(path)
+                raise FileNotFoundError(path)
+            return real(path)
+        with mock.patch.object(c, "sha256_file", flaky):
+            cap = self.run_capture()
+        self.assertTrue(fired)
+        self.assertTrue(cap.staged_dir.endswith("attempt-2"))
+
+    def test_model_without_sidecar_does_not_stop_pair_checks(self) -> None:
+        models = os.path.join(self.backend, "data", "models")
+        with open(os.path.join(models, "a.json.meta.json"), "w") as f:  # sorts first, has no model
+            f.write("{}")
+        now = time.time()
+        os.utime(os.path.join(models, "m.json"), (now, now))
+        os.utime(os.path.join(models, "m.json.meta.json"), (now - 600, now - 600))
+        diags = [d for d in self.run_capture().diagnostics if d["kind"] == "suspect_pair"]
+        self.assertEqual([d["model"] for d in diags], ["data/models/m.json"])
+
+    def test_change_report_names_removed_file(self) -> None:
+        gone = os.path.join(self.backend, "data", "models", "old.json")
+        with open(gone, "w") as f:
+            f.write("{}")
+
+        def toggle(rel, attempt):
+            if rel == "data/models/m.json":
+                if attempt % 2:  # removed on odd attempts, back on even ones
+                    if os.path.exists(gone):
+                        os.remove(gone)
+                else:
+                    with open(gone, "w") as f:
+                        f.write("{}")
+
+        with self.assertRaises(CaptureRefused) as cm:
+            self.run_capture(_after_copy=toggle)
+        self.assertIn("data/models/old.json", str(cm.exception))
 
     def test_change_report_names_added_file(self) -> None:
         extra = os.path.join(self.backend, "data", "models", "new.json")

@@ -23,7 +23,7 @@ It runs as **its own process**, never inside the trading loop. It reads the live
 
 ```bat
 C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup backup --store r2
-C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup drill --store r2 --generation <id> --target <empty scratch dir> --expect-digest <digest> --expect-sha <git sha> [--baseline <file>] [--include-models]
+C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup drill --store r2 --generation <id> --target <empty scratch dir> --expect-digest <digest> --expect-sha <git sha> [--baseline <file> --baseline-sha256 <approved sha256>] [--include-models]
 C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup inspect --store r2 --generation <id> --target <empty scratch dir>
 C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup status
 ```
@@ -43,7 +43,13 @@ C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup status
 
 - **The trusted digest** is `last_success_digest` from `offsite_backup_status.json`, as recorded in the ledger at publish time. There is no signing key: the trust rests on that local record.
 - **Business diagnostics** are cash replay and net shares per symbol. They only classify; they never repair anything. Categories: `match`, `zero-trade-clean`, `lag-explained`, `split-candidate`, `missing-performance`, `unexplained`.
-- **A baseline file** looks like `{"version": N, "entries": [<discrepancy dicts, optional "tolerance">]}`. It is operator-approved, and its sha256 is recorded in the ledger.
+- **A baseline file** looks like `{"version": N, "entries": [<discrepancy dicts, optional "tolerance">]}`.
+  - It is operator-approved, and its sha256 is recorded in the ledger.
+  - A drill uses it **only** when `--baseline-sha256` matches the file's digest and the file passes schema validation. Otherwise the drill refuses (exit 2). Tolerances must be finite numbers ≥ 0.
+  - Without a baseline, discrepancies keep the label at `structural-recovery`.
+- **"Clean source" (R7)** means no tracked *source* change.
+  - Runtime data the app rewrites while running is not source: the S/X/H/D/M paths (`agent_picks.json`, `scan_cache.json`, `risk_assessment.json`, history, models) and the live DB.
+  - Edits to code, config, `requirements.txt` or anything outside `backend/` mark the source dirty, and a drill of that generation is `failed`.
 
 ## Operator setup
 
@@ -62,6 +68,29 @@ C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup status
    3. The scheduled run must exit 3 and append `skipped-overlap` to `offsite_backup_skips.log`.
    - Until this passes, cross-session exclusion is **unverified**. The unit tests cover the same session only.
 4. **Drills.** Run a timed `drill` into an empty scratch dir monthly. Recovery time (RTO) is stated only from a measured drill.
+
+## Time limit (what `--timeout-seconds` does and does not guarantee)
+
+**Default: 1 h.** The deadline is checked at these points:
+- after every SQLite backup step (256 pages);
+- before every file copy in capture;
+- before every object upload;
+- **again just before the manifest is published**;
+- on every page of the budget listing.
+
+A run past its deadline publishes no generation, exits 1, and keeps the last success.
+
+**Each R2 call is bounded by a 30 s connect timeout and a 120 s read timeout,** with up to 3 retries (4 attempts in all, botocore standard mode). So **one step can overrun the deadline**: one backup step, one file copy or one network call. A stalled call stops after its timeouts, up to about 4 × 150 s plus backoff. A slow transfer that keeps receiving data is **not** cut off by the read timeout, so one upload has no fixed bound. The limit is therefore not a hard kill.
+
+**The outer containment is the scheduler's "Stop the task if it runs longer than 1 hour".** That only applies to scheduled runs. Manual runs rely on the checks above.
+
+A deadline hit during the post-publication budget listing keeps the published success, and records `bucket_bytes: null` plus a `budget_note`.
+
+## Offline install limitation
+
+The offline wheel cache `backend/packages/` has **no boto3/botocore wheels**. A fresh offline install can run local-store backups but not `--store r2` until those wheels are added. This is a follow-up owned by ta-claude, and any download needs operator approval.
+
+`boto3==1.42.83` is pinned exactly. Its dependencies (botocore, s3transfer, jmespath, urllib3) are resolved by ranges, so the dependency graph is not fully locked.
 
 ## Policy defaults
 

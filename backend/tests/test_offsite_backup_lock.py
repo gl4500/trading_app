@@ -134,5 +134,83 @@ class LockTests(unittest.TestCase):
         self.assertTrue(NamedMutexLock(kernel32=FakeKernel()).name.startswith("Global\\"))
 
 
+class LockRound3GapTests(unittest.TestCase):
+    """X-34 round 3 survivors in lock.py."""
+
+    def test_windows_constants_pinned(self) -> None:
+        from offsite_backup import lock
+        self.assertEqual((lock.WAIT_OBJECT_0, lock.WAIT_ABANDONED, lock.WAIT_TIMEOUT), (0, 0x80, 0x102))
+
+    def test_mutex_created_not_initially_owned(self) -> None:
+        calls = []
+
+        class K(FakeKernel):
+            def CreateMutexW(self, *a):
+                calls.append(a)
+                return 1
+        NamedMutexLock("Global\\x", kernel32=K(), get_last_error=lambda: 0).acquire()
+        self.assertEqual(calls, [(None, 0, "Global\\x")])
+
+    def test_unknown_wait_results_fail_closed(self) -> None:
+        for result in (0x1, 0x7F, 0x81, 0x101, 0x103, 0xFFFFFFFF):
+            k = FakeKernel(wait=result)
+            lk = NamedMutexLock("n", kernel32=k, get_last_error=lambda: 0)
+            with self.assertRaises(LockUnavailable, msg=hex(result)):
+                lk.acquire()
+            self.assertFalse(lk.owned)
+            self.assertEqual(k.closed, 1)
+
+    def test_abandoned_wait_takes_ownership(self) -> None:
+        k = FakeKernel(wait=0x80)
+        lk = NamedMutexLock("n", kernel32=k, get_last_error=lambda: 0)
+        self.assertEqual(lk.acquire(), ABANDONED)
+        self.assertTrue(lk.owned)
+        lk.release()
+        self.assertEqual((k.released, k.closed), (1, 1))
+
+    def test_owned_false_after_release(self) -> None:
+        k = FakeKernel()
+        lk = NamedMutexLock("n", kernel32=k, get_last_error=lambda: 0)
+        lk.acquire()
+        self.assertTrue(lk.owned)
+        lk.release()
+        self.assertFalse(lk.owned)
+        lk.release()
+        self.assertEqual((k.released, k.closed), (1, 1))
+
+
+class PortableImportTests(unittest.TestCase):
+    """X-29: importing the package must not need Windows-only ctypes APIs; real use still fails closed."""
+
+    def run_without_windows_ctypes(self, body: str) -> subprocess.CompletedProcess:
+        code = textwrap.dedent("""
+            import ctypes, sys
+            for name in ("get_last_error", "WinDLL"):
+                if hasattr(ctypes, name):
+                    delattr(ctypes, name)
+            sys.path.insert(0, sys.argv[1])
+        """) + textwrap.dedent(body)
+        return subprocess.run([sys.executable, "-c", code, BACKEND], capture_output=True, text=True, timeout=60)
+
+    def test_import_without_windows_ctypes(self) -> None:
+        r = self.run_without_windows_ctypes("""
+            import offsite_backup.lock, offsite_backup.__main__
+            print("imported")
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("imported", r.stdout)
+
+    def test_real_lock_without_windows_api_fails_closed(self) -> None:
+        r = self.run_without_windows_ctypes("""
+            from offsite_backup.lock import NamedMutexLock, LockUnavailable
+            try:
+                NamedMutexLock().acquire()
+            except LockUnavailable:
+                print("refused")
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refused", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from tests.offsite_backup_fixtures import add_trade, build_backend_with_ledger
 
@@ -75,7 +76,8 @@ class E2ETests(unittest.TestCase):
             json.dump({"version": 1, "entries": rep["discrepancies"]}, f)
         d2 = self.cli("drill", "--store", f"local:{self.store}", "--generation", st["last_success_generation"],
                       "--target", os.path.join(self.tmp.name, "t2"), "--expect-digest", st["last_success_digest"],
-                      "--expect-sha", self.sha, "--baseline", base)
+                      "--expect-sha", self.sha, "--baseline", base,
+                      "--baseline-sha256", hashlib.sha256(open(base, "rb").read()).hexdigest())
         self.assertEqual(json.loads(d2.stdout)["label"], "recovery-point")
         after = tree_digest(self.repo)
         changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
@@ -90,6 +92,124 @@ class E2ETests(unittest.TestCase):
         b = self.cli("backup", "--store", f"local:{self.store}")
         self.assertEqual(b.returncode, 2, b.stderr)
         self.assertIn("data/module.py", b.stderr)
+
+
+class SourceIdentityTests(unittest.TestCase):
+    """X-30: runtime data churn is not source dirtiness; tracked S members are still captured."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(self.repo)
+        self.backend = build_backend_with_ledger(self.repo)
+        with open(os.path.join(self.backend, "requirements.txt"), "w") as f:
+            f.write("boto3==1.42.83\n")
+        with open(os.path.join(self.repo, "README.md"), "w") as f:
+            f.write("readme\n")
+        with open(os.path.join(self.repo, ".gitignore"), "w") as f:
+            f.write("backend/learning.json\nbackend/trading.db*\nbackend/data/history/\nbackend/data/trade_history/\n"
+                    "backend/data/models/\nbackend/data/__pycache__/\nbackend/data/sectors.json\n"
+                    "backend/offsite_backup_*\nbackend/.offsite*\n")
+        git(self.repo, "init", "-q")
+        git(self.repo, "add", "-A")  # tracks risk_assessment.json, data/agent_picks.json, data/scan_cache.json
+        git(self.repo, "commit", "-q", "-m", "fixture")
+        self.assertIn("backend/risk_assessment.json", git(self.repo, "ls-files"))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def edit(self, rel: str, text: str) -> None:
+        with open(os.path.join(self.repo, *rel.split("/")), "w") as f:
+            f.write(text)
+
+    def test_clean_checkout_not_dirty(self) -> None:
+        from offsite_backup.backup import source_identity
+        self.assertFalse(source_identity(self.repo).dirty)
+
+    def test_runtime_only_changes_keep_source_clean(self) -> None:
+        from offsite_backup.backup import source_identity
+        self.edit("backend/risk_assessment.json", '{"trade_log": {"x": []}}')
+        self.edit("backend/data/agent_picks.json", '{"picks": [1]}')
+        self.edit("backend/data/scan_cache.json", '{"c": 2}')
+        self.assertFalse(source_identity(self.repo).dirty)
+
+    def test_genuine_source_edit_is_dirty(self) -> None:
+        from offsite_backup.backup import source_identity
+        for rel in ("README.md", "backend/data/module.py", "backend/requirements.txt"):
+            git(self.repo, "checkout", "--", ".")
+            self.edit(rel, "changed\n")
+            self.assertTrue(source_identity(self.repo).dirty, rel)
+
+    def test_tracked_clean_state_member_is_captured(self) -> None:
+        from offsite_backup.capture import enumerate_members
+        members, unknown = enumerate_members(self.backend)  # real git: risk_assessment.json is tracked and clean
+        self.assertEqual(members.get("risk_assessment.json"), "S")
+        self.assertNotIn("data/module.py", members)  # T: tracked clean source not captured
+        self.assertEqual(unknown, [])
+
+    def test_runtime_changes_then_drill_is_not_failed(self) -> None:
+        self.edit("backend/risk_assessment.json", '{"trade_log": {"x": []}, "regime_log": []}')
+        store = os.path.join(self.tmp.name, "store")
+        b = subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", self.backend, "backup",
+                            "--store", f"local:{store}"], cwd=BACKEND, capture_output=True, text=True, timeout=300)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:
+            st = json.load(f)
+        d = subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", self.backend, "drill",
+                            "--store", f"local:{store}", "--generation", st["last_success_generation"],
+                            "--target", os.path.join(self.tmp.name, "t"), "--expect-digest",
+                            st["last_success_digest"], "--expect-sha", git(self.repo, "rev-parse", "HEAD")],
+                           cwd=BACKEND, capture_output=True, text=True, timeout=300)
+        rep = json.loads(d.stdout)
+        self.assertIs(rep["tier1"]["R7_source_clean"], True)
+        self.assertNotEqual(rep["label"], "failed")
+
+
+class SourceChangesParserTests(unittest.TestCase):
+    def test_parser(self) -> None:
+        from offsite_backup.backup import source_changes
+        z = "\0".join([" M backend/data/agent_picks.json", " M backend/risk_assessment.json",
+                        " M backend/trading.db", " M backend/data/history/AAA.parquet", "M  backend/main.py",
+                        "R  backend/new.py", "backend/old.py", " M README.md", "", "x"])
+        self.assertEqual(source_changes(z), ["backend/main.py", "backend/new.py", "README.md"])
+        self.assertEqual(source_changes(""), [])
+        self.assertEqual(source_changes(" M backend/data/module.py"), ["backend/data/module.py"])
+        self.assertEqual(source_changes("C  backend/x.py\0backend/y.py\0 M backend/learning.json"), ["backend/x.py"])
+
+
+class BackupRound3GapTests(unittest.TestCase):
+    """X-34 round 3 survivors in backup.py."""
+
+    def test_git_status_failure_refuses_not_clean(self) -> None:
+        from offsite_backup import backup as b
+
+        def fake(argv, capture_output, check):
+            if "status" in argv:
+                if check:
+                    raise subprocess.CalledProcessError(128, argv)
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal")
+            return subprocess.CompletedProcess(argv, 0, b"a" * 40 + b"\n", b"")
+        with mock.patch.object(b.subprocess, "run", fake):
+            with self.assertRaises(b.SourceIdentityError):
+                b.source_identity("C:/nowhere")
+
+    def test_parser_short_entries_and_one_char_paths(self) -> None:
+        from offsite_backup.backup import source_changes
+        self.assertEqual(source_changes(" M a"), ["a"])
+        self.assertEqual(source_changes("\0".join(["M  ", " M README.md"])), ["README.md"])
+
+    def test_staging_cleanup_never_leaves_its_root(self) -> None:
+        from offsite_backup.backup import _remove_run_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            root, outside, inside = (os.path.join(tmp, n) for n in ("staging", "outside", os.path.join("staging", "run")))
+            for d in (outside, inside):
+                os.makedirs(d)
+            _remove_run_dir(root, outside)
+            _remove_run_dir(root, root)
+            self.assertTrue(os.path.isdir(outside))
+            self.assertTrue(os.path.isdir(root))
+            _remove_run_dir(root, inside)
+            self.assertFalse(os.path.exists(inside))
 
 
 if __name__ == "__main__":

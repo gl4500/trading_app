@@ -86,14 +86,18 @@ def cmd_backup(args, paths: Paths, lock: NamedMutexLock) -> int:
         source = source_identity(paths.repo)
         os.makedirs(paths.staging, exist_ok=True)
         res = run_backup(paths.backend, store, paths.staging, source, check=check)
-        bytes_total = store.total_bytes("")
+        try:  # post-publication budget listing: a deadline here never undoes the published generation
+            bytes_total, budget_note = store.total_bytes("", check=check), None
+        except RunTimeout:
+            bytes_total, budget_note = None, "budget listing stopped at the run deadline"
         write_status(paths.status, {**attempt, "last_attempt_result": "ok", "last_error": None,
                                     "last_success_utc": attempt["last_attempt_utc"],
                                     "last_success_generation": res.generation_id,
                                     "last_success_digest": res.manifest_digest,
                                     "last_success_source_sha": source.git_sha,
-                                    "bucket_bytes": bytes_total,
-                                    "budget_warning": bytes_total > 8 * 1024 ** 3, "stale": False})
+                                    "bucket_bytes": bytes_total, "budget_note": budget_note,
+                                    "budget_warning": None if bytes_total is None else bytes_total > 8 * 1024 ** 3,
+                                    "stale": False})
         print(json.dumps({"result": "ok", **asdict(res)}))
         return EXIT_OK
     except (CaptureRefused, PublishRefused) as e:
@@ -114,7 +118,8 @@ def cmd_restore(args, paths: Paths, drill: bool) -> int:
         rep = restore(store, args.generation, args.target,
                       expected_manifest_digest=args.expect_digest if drill else None,
                       expected_source_sha=args.expect_sha if drill else None,
-                      baseline_path=getattr(args, "baseline", None), include_models=args.include_models)
+                      baseline_path=getattr(args, "baseline", None), include_models=args.include_models,
+                      expected_baseline_sha256=getattr(args, "baseline_sha256", None))
     except RestoreRefused as e:
         if drill:
             write_status(paths.status, {"last_drill_utc": iso(utc_now()), "last_drill_label": "failed",
@@ -150,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
             r.add_argument("--expect-digest", required=True)
             r.add_argument("--expect-sha", required=True)
             r.add_argument("--baseline")
+            r.add_argument("--baseline-sha256", help="operator-approved sha256 of the baseline file")
     sub.add_parser("status")
     return p
 

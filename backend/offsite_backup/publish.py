@@ -69,6 +69,8 @@ def publish_generation(store: ObjectStore, staging_dir: str, db_snapshot_path: s
                 uploaded += 1
             else:
                 reused += 1
+        if check is not None:  # X-33: never publish the manifest after the deadline
+            check()
         body = canonical_bytes(manifest)
         mpath = os.path.join(scratch, "manifest.json")
         with open(mpath, "wb") as f:

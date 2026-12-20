@@ -30,6 +30,7 @@ table in the same change that adds or retires a test module.
 | `offsite_backup/lock.py` | `test_offsite_backup_lock.py` (SA-12; same-session only, cross-session = operator check) | ✅ covered |
 | `offsite_backup/status.py`, `__main__.py` | `test_offsite_backup_cli.py` (SA-12) | ✅ covered |
 | `offsite_backup` (connected workflow) | `test_offsite_backup_e2e.py` | ✅ covered |
+| `offsite_backup` (run deadline, X-33) | `test_offsite_backup_deadline.py` | ✅ covered |
 | `offsite_backup` (Hypothesis properties) | `test_offsite_backup_properties.py` (isolated tool venv only; skipped in runtime) | ✅ covered |
 | `agents/mean_reversion_agent.py` | `test_mean_reversion_agent.py` | ✅ covered |
 | `agents/tech_agent.py` | `test_tech_agent.py` | ✅ covered |

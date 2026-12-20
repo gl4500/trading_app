@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from dataclasses import asdict, dataclass
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 
 @dataclass(frozen=True)
@@ -67,13 +67,22 @@ def db_facts(path: str) -> DbFacts:
         con.close()
 
 
-def snapshot_db(src_path: str, dest_path: str) -> DbFacts:
-    """Copy ``src_path`` to ``dest_path`` with the online backup API; return the copy's facts."""
+BACKUP_PAGES_PER_STEP = 256
+
+
+def snapshot_db(src_path: str, dest_path: str, check: Optional[Callable[[], None]] = None) -> DbFacts:
+    """Copy ``src_path`` to ``dest_path`` with the online backup API; return the copy's facts.
+
+    With ``check``, the copy runs in steps and ``check`` is called after each step; an exception
+    from it aborts the copy (X-33 deadline)."""
     src = sqlite3.connect(_ro_uri(src_path), uri=True)
     try:
         dst = sqlite3.connect(dest_path)
         try:
-            src.backup(dst)
+            if check is None:
+                src.backup(dst)
+            else:
+                src.backup(dst, pages=BACKUP_PAGES_PER_STEP, progress=lambda *_: check())
         finally:
             dst.close()
     finally:

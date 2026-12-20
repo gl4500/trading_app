@@ -118,5 +118,50 @@ class DbSnapshotTests(unittest.TestCase):
         self.assertEqual(sorted(d), ["schema_sql", "schema_version", "tables"])
 
 
+class DbFactsRound3GapTests(unittest.TestCase):
+    """X-34 round 3 survivors in db_snapshot.py."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "f.db")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def make(self, *sql: str) -> None:
+        con = sqlite3.connect(self.path)
+        for q in sql:
+            con.execute(q)
+        con.commit()
+        con.close()
+
+    def test_schema_sql_recorded_verbatim(self) -> None:
+        from offsite_backup.db_snapshot import db_facts
+        self.make("CREATE TABLE t (x INTEGER)", "CREATE INDEX ix ON t(x)")
+        f = db_facts(self.path)
+        self.assertEqual(f.schema_sql, {"ix": "CREATE INDEX ix ON t(x)", "t": "CREATE TABLE t (x INTEGER)"})
+        self.assertEqual(set(f.tables), {"t"})
+
+    def test_schema_version_absent_empty_and_present(self) -> None:
+        from offsite_backup.db_snapshot import db_facts
+        self.make("CREATE TABLE t (x)")
+        self.assertEqual(db_facts(self.path).schema_version, 0)
+        self.make("CREATE TABLE schema_version (version INTEGER)")
+        self.assertEqual(db_facts(self.path).schema_version, 0)
+        self.make("INSERT INTO schema_version VALUES (7)", "INSERT INTO schema_version VALUES (5)")
+        self.assertEqual(db_facts(self.path).schema_version, 7)
+
+    def test_facts_are_immutable_and_step_size_pinned(self) -> None:
+        import dataclasses
+        from offsite_backup import db_snapshot as d
+        self.make("CREATE TABLE t (x)")
+        f = d.db_facts(self.path)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            f.schema_version = 9
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            f.tables["t"].rows = 9
+        self.assertEqual(d.BACKUP_PAGES_PER_STEP, 256)
+
+
 if __name__ == "__main__":
     unittest.main()

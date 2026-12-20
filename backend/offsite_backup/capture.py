@@ -37,6 +37,7 @@ CLASS_RULES: Tuple[Tuple[str, str], ...] = (
     ("data/agent_picks.json", "X"),
     ("data/scan_cache.json", "X"),
     ("data/sectors.json", "X"),
+    ("offsite_backup_status.json", "X"),  # this tool's own status file (X-28); exact name only
     ("data/__pycache__/*", "X"),
     ("data/*/__pycache__/*", "X"),
 )
@@ -58,9 +59,16 @@ SCHEMAS: Dict[str, Tuple[Dict[str, Tuple[str, ...]], Optional[set]]] = {
     "data/trade_history/*.parquet": (_TRADES_REQUIRED, {"agent_name", "timestamp", "reasoning", "pnl"}),
 }
 
-STATE_KEYS: Dict[str, Tuple[str, ...]] = {
-    "learning.json": ("profitable_trades", "loss_trades"),
-    "risk_assessment.json": ("trade_log", "regime_log"),
+# State schemas derived from the app's own readers/writers (X-31):
+# - learning_manager writes data["profitable_trades"].append(...) / data["loss_trades"].append(...)
+#   with no default, so those keys are required; catalyst_outcomes is setdefault -> optional.
+# - risk_assessor creates trade_log and regime_log independently via setdefault and reads with
+#   .get(..., default), so both are optional ({} is valid).
+# Each entry: key -> (required, expected JSON type, element type for dict values or None).
+STATE_SCHEMAS: Dict[str, Dict[str, Tuple[bool, type, Optional[type]]]] = {
+    "learning.json": {"profitable_trades": (True, list, None), "loss_trades": (True, list, None),
+                      "catalyst_outcomes": (False, list, None)},
+    "risk_assessment.json": {"trade_log": (False, dict, list), "regime_log": (False, list, None)},
 }
 
 
@@ -142,9 +150,17 @@ def _validate_state(abs_path: str, rel_path: str) -> Optional[str]:
         return f"{rel_path}: invalid JSON ({type(e).__name__})"
     if not isinstance(data, dict):
         return f"{rel_path}: top level is {type(data).__name__}, expected object"
-    missing = [k for k in STATE_KEYS.get(rel_path, ()) if k not in data]
+    schema = STATE_SCHEMAS.get(rel_path, {})
+    missing = [k for k, (required, _t, _e) in schema.items() if required and k not in data]
     if missing:
         return f"{rel_path}: missing required keys {missing}"
+    for key, (_required, typ, elem) in schema.items():
+        if key not in data:
+            continue
+        if not isinstance(data[key], typ):
+            return f"{rel_path}: {key} is {type(data[key]).__name__}, expected {typ.__name__}"
+        if elem is not None and not all(isinstance(v, elem) for v in data[key].values()):
+            return f"{rel_path}: {key} values must be {elem.__name__}"
     return None
 
 
@@ -197,12 +213,14 @@ def enumerate_members(backend_dir: str, tracked_clean: Optional[set] = None) -> 
     members: Dict[str, str] = {}
     unknown: List[str] = []
     for rel in sorted(candidates):
-        if rel in LIVE_DB_FILES or rel in tracked:
+        if rel in LIVE_DB_FILES:
             continue
         cls = classify(rel)
         if cls == "X":
             continue
         if cls == "U":
+            if rel in tracked:  # T: tracked, unmodified source only; known data classes are always captured (X-30)
+                continue
             unknown.append(rel)
         else:
             members[rel] = cls
@@ -246,6 +264,7 @@ def capture(
     *,
     tracked_clean: Optional[set] = None,
     _after_copy: Optional[Callable[[str, int], None]] = None,
+    check: Optional[Callable[[], None]] = None,
 ) -> Capture:
     """Capture a coherent classified artifact set into ``staging_root/run_id/attempt-N``."""
     members, unknown = enumerate_members(backend_dir, tracked_clean)
@@ -262,6 +281,8 @@ def capture(
         a = _hash_sources(backend_dir, rels)
         b: Dict[str, Tuple[str, int]] = {}
         for rel in rels:
+            if check is not None:  # X-33: deadline checked per file
+                check()
             dest = os.path.join(attempt_dir, *rel.split("/"))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             try:

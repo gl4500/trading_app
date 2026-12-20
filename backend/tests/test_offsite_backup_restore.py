@@ -4,6 +4,7 @@ import os
 import random
 import tempfile
 import unittest
+from unittest import mock
 
 from offsite_backup.backup import run_backup
 from offsite_backup.capture import sha256_file
@@ -185,7 +186,7 @@ class RestoreTests(unittest.TestCase):
         with open(base, "w") as f:
             json.dump({"version": 1, "entries": rep.discrepancies}, f)
         rep2 = restore(self.store, res.generation_id, self.target("t2"), expected_manifest_digest=res.manifest_digest,
-                       expected_source_sha=SRC.git_sha, baseline_path=base)
+                       expected_source_sha=SRC.git_sha, baseline_path=base, expected_baseline_sha256=sha256_file(base))
         self.assertEqual(rep2.label, "recovery-point")
         self.assertEqual(rep2.baseline_sha256, sha256_file(base))
 
@@ -202,7 +203,7 @@ class RestoreMutationGuidedTests(unittest.TestCase):
     def test_every_reserved_device_name_refused(self) -> None:
         for name in ("con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9", "COM3.txt", "Lpt5.log"):
             self.assertIsNotNone(validate_member_path(f"data/{name}", self.tmp.name), name)
-        for ok in ("com", "com10", "lpt0", "console", "auxiliary.json", "nullx"):
+        for ok in ("com", "com0", "com10", "lpt0", "lpt10", "console", "auxiliary.json", "nullx"):
             self.assertIsNone(validate_member_path(f"data/{ok}", self.tmp.name), ok)
 
     def test_each_unsafe_character_alone_refused(self) -> None:
@@ -327,13 +328,224 @@ class RestoreMutationGuidedTests(unittest.TestCase):
             if other == res.generation_id:
                 continue
             store2 = self.store_manifest(other, canonical_bytes(m))
-            with self.assertRaises(RestoreRefused):
+            with self.assertRaisesRegex(RestoreRefused, "generation_id does not match"):
                 restore(store2, other, self.target(), expected_manifest_digest=None, expected_source_sha=None)
 
     def test_tier1_values_are_exact_bools_on_success(self) -> None:
         rep = self.drill(self.backup())
         for k in ("R1_bytes", "R2_integrity", "R3_foreign_keys", "R4_facts", "R5_validators", "R7_source_clean"):
             self.assertIs(rep.tier1[k], True, k)
+
+
+class BaselineApprovalTests(unittest.TestCase):
+    """X-32: a baseline promotes only when its approved digest matches and its schema is valid."""
+    setUp, tearDown = RestoreTests.setUp, RestoreTests.tearDown
+    backup, target = RestoreTests.backup, RestoreTests.target
+
+    def prepared(self):
+        add_trade(os.path.join(self.backend, "trading.db"), 1, "AAA", "SELL", 2, 12, "2026-12-03T10:00:00")
+        res = self.backup()
+        rep = restore(self.store, res.generation_id, self.target("t0"), expected_manifest_digest=res.manifest_digest,
+                      expected_source_sha=SRC.git_sha)
+        self.assertEqual(rep.label, "structural-recovery")
+        return res, rep.discrepancies
+
+    def write(self, obj) -> str:
+        p = os.path.join(self.tmp.name, f"b{abs(hash(json.dumps(obj, default=str)))}.json")
+        with open(p, "w") as f:
+            json.dump(obj, f)
+        return p
+
+    def drill(self, res, base, expected, name="t"):
+        return restore(self.store, res.generation_id, self.target(name), expected_manifest_digest=res.manifest_digest,
+                       expected_source_sha=SRC.git_sha, baseline_path=base, expected_baseline_sha256=expected)
+
+    def test_approved_baseline_promotes(self) -> None:
+        res, d = self.prepared()
+        base = self.write({"version": 1, "entries": d})
+        self.assertEqual(self.drill(res, base, sha256_file(base)).label, "recovery-point")
+
+    def test_baseline_without_approved_digest_refused(self) -> None:
+        res, d = self.prepared()
+        base = self.write({"version": 1, "entries": d})
+        with self.assertRaises(RestoreRefused):
+            self.drill(res, base, None)
+
+    def test_baseline_changed_after_approval_refused(self) -> None:
+        res, d = self.prepared()
+        base = self.write({"version": 1, "entries": d})
+        approved = sha256_file(base)
+        with open(base, "a") as f:
+            f.write(" ")
+        with self.assertRaises(RestoreRefused):
+            self.drill(res, base, approved)
+        with self.assertRaises(RestoreRefused):
+            self.drill(res, base, "0" * 64, "t2")
+
+    def test_malformed_baselines_refused(self) -> None:
+        res, d = self.prepared()
+        e = dict(d[0])
+        bad = [
+            {"version": "1", "entries": d}, {"version": 0, "entries": d}, {"version": True, "entries": d},
+            {"version": 1, "entries": {}}, {"version": 1}, [d],
+            {"version": 1, "entries": ["x"]},
+            {"version": 1, "entries": [{**e, "tolerance": float("inf")}]},
+            {"version": 1, "entries": [{**e, "tolerance": -0.1}]},
+            {"version": 1, "entries": [{**e, "tolerance": True}]},
+            {"version": 1, "entries": [{**e, "tolerance": "0.1"}]},
+            {"version": 1, "entries": [{k: v for k, v in e.items() if k != "check"}]},
+        ]
+        for i, obj in enumerate(bad):
+            base = self.write(obj)
+            with self.assertRaises(RestoreRefused, msg=repr(obj)[:80]):
+                self.drill(res, base, sha256_file(base), f"m{i}")
+
+    def test_nonfinite_expected_or_observed_refused(self) -> None:
+        res, d = self.prepared()
+        for i, (k, v) in enumerate((("expected", float("nan")), ("observed", float("inf")), ("expected", "1"))):
+            base = self.write({"version": 1, "entries": [{**d[0], k: v}]})
+            with self.assertRaises(RestoreRefused, msg=f"{k}={v}"):
+                self.drill(res, base, sha256_file(base), f"n{i}")
+
+    def test_nan_tolerance_never_matches(self) -> None:
+        from offsite_backup.labels import baseline_matches
+        from offsite_backup.labels import Discrepancy
+        dd = Discrepancy("cash", 1, None, "lag-explained", 100.0, 90.0)
+        for tol in (float("nan"), float("inf"), -1.0, True, "1"):
+            self.assertFalse(baseline_matches(dd, {**dd.to_dict(), "observed": 5.0, "tolerance": tol}), tol)
+
+
+class RestoreRound3GapTests(unittest.TestCase):
+    """X-34 round 3: survivors that exposed untested restore branches."""
+    setUp, tearDown = RestoreTests.setUp, RestoreTests.tearDown
+    backup, target, manifest = RestoreTests.backup, RestoreTests.target, RestoreTests.manifest
+
+    def drill(self, store, gid, digest, name="t", **kw):
+        return restore(store, gid, self.target(name), expected_manifest_digest=digest,
+                       expected_source_sha=SRC.git_sha, **kw)
+
+    def republish(self, m):
+        """A store holding every object of self.store plus the tampered manifest ``m``."""
+        import shutil
+        root = os.path.join(self.tmp.name, f"store_r{random.randrange(10 ** 9)}")
+        shutil.copytree(os.path.join(self.tmp.name, "store"), root)
+        store2 = LocalDirStore(root)
+        mp = os.path.join(root, *manifest_key(m["generation_id"]).split("/"))
+        with open(mp, "wb") as f:
+            f.write(canonical_bytes(m))
+        return store2, manifest_digest(m)
+
+    def test_non_string_member_path_is_a_problem_not_a_crash(self) -> None:
+        for bad in (123, None, b"data/x"):
+            self.assertIsNotNone(validate_member_path(bad, self.tmp.name), bad)
+
+    def test_invalid_required_state_with_intact_bytes_fails_r5(self) -> None:
+        with open(os.path.join(self.backend, "learning.json"), "w") as f:
+            f.write('{"profitable_trades": {}, "loss_trades": []}')
+        with mock.patch("offsite_backup.capture.validate_member", return_value=None):  # bypass the capture gate
+            res = self.backup()
+        rep = self.drill(self.store, res.generation_id, res.manifest_digest)
+        self.assertIs(rep.tier1["R1_bytes"], True)
+        self.assertIs(rep.tier1["R5_validators"], False)
+        self.assertEqual(rep.label, "failed")
+        self.assertTrue(any("learning.json" in f for f in rep.failures))
+
+    def test_db_facts_mismatch_with_intact_bytes_fails_r4(self) -> None:
+        res = self.backup()
+        m = self.manifest(res.generation_id)
+        tables = m["db"]["facts"]["tables"]
+        name = sorted(tables)[0]
+        tables[name]["rows"] = tables[name]["rows"] + 1
+        store2, digest = self.republish(m)
+        rep = self.drill(store2, res.generation_id, digest)
+        self.assertIs(rep.tier1["R1_bytes"], True)
+        self.assertIs(rep.tier1["R4_facts"], False)
+        self.assertEqual(rep.label, "failed")
+
+    def test_integrity_check_not_ok_fails_r2(self) -> None:
+        import sqlite3
+        res = self.backup()
+        real = sqlite3.connect
+
+        class Con:
+            def __init__(self, c, msg):
+                self.c, self.msg = c, msg
+
+            def execute(self, sql, *a):
+                if sql.strip().upper() == "PRAGMA INTEGRITY_CHECK":
+                    return self.c.execute("SELECT ?", (self.msg,))
+                return self.c.execute(sql, *a)
+
+            def __getattr__(self, k):
+                return getattr(self.c, k)
+
+        for i, msg in enumerate(("row 1 missing from index i", "*** in database main ***", "ok ")):
+            with mock.patch("offsite_backup.restore.sqlite3.connect", lambda *a, m=msg, **k: Con(real(*a, **k), m)):
+                rep = self.drill(self.store, res.generation_id, res.manifest_digest, f"i{i}")
+            self.assertIs(rep.tier1["R2_integrity"], False, msg)
+            self.assertEqual(rep.label, "failed")
+
+    def test_same_size_corrupt_object_fails_r1_either_sha_order(self) -> None:
+        res = self.backup()
+        m = self.manifest(res.generation_id)
+        rel, e = next((r, a) for r, a in sorted(m["artifacts"].items()) if a["size"] > 0)
+        path = os.path.join(self.tmp.name, "store", *object_key(e["sha256"]).split("/"))
+        with open(path, "rb") as f:
+            orig = f.read()
+        import hashlib
+        found = {}
+        for b in range(256):
+            cand = bytes([b]) + orig[1:]
+            h = hashlib.sha256(cand).hexdigest()
+            if h != e["sha256"]:
+                found.setdefault(h > e["sha256"], cand)
+            if len(found) == 2:
+                break
+        for i, (above, cand) in enumerate(sorted(found.items())):
+            with open(path, "wb") as f:
+                f.write(cand)
+            rep = self.drill(self.store, res.generation_id, res.manifest_digest, f"c{i}")
+            self.assertIs(rep.tier1["R1_bytes"], False, f"sha above={above}")
+            self.assertIn(f"object bytes mismatch: {rel}", rep.failures)
+
+    def test_baseline_digest_order_and_non_json(self) -> None:
+        res = self.backup()
+        base = os.path.join(self.tmp.name, "b.json")
+        with open(base, "w") as f:
+            json.dump({"version": 1, "entries": []}, f)
+        for i, wrong in enumerate(("0" * 64, "f" * 64)):
+            with self.assertRaisesRegex(RestoreRefused, "approved digest"):
+                self.drill(self.store, res.generation_id, res.manifest_digest, f"b{i}", baseline_path=base,
+                           expected_baseline_sha256=wrong)
+        with open(base, "w") as f:
+            f.write("{not json")
+        with self.assertRaisesRegex(RestoreRefused, "not JSON"):
+            self.drill(self.store, res.generation_id, res.manifest_digest, "bj", baseline_path=base,
+                       expected_baseline_sha256=sha256_file(base))
+
+    def test_case_collision_detected_for_every_non_model_class(self) -> None:
+        res = self.backup()
+        m = self.manifest(res.generation_id)
+        classes = sorted({a["class"] for a in m["artifacts"].values()} - {"M"})
+        self.assertTrue({"D", "H"} <= set(classes), classes)
+        for cls in classes:
+            m2 = json.loads(json.dumps(m))
+            rel, e = next((r, a) for r, a in sorted(m2["artifacts"].items()) if a["class"] == cls)
+            m2["artifacts"][rel.upper()] = dict(e)
+            store2, digest = self.republish(m2)
+            with self.assertRaisesRegex(RestoreRefused, "duplicate destination", msg=cls):
+                self.drill(store2, res.generation_id, digest, f"cc{cls}", include_models=False)
+
+    def test_model_destination_collision(self) -> None:
+        res = self.backup()
+        m = self.manifest(res.generation_id)
+        mrel, me = next((r, a) for r, a in sorted(m["artifacts"].items()) if a["class"] == "M")
+        m["artifacts"][f"inspection_models/{mrel}"] = {**me, "class": "D"}
+        store2, digest = self.republish(m)
+        with self.assertRaisesRegex(RestoreRefused, "duplicate destination"):
+            self.drill(store2, res.generation_id, digest, "d1", include_models=True)
+        rep = self.drill(store2, res.generation_id, digest, "d2", include_models=False)  # models not written: no clash
+        self.assertFalse(os.path.exists(os.path.join(self.target("d2"), "data", "models")))
 
 
 if __name__ == "__main__":
