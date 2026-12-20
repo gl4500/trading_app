@@ -20,6 +20,17 @@ table in the same change that adds or retires a test module.
 | `agents/agent_utils.py` | `test_agent_utils.py` | ✅ covered |
 | `agents/base_agent.py` | `test_signals_and_drift.py` | ✅ covered |
 | `database.py` | `test_database.py` | ✅ covered |
+| `offsite_backup/db_snapshot.py` | `test_offsite_backup_db_snapshot.py` (SA-1) | ✅ covered |
+| `offsite_backup/store.py` | `test_offsite_backup_store.py` (SA-7, SA-8) | ✅ covered |
+| `offsite_backup/capture.py` | `test_offsite_backup_capture.py` (SA-2..SA-5) | ✅ covered |
+| `offsite_backup/manifest.py` | `test_offsite_backup_manifest.py` (SA-8, SA-10) | ✅ covered |
+| `offsite_backup/publish.py` | `test_offsite_backup_publish.py` (SA-6..SA-8) | ✅ covered |
+| `offsite_backup/labels.py` | `test_offsite_backup_labels.py` (SA-11) | ✅ covered |
+| `offsite_backup/restore.py`, `backup.py` | `test_offsite_backup_restore.py` (SA-9..SA-11) | ✅ covered |
+| `offsite_backup/lock.py` | `test_offsite_backup_lock.py` (SA-12; same-session only, cross-session = operator check) | ✅ covered |
+| `offsite_backup/status.py`, `__main__.py` | `test_offsite_backup_cli.py` (SA-12) | ✅ covered |
+| `offsite_backup` (connected workflow) | `test_offsite_backup_e2e.py` | ✅ covered |
+| `offsite_backup` (Hypothesis properties) | `test_offsite_backup_properties.py` (isolated tool venv only; skipped in runtime) | ✅ covered |
 | `agents/mean_reversion_agent.py` | `test_mean_reversion_agent.py` | ✅ covered |
 | `agents/tech_agent.py` | `test_tech_agent.py` | ✅ covered |
 | `agents/claude_agent.py` | `test_claude_agent.py` | ✅ covered |
