@@ -488,6 +488,36 @@ class CaptureMutationGuidedTests(unittest.TestCase):
         with mock.patch.object(c.subprocess, "run", fake):
             self.assertEqual(c._tracked_clean(self.backend), set())
 
+    def test_live_db_never_hides_files_sorted_after_it(self) -> None:
+        """Skipping trading.db must not end enumeration: an unknown file sorting after it still refuses."""
+        with open(os.path.join(self.backend, "trading.db"), "wb") as f:
+            f.write(b"x")
+        with open(os.path.join(self.backend, "zzz_new.json"), "w") as f:
+            f.write("{}")
+        with self.assertRaises(CaptureRefused) as cm:
+            self.run_capture()
+        self.assertIn("zzz_new.json", str(cm.exception))
+
+    def test_file_entry_is_frozen(self) -> None:
+        from dataclasses import FrozenInstanceError
+        from offsite_backup.capture import FileEntry
+        e = FileEntry(sha256="a" * 64, size=1, cls="S")
+        with self.assertRaises(FrozenInstanceError):
+            e.size = 2  # type: ignore[misc]
+
+    def test_only_meta_json_sidecars_are_paired(self) -> None:
+        """A model whose name is another model's name plus 10 characters is not treated as its sidecar."""
+        models = os.path.join(self.backend, "data", "models")
+        model = os.path.join(models, "m.json")
+        lookalike = model + ".backup.js"  # same length suffix as ".meta.json"
+        with open(lookalike, "w") as f:
+            f.write("{}")
+        now = time.time()
+        os.utime(lookalike, (now - 10 * 86400, now - 10 * 86400))  # far older than the model
+        os.utime(model, (now, now))
+        os.utime(model + ".meta.json", (now, now))
+        self.assertEqual([d for d in self.run_capture().diagnostics if d["kind"] == "suspect_pair"], [])
+
     def test_sidecar_newer_than_model_is_not_suspect(self) -> None:
         model = os.path.join(self.backend, "data", "models", "m.json")
         now = time.time()
