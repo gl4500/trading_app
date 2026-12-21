@@ -118,6 +118,20 @@ class E2ETests(unittest.TestCase):
         self.assertIn("data/module.py", b.stderr)
 
 
+class ModuleEntryPointTests(unittest.TestCase):
+    """`python -m offsite_backup` must actually run main(). The e2e runs inject a test mutex through a wrapper, so
+    this checks the real module entry point; `status` takes no lock, so it is safe on every platform."""
+
+    def test_python_dash_m_runs_main(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        backend = build_backend_with_ledger(tmp.name)
+        r = subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", backend, "status"],
+                           cwd=BACKEND, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stale", json.loads(r.stdout))
+
+
 class TestLockIsolationTests(unittest.TestCase):
     """Root cause of a 2026-12-20 flake: concurrent test runs shared the production mutex and one saw
     skipped-overlap (exit 3). Test runs now use a session-local test mutex instead."""
@@ -256,6 +270,9 @@ class SourceChangesParserTests(unittest.TestCase):
             "RM backend/data/models/m.py\0backend/main.py\0": ["backend/main.py"],
             "C  backend/data/models/copy.py\0backend/data/module.py\0": [],  # copy: the source file is still in place
             "R  docs/x.md\0README.md\0": ["docs/x.md", "README.md"],
+            # worktree-column renames (git shows " R" for intent-to-add renames): status is both columns
+            " R backend/data/sectors.json\0backend/data/agent_picks.json\0": [],
+            " R backend/data/models/module.py\0backend/data/module.py\0": ["backend/data/module.py"],
         }
         for z, expected in cases.items():
             self.assertEqual(source_changes(z), expected, z)
