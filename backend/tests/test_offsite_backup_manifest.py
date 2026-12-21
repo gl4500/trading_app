@@ -1,5 +1,6 @@
 """SA-8/SA-10 inputs: manifest identity, canonical form, validation."""
 import copy
+import json
 import random
 import unittest
 from datetime import datetime, timezone
@@ -133,6 +134,24 @@ class ManifestMutationGuidedTests(unittest.TestCase):
         for name, mut in cases.items():
             self.assertTrue(self.bad(mut), name)
         self.assertEqual(self.bad(lambda m: m["artifacts"]["learning.json"].__setitem__("size", 0)), [])
+
+
+class ManifestFormatWireTypeTests(unittest.TestCase):
+    """X-34 (Codex job d28166d6): the wire contract for "format" is an exact JSON integer equal to MANIFEST_FORMAT."""
+
+    def test_exact_integer_format_accepted(self) -> None:
+        m = json.loads(json.dumps(sample_manifest()))  # as restore sees it: parsed from JSON
+        self.assertEqual(m["format"], 3)
+        self.assertEqual(validate_manifest(m), [])
+
+    def test_non_integer_or_wrong_format_refused(self) -> None:
+        for raw in ("3.0", "true", "false", '"3"', "4", "2", "null", "3.5", "1e0", "[3]"):
+            m = json.loads(json.dumps(sample_manifest()))
+            m["format"] = json.loads(raw)
+            self.assertTrue(any("format" in p for p in validate_manifest(m)), raw)
+        m = json.loads(json.dumps(sample_manifest()))
+        del m["format"]
+        self.assertTrue(any("format" in p for p in validate_manifest(m)))
 
 
 class ManifestRound3GapTests(unittest.TestCase):

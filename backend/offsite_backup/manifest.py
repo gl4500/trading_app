@@ -76,8 +76,9 @@ def validate_manifest(m: object) -> List[str]:
     if not isinstance(m, dict):
         return ["manifest is not an object"]
     errs: List[str] = []
-    if m.get("format") != MANIFEST_FORMAT:
-        errs.append(f"unsupported format {m.get('format')!r}")
+    fmt = m.get("format")
+    if type(fmt) is not int or fmt != MANIFEST_FORMAT:  # exact JSON integer: no float 3.0, bool or string (X-34)
+        errs.append(f"unsupported format {fmt!r}")
     gid = m.get("generation_id")
     if not isinstance(gid, str) or not GENERATION_ID_RE.match(gid):
         errs.append("bad generation_id")
