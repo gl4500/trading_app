@@ -25,6 +25,9 @@ from .store import LocalDirStore, R2Store
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_OVERLAP = 0, 1, 2, 3
 R2_KEYS = ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
 RUN_TIMEOUT_SECONDS = 60 * 60
+# Test-only lock names: subprocess tests use their own session-local mutex so they never contend with
+# each other or with a real backup. Only names with this prefix are accepted, and only for a local store.
+TEST_LOCK_PREFIX = "Local\\trading_app_offsite_backup_test_"
 
 
 class RunTimeout(Exception):
@@ -140,6 +143,7 @@ def cmd_restore(args, paths: Paths, drill: bool) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="offsite_backup")
     p.add_argument("--backend-dir", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    p.add_argument("--lock-name", default=None, help=argparse.SUPPRESS)  # test only; local store only
     sub = p.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("backup")
     b.add_argument("--store", required=True)
@@ -168,7 +172,13 @@ def main(argv: Optional[List[str]] = None, lock: Optional[NamedMutexLock] = None
         st["stale"] = is_stale(st)
         print(json.dumps(st, indent=2, sort_keys=True))
         return EXIT_OK
-    lock = lock if lock is not None else NamedMutexLock()
+    if args.lock_name is not None:
+        if not args.lock_name.startswith(TEST_LOCK_PREFIX) or not args.store.startswith("local:"):
+            print(json.dumps({"result": "refused", "error": "--lock-name is test only: needs the "
+                              f"{TEST_LOCK_PREFIX} prefix and a local store"}), file=sys.stderr)
+            return EXIT_REFUSED
+    if lock is None:
+        lock = NamedMutexLock(args.lock_name) if args.lock_name is not None else NamedMutexLock()
     try:
         state = lock.acquire()
     except LockUnavailable as e:

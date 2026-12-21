@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from offsite_backup import __main__ as cli
-from offsite_backup.lock import ACQUIRED, BUSY
+from offsite_backup.lock import ACQUIRED, BUSY, MUTEX_NAME
 from offsite_backup.manifest import SourceIdentity
 from offsite_backup.status import append_skip, is_stale, write_status
 from tests.offsite_backup_fixtures import build_backend_with_ledger
@@ -354,6 +354,52 @@ class StatusRound3GapTests(unittest.TestCase):
         self.assertEqual((merged["last_success_generation"], merged["last_drill_label"]), ("g1", "recovery-point"))
         with open(self.path) as f:
             self.assertEqual(json.load(f)["last_success_generation"], "g1")
+
+
+class TestLockNameTests(unittest.TestCase):
+    """Test-only lock name: lets subprocess tests avoid the production mutex; never usable for R2."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.backend = build_backend_with_ledger(self.tmp.name)
+        self.store = os.path.join(self.tmp.name, "store")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_main(self, *argv):
+        made = []
+
+        class Recorder(FakeLock):
+            def __init__(self, name=MUTEX_NAME):
+                super().__init__()
+                made.append(name)
+        err = io.StringIO()
+        with mock.patch.object(cli, "NamedMutexLock", Recorder), redirect_stderr(err), redirect_stdout(io.StringIO()), \
+                mock.patch.object(cli, "source_identity", return_value=SRC), \
+                mock.patch("offsite_backup.capture._tracked_clean", return_value=TRACKED):
+            code = cli.main(["--backend-dir", self.backend, *argv])
+        return code, made, err.getvalue()
+
+    def test_default_uses_production_mutex(self) -> None:
+        code, made, _ = self.run_main("backup", "--store", f"local:{self.store}")
+        self.assertEqual((code, made), (0, [MUTEX_NAME]))
+
+    def test_prefixed_test_name_with_local_store(self) -> None:
+        name = cli.TEST_LOCK_PREFIX + "abc123"
+        code, made, err = self.run_main("--lock-name", name, "backup", "--store", f"local:{self.store}")
+        self.assertEqual((code, made), (0, [name]), err)
+
+    def test_other_names_or_r2_refused_before_any_lock(self) -> None:
+        for argv in (["--lock-name", "Global\\trading_app_offsite_backup", "backup", "--store", f"local:{self.store}"],
+                     ["--lock-name", "Local\\other", "backup", "--store", f"local:{self.store}"],
+                     ["--lock-name", cli.TEST_LOCK_PREFIX + "x", "backup", "--store", "r2"],
+                     ["--lock-name", cli.TEST_LOCK_PREFIX + "x", "inspect", "--store", "r2", "--generation", "g",
+                      "--target", os.path.join(self.tmp.name, "t")]):
+            code, made, err = self.run_main(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(made, [], argv)
+            self.assertIn("--lock-name", json.loads(err)["error"])
 
 
 if __name__ == "__main__":

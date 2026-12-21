@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
+from offsite_backup.__main__ import TEST_LOCK_PREFIX
 from tests.offsite_backup_fixtures import add_trade, build_backend_with_ledger
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +27,13 @@ def tree_digest(root: str) -> dict:
             with open(p, "rb") as f:
                 out[os.path.relpath(p, root)] = hashlib.sha256(f.read()).hexdigest()
     return out
+
+
+def run_cli(backend: str, *argv: str) -> subprocess.CompletedProcess:
+    """Run the CLI with its own session-local test mutex, so concurrent test runs never contend."""
+    lock = TEST_LOCK_PREFIX + uuid.uuid4().hex
+    return subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", backend, "--lock-name", lock,
+                           *argv], cwd=BACKEND, capture_output=True, text=True, timeout=300)
 
 
 def git(repo: str, *args: str) -> str:
@@ -54,8 +63,7 @@ class E2ETests(unittest.TestCase):
         self.tmp.cleanup()
 
     def cli(self, *argv: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", self.backend, *argv],
-                              cwd=BACKEND, capture_output=True, text=True, timeout=300)
+        return run_cli(self.backend, *argv)
 
     def test_e2e_backup_drill_local(self) -> None:
         add_trade(os.path.join(self.backend, "trading.db"), 1, "AAA", "SELL", 2, 12, "2026-12-03T10:00:00")
@@ -92,6 +100,36 @@ class E2ETests(unittest.TestCase):
         b = self.cli("backup", "--store", f"local:{self.store}")
         self.assertEqual(b.returncode, 2, b.stderr)
         self.assertIn("data/module.py", b.stderr)
+
+
+class TestLockIsolationTests(unittest.TestCase):
+    """Root cause of a 2026-12-20 flake: concurrent test runs shared the production mutex and one saw
+    skipped-overlap (exit 3). Test runs now use a session-local test mutex instead."""
+
+    @unittest.skipUnless(sys.platform == "win32", "named mutex is Windows-only")
+    def test_backup_succeeds_while_production_mutex_is_held(self) -> None:
+        from offsite_backup.lock import BUSY, NamedMutexLock
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = os.path.join(tmp.name, "repo")
+        os.makedirs(repo)
+        backend = build_backend_with_ledger(repo)
+        with open(os.path.join(backend, "requirements.txt"), "w") as f:
+            f.write("boto3==1.42.83\n")
+        with open(os.path.join(repo, ".gitignore"), "w") as f:
+            f.write("backend/*.json\nbackend/trading.db*\nbackend/data/history/\nbackend/data/trade_history/\n"
+                    "backend/data/models/\nbackend/data/__pycache__/\nbackend/offsite_backup_*\nbackend/.offsite*\n")
+        git(repo, "init", "-q")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "fixture")
+        held = NamedMutexLock()
+        if held.acquire() == BUSY:
+            self.skipTest("production mutex is in use by another process")
+        try:
+            b = run_cli(backend, "backup", "--store", "local:" + os.path.join(tmp.name, "store"))
+        finally:
+            held.release()
+        self.assertEqual(b.returncode, 0, b.stderr)
 
 
 class SourceIdentityTests(unittest.TestCase):
@@ -150,16 +188,13 @@ class SourceIdentityTests(unittest.TestCase):
     def test_runtime_changes_then_drill_is_not_failed(self) -> None:
         self.edit("backend/risk_assessment.json", '{"trade_log": {"x": []}, "regime_log": []}')
         store = os.path.join(self.tmp.name, "store")
-        b = subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", self.backend, "backup",
-                            "--store", f"local:{store}"], cwd=BACKEND, capture_output=True, text=True, timeout=300)
+        b = run_cli(self.backend, "backup", "--store", f"local:{store}")
         self.assertEqual(b.returncode, 0, b.stderr)
         with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:
             st = json.load(f)
-        d = subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", self.backend, "drill",
-                            "--store", f"local:{store}", "--generation", st["last_success_generation"],
-                            "--target", os.path.join(self.tmp.name, "t"), "--expect-digest",
-                            st["last_success_digest"], "--expect-sha", git(self.repo, "rev-parse", "HEAD")],
-                           cwd=BACKEND, capture_output=True, text=True, timeout=300)
+        d = run_cli(self.backend, "drill", "--store", f"local:{store}", "--generation",
+                    st["last_success_generation"], "--target", os.path.join(self.tmp.name, "t"),
+                    "--expect-digest", st["last_success_digest"], "--expect-sha", git(self.repo, "rev-parse", "HEAD"))
         rep = json.loads(d.stdout)
         self.assertIs(rep["tier1"]["R7_source_clean"], True)
         self.assertNotEqual(rep["label"], "failed")
