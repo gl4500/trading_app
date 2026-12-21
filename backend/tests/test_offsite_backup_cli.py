@@ -146,6 +146,7 @@ class CliTests(unittest.TestCase):
             code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
             self.assertEqual(code, 0, err)
             gens.append(self.status()["last_success_generation"])
+            self.assertIs(self.status()["stale"], False)  # the written record itself, not the status command
         self.assertEqual(len(set(gens)), 3)
         self.assertTrue(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
 

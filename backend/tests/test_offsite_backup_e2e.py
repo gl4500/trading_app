@@ -228,6 +228,18 @@ class BackupRound3GapTests(unittest.TestCase):
             with self.assertRaises(b.SourceIdentityError):
                 b.source_identity("C:/nowhere")
 
+    def test_repo_without_commits_raises(self) -> None:
+        """rev-parse HEAD fails on an unborn branch while git status succeeds: never build an identity."""
+        from offsite_backup import backup as b
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.makedirs(os.path.join(tmp.name, "backend"))
+        with open(os.path.join(tmp.name, "backend", "requirements.txt"), "w") as f:
+            f.write("boto3==1.42.83\n")  # everything else an identity needs is present
+        git(tmp.name, "init", "-q")
+        with self.assertRaises(b.SourceIdentityError):
+            b.source_identity(tmp.name)
+
     def test_parser_short_entries_and_one_char_paths(self) -> None:
         from offsite_backup.backup import source_changes
         self.assertEqual(source_changes(" M a"), ["a"])
