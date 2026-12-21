@@ -547,6 +547,21 @@ class RestoreRound3GapTests(unittest.TestCase):
         rep = self.drill(store2, res.generation_id, digest, "d2", include_models=False)  # models not written: no clash
         self.assertFalse(os.path.exists(os.path.join(self.target("d2"), "data", "models")))
 
+    def test_state_artifact_named_like_the_restored_db_refused_before_any_write(self) -> None:
+        """X-34 (Codex job 3cb1eb45): an S artifact at the reserved DB destination is refused before the target
+        is created; it must never be downloaded over the restored trading.db."""
+        res = self.backup()
+        m = self.manifest(res.generation_id)
+        srel, se = next((r, a) for r, a in sorted(m["artifacts"].items()) if a["class"] == "S")
+        for name in ("trading.db", "TRADING.DB"):
+            m2 = json.loads(json.dumps(m))
+            m2["artifacts"][name] = dict(se)
+            store2, digest = self.republish(m2)
+            target = self.target("s_" + name.replace(".", "_"))
+            with self.assertRaisesRegex(RestoreRefused, "duplicate destination", msg=name):
+                self.drill(store2, res.generation_id, digest, os.path.basename(target), include_models=False)
+            self.assertFalse(os.path.exists(target), name)
+
 
 if __name__ == "__main__":
     unittest.main()

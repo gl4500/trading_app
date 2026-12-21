@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from offsite_backup import __main__ as cli
-from offsite_backup.lock import ACQUIRED, BUSY, MUTEX_NAME
+from offsite_backup.lock import ACQUIRED, BUSY, MUTEX_NAME, NamedMutexLock
 from offsite_backup.manifest import SourceIdentity
 from offsite_backup.status import append_skip, is_stale, write_status
 from tests.offsite_backup_fixtures import build_backend_with_ledger
@@ -357,8 +357,9 @@ class StatusRound3GapTests(unittest.TestCase):
             self.assertEqual(json.load(f)["last_success_generation"], "g1")
 
 
-class TestLockNameTests(unittest.TestCase):
-    """Test-only lock name: lets subprocess tests avoid the production mutex; never usable for R2."""
+class ProductionLockTests(unittest.TestCase):
+    """X-35: the production CLI always takes the production mutex; no argument can substitute another one.
+    Tests that need a private mutex inject it through main(lock=...) from test code, never through the CLI."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -372,9 +373,9 @@ class TestLockNameTests(unittest.TestCase):
         made = []
 
         class Recorder(FakeLock):
-            def __init__(self, name=MUTEX_NAME):
+            def __init__(self, *args, **kwargs):
                 super().__init__()
-                made.append(name)
+                made.append((args, kwargs))
         err = io.StringIO()
         with mock.patch.object(cli, "NamedMutexLock", Recorder), redirect_stderr(err), redirect_stdout(io.StringIO()), \
                 mock.patch.object(cli, "source_identity", return_value=SRC), \
@@ -384,24 +385,18 @@ class TestLockNameTests(unittest.TestCase):
 
     def test_default_uses_production_mutex(self) -> None:
         code, made, _ = self.run_main("backup", "--store", f"local:{self.store}")
-        self.assertEqual((code, made), (0, [MUTEX_NAME]))
+        self.assertEqual(code, 0)
+        self.assertEqual(made, [((), {})])  # constructed with no name: the class default
+        self.assertEqual(NamedMutexLock.__init__.__defaults__[0], MUTEX_NAME)
 
-    def test_prefixed_test_name_with_local_store(self) -> None:
-        name = cli.TEST_LOCK_PREFIX + "abc123"
-        code, made, err = self.run_main("--lock-name", name, "backup", "--store", f"local:{self.store}")
-        self.assertEqual((code, made), (0, [name]), err)
-
-    def test_other_names_or_r2_refused_before_any_lock(self) -> None:
-        for argv in (["--lock-name", "Global\\trading_app_offsite_backup", "backup", "--store", f"local:{self.store}"],
-                     ["--lock-name", "Local\\other", "backup", "--store", f"local:{self.store}"],
-                     ["--lock-name", cli.TEST_LOCK_PREFIX + "x", "backup", "--store", "r2"],
-                     ["--lock-name", cli.TEST_LOCK_PREFIX + "x", "inspect", "--store", "r2", "--generation", "g",
-                      "--target", os.path.join(self.tmp.name, "t")]):
-            code, made, err = self.run_main(*argv)
-            self.assertEqual(code, 2, argv)
-            self.assertEqual(made, [], argv)
-            self.assertIn("--lock-name", json.loads(err)["error"])
-
+    def test_no_cli_option_can_substitute_the_mutex(self) -> None:
+        for argv in (["--lock-name", "Local\\trading_app_offsite_backup_test_x", "backup", "--store", f"local:{self.store}"],
+                     ["backup", "--lock-name", "Local\\x", "--store", f"local:{self.store}"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                cli.main(["--backend-dir", self.backend, *argv])
+            self.assertEqual(cm.exception.code, 2, argv)  # argparse: unrecognized argument
+        for action in cli.build_parser()._actions:
+            self.assertNotIn("lock", " ".join(action.option_strings).replace("hold-lock-seconds", ""))
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,23 +45,33 @@ def source_changes(porcelain_z: str) -> list:
     expected and is captured/validated as data, so it must not mark the source dirty. Everything
     else (code, config, requirements, files outside backend/) does.
     """
-    entries = porcelain_z.split("\0")
-    changed, skip_next = [], False
-    for entry in entries:
-        if skip_next:  # the original path of a rename/copy entry
-            skip_next = False
+    changed, original = [], None  # original: what the next -z field (a rename/copy source path) means
+    for entry in porcelain_z.split("\0"):
+        if original is not None:
+            # Rename: the original path no longer exists, so it is judged like any changed path (X-36).
+            # Copy: the original is untouched, so it is not a change.
+            if original == "R" and entry and not _is_runtime_path(entry):
+                changed.append(entry)
+            original = None
             continue
         if len(entry) < 4:
             continue
         status, path = entry[:2], entry[3:]
-        if "R" in status or "C" in status:
-            skip_next = True
-        if path.startswith("backend/"):
-            rel = path[len("backend/"):]
-            if rel in LIVE_DB_FILES or classify(rel) in RUNTIME_CLASSES:
-                continue
-        changed.append(path)
+        if "R" in status:
+            original = "R"
+        elif "C" in status:
+            original = "C"
+        if not _is_runtime_path(path):
+            changed.append(path)
     return changed
+
+
+def _is_runtime_path(path: str) -> bool:
+    """True for runtime-managed data under backend/ (live DB files or a runtime class), never for source."""
+    if not path.startswith("backend/"):
+        return False
+    rel = path[len("backend/"):]
+    return rel in LIVE_DB_FILES or classify(rel) in RUNTIME_CLASSES
 
 
 def run_backup(backend_dir: str, store: ObjectStore, staging_root: str, source: SourceIdentity,

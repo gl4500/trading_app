@@ -31,7 +31,7 @@ C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup status
 - **Exit codes:** 0 ok, 2 refused, 3 skipped-overlap (another run holds the lock), 1 any other failure.
 - **`--store local:<dir>`** gives a local store, for testing.
 - **`--hold-lock-seconds`** is a test-only flag, allowed only with a local store. It exists for the cross-session check below.
-- **`--lock-name`** (hidden, before the subcommand) is also test-only: it must start with `Local\trading_app_offsite_backup_test_` and is refused with any non-local store. Automated tests use it so concurrent test runs never share the production mutex (a 2026-12-20 flake). Real runs never pass it.
+- **No lock override on the command line (X-35).** The CLI always takes the production mutex. Automated end-to-end tests start the real CLI through a test-only wrapper that passes a session-local mutex to `main(lock=...)`, so concurrent test runs never contend; that seam is reachable only from Python test code.
 
 ## Labels (one table for drill, status and closure)
 

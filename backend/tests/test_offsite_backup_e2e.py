@@ -12,7 +12,6 @@ import unittest
 import uuid
 from unittest import mock
 
-from offsite_backup.__main__ import TEST_LOCK_PREFIX
 from tests.offsite_backup_fixtures import add_trade, build_backend_with_ledger
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +28,17 @@ def tree_digest(root: str) -> dict:
     return out
 
 
+# Test-only: runs the real CLI entry point in a subprocess with a session-local mutex injected through
+# main(lock=...). The production CLI has no option to change its mutex (X-35).
+TEST_LOCK_PREFIX = "Local\\trading_app_offsite_backup_test_"
+_CLI_WITH_TEST_LOCK = (
+    "import sys\n"
+    "from offsite_backup.__main__ import main\n"
+    "from offsite_backup.lock import NamedMutexLock\n"
+    "sys.exit(main(sys.argv[2:], lock=NamedMutexLock(sys.argv[1])))\n"
+)
+
+
 def run_cli(backend: str, *argv: str) -> subprocess.CompletedProcess:
     """Run the CLI with its own session-local test mutex, so concurrent test runs never contend.
 
@@ -38,8 +48,8 @@ def run_cli(backend: str, *argv: str) -> subprocess.CompletedProcess:
     if sys.platform != "win32":
         raise unittest.SkipTest("real CLI run needs the Windows named mutex (fails closed elsewhere, X-29)")
     lock = TEST_LOCK_PREFIX + uuid.uuid4().hex
-    return subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", backend, "--lock-name", lock,
-                           *argv], cwd=BACKEND, capture_output=True, text=True, timeout=300)
+    return subprocess.run([sys.executable, "-c", _CLI_WITH_TEST_LOCK, lock, "--backend-dir", backend, *argv],
+                          cwd=BACKEND, capture_output=True, text=True, timeout=300)
 
 
 def git(repo: str, *args: str) -> str:
@@ -184,6 +194,24 @@ class SourceIdentityTests(unittest.TestCase):
             self.edit(rel, "changed\n")
             self.assertTrue(source_identity(self.repo).dirty, rel)
 
+    def test_rename_source_to_runtime_location_is_dirty(self) -> None:
+        """X-36: moving a source module into a runtime-class folder removes it from its import location."""
+        from offsite_backup.backup import source_identity
+        git(self.repo, "mv", "-f", "backend/data/module.py", "backend/data/models/module.py")
+        self.assertIn("R", git(self.repo, "status", "--porcelain", "--untracked-files=no"))
+        self.assertTrue(source_identity(self.repo).dirty)
+
+    def test_rename_runtime_to_source_location_is_dirty(self) -> None:
+        from offsite_backup.backup import source_identity
+        git(self.repo, "mv", "backend/risk_assessment.json", "backend/data/new_module.py")
+        self.assertTrue(source_identity(self.repo).dirty)
+
+    def test_rename_runtime_to_runtime_stays_clean(self) -> None:
+        from offsite_backup.backup import source_identity
+        git(self.repo, "mv", "-f", "backend/data/agent_picks.json", "backend/data/sectors.json")
+        self.assertIn("R", git(self.repo, "status", "--porcelain", "--untracked-files=no"))
+        self.assertFalse(source_identity(self.repo).dirty)
+
     def test_tracked_clean_state_member_is_captured(self) -> None:
         from offsite_backup.capture import enumerate_members
         members, unknown = enumerate_members(self.backend)  # real git: risk_assessment.json is tracked and clean
@@ -212,10 +240,25 @@ class SourceChangesParserTests(unittest.TestCase):
         z = "\0".join([" M backend/data/agent_picks.json", " M backend/risk_assessment.json",
                         " M backend/trading.db", " M backend/data/history/AAA.parquet", "M  backend/main.py",
                         "R  backend/new.py", "backend/old.py", " M README.md", "", "x"])
-        self.assertEqual(source_changes(z), ["backend/main.py", "backend/new.py", "README.md"])
+        self.assertEqual(source_changes(z), ["backend/main.py", "backend/new.py", "backend/old.py", "README.md"])
         self.assertEqual(source_changes(""), [])
         self.assertEqual(source_changes(" M backend/data/module.py"), ["backend/data/module.py"])
         self.assertEqual(source_changes("C  backend/x.py\0backend/y.py\0 M backend/learning.json"), ["backend/x.py"])
+
+    def test_rename_evaluates_both_paths(self) -> None:
+        """X-36: a rename removes its original path, so both sides are judged; a copy leaves the original intact."""
+        from offsite_backup.backup import source_changes
+        cases = {  # porcelain -z (destination first, then original) -> source changes
+            "R  backend/data/models/module.py\0backend/data/module.py\0": ["backend/data/module.py"],  # source -> runtime
+            "R  backend/data/new_module.py\0backend/risk_assessment.json\0": ["backend/data/new_module.py"],  # runtime -> source
+            "R  backend/data/sectors.json\0backend/data/agent_picks.json\0": [],  # runtime -> runtime
+            "R  backend/data/history/B.parquet\0backend/data/history/A.parquet\0": [],
+            "RM backend/data/models/m.py\0backend/main.py\0": ["backend/main.py"],
+            "C  backend/data/models/copy.py\0backend/data/module.py\0": [],  # copy: the source file is still in place
+            "R  docs/x.md\0README.md\0": ["docs/x.md", "README.md"],
+        }
+        for z, expected in cases.items():
+            self.assertEqual(source_changes(z), expected, z)
 
 
 class BackupRound3GapTests(unittest.TestCase):

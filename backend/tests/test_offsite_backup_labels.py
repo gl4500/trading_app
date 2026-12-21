@@ -211,6 +211,20 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(_is_split_ratio(24, 0))
         self.assertFalse(_is_split_ratio(1e-7, 5))
 
+    def test_split_ratio_near_one_is_not_a_split(self) -> None:
+        """X-34 (Codex job e11f6175): a ratio just above 1 is near an integer but is never a split."""
+        from offsite_backup.labels import SHARE_TOL, _is_split_ratio
+        self.assertGreater(abs(1000.0005 - 1000), SHARE_TOL)  # a real share discrepancy, not rounding noise
+        self.assertFalse(_is_split_ratio(1000, 1000.0005))
+        self.assertFalse(_is_split_ratio(1000.0005, 1000))
+
+    def test_split_ratio_exact_lower_threshold_qualifies(self) -> None:
+        """X-34 (Codex job 864a7c6c): r equal to the computed 2 - 1e-9 threshold is accepted (>=, not >)."""
+        from offsite_backup.labels import _is_split_ratio
+        r = 2 - 1e-9
+        self.assertEqual(max(1, r) / min(1, r), r)  # division by 1 keeps the exact threshold value
+        self.assertTrue(_is_split_ratio(1, r))
+
     def results(self, trades, perf, positions):
         from offsite_backup.labels import _agent_results
         return {(r["check"], r["symbol"]): r for r in _agent_results(7, trades, perf, positions)}
