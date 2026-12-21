@@ -30,7 +30,13 @@ def tree_digest(root: str) -> dict:
 
 
 def run_cli(backend: str, *argv: str) -> subprocess.CompletedProcess:
-    """Run the CLI with its own session-local test mutex, so concurrent test runs never contend."""
+    """Run the CLI with its own session-local test mutex, so concurrent test runs never contend.
+
+    The real CLI needs the Windows named mutex; elsewhere it fails closed (lock_unavailable, X-29), so these
+    end-to-end runs are Windows-only. Portable coverage of the same paths uses a fake lock in test_offsite_backup_cli.
+    """
+    if sys.platform != "win32":
+        raise unittest.SkipTest("real CLI run needs the Windows named mutex (fails closed elsewhere, X-29)")
     lock = TEST_LOCK_PREFIX + uuid.uuid4().hex
     return subprocess.run([sys.executable, "-m", "offsite_backup", "--backend-dir", backend, "--lock-name", lock,
                            *argv], cwd=BACKEND, capture_output=True, text=True, timeout=300)
