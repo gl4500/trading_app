@@ -6,10 +6,15 @@ never printed; a missing key is reported by name only.
 """
 from __future__ import annotations
 
+import sys
+
+from ._bootstrap import REPO_ROOT, ensure_site_packages
+
+ensure_site_packages(REPO_ROOT, sys.path)  # before any import that needs the app's packages (scheduled task: no PYTHONPATH)
+
 import argparse
 import json
 import os
-import sys
 import time
 from dataclasses import asdict
 from typing import List, Optional
@@ -31,14 +36,21 @@ class RunTimeout(Exception):
     pass
 
 
+STATUS_FILES = {"r2": "offsite_backup_status.json", "local": "offsite_backup_status.local.json"}
+
+
 class Paths:
     def __init__(self, backend_dir: str) -> None:
         self.backend = os.path.abspath(backend_dir)
         self.repo = os.path.dirname(self.backend)
-        self.status = os.path.join(self.backend, "offsite_backup_status.json")
+        self.status = os.path.join(self.backend, STATUS_FILES["r2"])  # production record (the nightly R2 run)
         self.skips = os.path.join(self.backend, "offsite_backup_skips.log")
         self.owner = os.path.join(self.backend, ".offsite_backup.lock")
         self.staging = os.path.join(self.backend, ".offsite_staging")
+
+    def status_for(self, store_spec: str) -> str:
+        """Each store keeps its own record: a local-store test run never rewrites the production (R2) status."""
+        return os.path.join(self.backend, STATUS_FILES["local" if store_spec.startswith("local:") else "r2"])
 
 
 def make_store(spec: str, repo_dir: str):
@@ -77,6 +89,7 @@ def cmd_backup(args, paths: Paths, lock: NamedMutexLock) -> int:
             raise RunTimeout(f"run exceeded {timeout} s")
 
     attempt = {"last_attempt_utc": iso(utc_now())}
+    status_path = paths.status_for(args.store)
     try:
         store = make_store(args.store, paths.repo)
         if args.hold_lock_seconds:
@@ -90,7 +103,7 @@ def cmd_backup(args, paths: Paths, lock: NamedMutexLock) -> int:
             bytes_total, budget_note = store.total_bytes("", check=check), None
         except RunTimeout:
             bytes_total, budget_note = None, "budget listing stopped at the run deadline"
-        write_status(paths.status, {**attempt, "last_attempt_result": "ok", "last_error": None,
+        write_status(status_path, {**attempt, "last_attempt_result": "ok", "last_error": None,
                                     "last_success_utc": attempt["last_attempt_utc"],
                                     "last_success_generation": res.generation_id,
                                     "last_success_digest": res.manifest_digest,
@@ -106,13 +119,14 @@ def cmd_backup(args, paths: Paths, lock: NamedMutexLock) -> int:
         result, code, err = "failed", EXIT_FAIL, f"{type(e).__name__}: {e}"
     except Exception as e:  # noqa: BLE001 - record any other failure, then fail
         result, code, err = "failed", EXIT_FAIL, f"{type(e).__name__}"
-    merged = write_status(paths.status, {**attempt, "last_attempt_result": result, "last_error": err})
-    write_status(paths.status, {"stale": is_stale(merged)})
+    merged = write_status(status_path, {**attempt, "last_attempt_result": result, "last_error": err})
+    write_status(status_path, {"stale": is_stale(merged)})
     print(json.dumps({"result": result, "error": err}), file=sys.stderr)
     return code
 
 
 def cmd_restore(args, paths: Paths, drill: bool) -> int:
+    status_path = paths.status_for(args.store)
     try:
         store = make_store(args.store, paths.repo)
         rep = restore(store, args.generation, args.target,
@@ -122,7 +136,7 @@ def cmd_restore(args, paths: Paths, drill: bool) -> int:
                       expected_baseline_sha256=getattr(args, "baseline_sha256", None))
     except RestoreRefused as e:
         if drill:
-            write_status(paths.status, {"last_drill_utc": iso(utc_now()), "last_drill_label": "failed",
+            write_status(status_path, {"last_drill_utc": iso(utc_now()), "last_drill_label": "failed",
                                         "last_drill_generation": args.generation})
         print(json.dumps({"result": "refused", "label": "failed", "error": str(e)}), file=sys.stderr)
         return EXIT_REFUSED
@@ -130,7 +144,7 @@ def cmd_restore(args, paths: Paths, drill: bool) -> int:
         print(json.dumps({"result": "failed", "error": f"{type(e).__name__}: {e}"}), file=sys.stderr)
         return EXIT_FAIL
     if drill:
-        write_status(paths.status, {"last_drill_utc": iso(utc_now()), "last_drill_label": rep.label,
+        write_status(status_path, {"last_drill_utc": iso(utc_now()), "last_drill_label": rep.label,
                                     "last_drill_generation": rep.generation_id,
                                     "last_drill_baseline_sha256": rep.baseline_sha256})
     print(json.dumps(asdict(rep), default=str))
@@ -156,7 +170,8 @@ def build_parser() -> argparse.ArgumentParser:
             r.add_argument("--expect-sha", required=True)
             r.add_argument("--baseline")
             r.add_argument("--baseline-sha256", help="operator-approved sha256 of the baseline file")
-    sub.add_parser("status")
+    st = sub.add_parser("status")
+    st.add_argument("--store", default="r2", help="which record to show: r2 (default, production) or local:<dir>")
     return p
 
 
@@ -164,7 +179,7 @@ def main(argv: Optional[List[str]] = None, lock: Optional[NamedMutexLock] = None
     args = build_parser().parse_args(argv)
     paths = Paths(args.backend_dir)
     if args.cmd == "status":
-        st = read_status(paths.status)
+        st = read_status(paths.status_for(args.store))
         st["stale"] = is_stale(st)
         print(json.dumps(st, indent=2, sort_keys=True))
         return EXIT_OK

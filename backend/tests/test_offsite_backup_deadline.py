@@ -95,7 +95,7 @@ class DeadlineTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def status(self):
-        with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:
+        with open(os.path.join(self.backend, "offsite_backup_status.local.json")) as f:  # local-store record
             return json.load(f)
 
     def test_deadline_during_budget_listing_keeps_success(self) -> None:

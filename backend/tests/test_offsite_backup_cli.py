@@ -57,7 +57,8 @@ class CliTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def status(self):
-        with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:
+        """The record CLI tests write: they use a local store, so the local status file."""
+        with open(os.path.join(self.backend, "offsite_backup_status.local.json")) as f:
             return json.load(f)
 
     def test_cli_backup_then_drill_exit0(self) -> None:
@@ -83,12 +84,43 @@ class CliTests(unittest.TestCase):
         self.assertEqual(st["last_success_digest"], good["last_success_digest"])
 
     def test_overlap_exits_3_and_status_untouched(self) -> None:
-        write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_utc": "x"})
+        write_status(os.path.join(self.backend, "offsite_backup_status.local.json"), {"last_success_utc": "x"})
         before = self.status()
         code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", lock=FakeLock(BUSY))
         self.assertEqual(code, 3)
         self.assertEqual(self.status(), before)
         self.assertIn("skipped-overlap", err)
+
+    def test_local_store_runs_never_touch_production_status(self) -> None:
+        """Defect found 2026-12-22: the documented local-store lock check overwrote the R2 status record."""
+        prod = os.path.join(self.backend, "offsite_backup_status.json")
+        write_status(prod, {"last_success_generation": "r2-gen", "last_success_digest": "d" * 64})
+        with open(prod, "rb") as f:
+            before = f.read()
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 0, err)
+        st = self.status()
+        code, out, _ = self.run_cli("drill", "--store", f"local:{self.store}", "--generation",
+                                    st["last_success_generation"], "--target", os.path.join(self.tmp.name, "t"),
+                                    "--expect-digest", st["last_success_digest"], "--expect-sha", SRC.git_sha)
+        self.assertEqual(code, 0, out)
+        with open(prod, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.status()["last_drill_label"], "recovery-point")
+
+    def test_status_file_per_store(self) -> None:
+        paths = cli.Paths(self.backend)
+        self.assertEqual(paths.status_for("r2"), os.path.join(self.backend, "offsite_backup_status.json"))
+        self.assertEqual(paths.status_for(f"local:{self.store}"),
+                         os.path.join(self.backend, "offsite_backup_status.local.json"))
+
+    def test_status_command_reads_the_selected_store(self) -> None:
+        write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_generation": "r2-gen"})
+        write_status(os.path.join(self.backend, "offsite_backup_status.local.json"), {"last_success_generation": "loc"})
+        self.assertEqual(json.loads(self.run_cli("status")[1])["last_success_generation"], "r2-gen")
+        self.assertEqual(json.loads(self.run_cli("status", "--store", "r2")[1])["last_success_generation"], "r2-gen")
+        self.assertEqual(json.loads(self.run_cli("status", "--store", f"local:{self.store}")[1])
+                         ["last_success_generation"], "loc")
 
     def test_old_live_owner_sets_hung_flag_in_skip_log(self) -> None:
         log = os.path.join(self.tmp.name, "skips.log")
@@ -114,7 +146,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("R2_ENDPOINT", err)
         self.assertIn("R2_ACCESS_KEY_ID", err)
-        self.assertNotIn(SECRET, out + err + json.dumps(self.status()))
+        with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:  # an R2 run: the production record
+            self.assertNotIn(SECRET, out + err + f.read())
 
     def test_timeout_marks_failure(self) -> None:
         code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", "--timeout-seconds", "-1")
@@ -148,7 +181,8 @@ class CliTests(unittest.TestCase):
             gens.append(self.status()["last_success_generation"])
             self.assertIs(self.status()["stale"], False)  # the written record itself, not the status command
         self.assertEqual(len(set(gens)), 3)
-        self.assertTrue(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.backend, "offsite_backup_status.local.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
 
     def test_failed_first_then_corrected_then_success_preserves_status(self) -> None:
         bad = os.path.join(self.backend, "data", "unknown.bin")
@@ -274,7 +308,7 @@ class CliTests(unittest.TestCase):
     def test_status_works_while_a_backup_holds_the_lock(self) -> None:
         self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
         busy = FakeLock(BUSY)
-        code, out, _ = self.run_cli("status", lock=busy)
+        code, out, _ = self.run_cli("status", "--store", f"local:{self.store}", lock=busy)
         self.assertEqual(code, 0)
         self.assertIn("last_success_generation", json.loads(out))
 
