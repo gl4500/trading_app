@@ -38,7 +38,7 @@ CLASS_RULES: Tuple[Tuple[str, str], ...] = (
     ("data/scan_cache.json", "X"),
     ("data/sectors.json", "X"),
     ("offsite_backup_status.json", "X"),  # this tool's own status file (X-28); exact name only
-    ("offsite_backup_status.local.json", "X"),  # its local-store (test) record; exact name only
+    ("offsite_backup_status.local-" + "[0-9a-f]" * 16 + ".json", "X"),  # a local store's record (X-37): 16 hex only
     ("data/__pycache__/*", "X"),
     ("data/*/__pycache__/*", "X"),
 )

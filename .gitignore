@@ -63,6 +63,7 @@ scripts/debug_*_steps.csv
 
 # Stage A offsite backup runtime files (status, skip log, diagnostic owner file, staging)
 backend/offsite_backup_status.json
+backend/offsite_backup_status.local-*.json
 backend/offsite_backup_skips.log
 backend/.offsite_backup.lock
 backend/.offsite_staging/

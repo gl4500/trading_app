@@ -84,5 +84,50 @@ class PropertyTests(unittest.TestCase):
                 self.assertTrue(all(v is True for v in tier1.values()))
 
 
+
+if HAVE_HYPOTHESIS:
+    _SEGMENT = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_-", min_size=1, max_size=12)
+
+
+@unittest.skipUnless(HAVE_HYPOTHESIS, "Hypothesis only in the isolated tool venv")
+class StoreRecordProperties(unittest.TestCase):
+    """X-37: store identity -> record. Distinct directories never share attributed history; one directory,
+    however spelled, always maps to one record; the production record is never a local one."""
+
+    def setUp(self) -> None:
+        from offsite_backup.__main__ import Paths
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = Paths(os.path.join(self.tmp.name, "backend"))
+
+    if HAVE_HYPOTHESIS:
+        @settings(max_examples=200, deadline=None)
+        @given(st.lists(_SEGMENT, min_size=1, max_size=3), st.lists(_SEGMENT, min_size=1, max_size=3))
+        def test_distinct_dirs_distinct_records(self, a, b) -> None:
+            da, db = os.path.join(self.tmp.name, *a), os.path.join(self.tmp.name, *b)
+            same = os.path.normcase(os.path.realpath(da)) == os.path.normcase(os.path.realpath(db))
+            ra, rb = self.paths.status_for(f"local:{da}"), self.paths.status_for(f"local:{db}")
+            self.assertEqual(ra == rb, same)
+            self.assertNotEqual(ra, self.paths.status_for("r2"))
+
+        @settings(max_examples=100, deadline=None)
+        @given(st.lists(_SEGMENT, min_size=1, max_size=3), st.sampled_from(["", os.sep, os.sep + ".", os.sep + "x" + os.sep + ".."]))
+        def test_spellings_of_one_dir_share_a_record(self, segs, suffix) -> None:
+            d = os.path.join(self.tmp.name, *segs)
+            self.assertEqual(self.paths.status_for(f"local:{d}{suffix}"), self.paths.status_for(f"local:{d}"))
+
+        @settings(max_examples=200, deadline=None)
+        @given(st.text(max_size=20))
+        def test_only_supported_selectors_get_a_record(self, spec) -> None:
+            supported = spec == "r2" or (spec.startswith("local:") and len(spec) > len("local:"))
+            try:
+                self.paths.status_for(spec)
+                ok = True
+            except ValueError:
+                ok = False
+            except OSError:  # an unresolvable local path still names a local store
+                ok = True
+            self.assertEqual(ok, supported, repr(spec))
+
 if __name__ == "__main__":
     unittest.main()

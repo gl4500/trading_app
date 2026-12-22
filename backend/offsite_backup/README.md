@@ -31,7 +31,7 @@ C:\Users\gl450\trading_app\runtime\python\python.exe -m offsite_backup status [-
 - **Exit codes:** 0 ok, 2 refused, 3 skipped-overlap (another run holds the lock), 1 any other failure.
 - **No PYTHONPATH needed.** The CLI puts the repo-root `site-packages` on `sys.path` itself, as `main.py` does, so the scheduled task can run the command exactly as written (found 2026-12-22: without this it failed with `ModuleNotFoundError`).
 - **`--store local:<dir>`** gives a local store, for testing.
-- **One status record per store.** R2 runs write `offsite_backup_status.json` (the production record that `status` shows by default). Local-store runs write `offsite_backup_status.local.json` and never touch the production record (found 2026-12-22: the lock check below had overwritten it). `status --store local:<dir>` shows the local one.
+- **One status record per store.** R2 runs write `offsite_backup_status.json` (the production record that `status` shows by default). Each local directory has its own record, `offsite_backup_status.local-<16 hex>.json`, keyed by the resolved directory and naming it in its `store` field; local runs never touch the production record (found 2026-12-22: the lock check below had overwritten it), and two directories never share one. `status --store local:<dir>` shows that directory's record. An unsupported `--store` value is refused (status exit 2, backup/drill exit 1) and writes nothing.
 - **`--hold-lock-seconds`** is a test-only flag, allowed only with a local store. It exists for the cross-session check below.
 - **No lock override on the command line (X-35).** The CLI always takes the production mutex. Automated end-to-end tests start the real CLI through a test-only wrapper that passes a session-local mutex to `main(lock=...)`, so concurrent test runs never contend; that seam is reachable only from Python test code.
 
@@ -106,7 +106,8 @@ The offline wheel cache `backend/packages/` has **no boto3/botocore wheels**. A 
 ## Files written
 
 All of these are gitignored, under `backend\`:
-- `offsite_backup_status.json`, written only by the lock owner. A failed run never clears the last success.
+- `offsite_backup_status.json`, the R2 record, written only by the lock owner. A failed run never clears the last success.
+- `offsite_backup_status.local-<16 hex>.json`, one per local store directory (tests and the lock check), same rules.
 - `offsite_backup_skips.log`, append-only.
 - `.offsite_backup.lock`, diagnostic owner information only. Ownership is decided by the kernel mutex `Global\trading_app_offsite_backup`.
 - `.offsite_staging\<generation>\`, removed after each run.

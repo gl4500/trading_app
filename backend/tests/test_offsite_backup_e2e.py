@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from offsite_backup.__main__ import Paths
 import uuid
 from unittest import mock
 
@@ -86,7 +88,7 @@ class E2ETests(unittest.TestCase):
         before = tree_digest(self.repo)
         b = self.cli("backup", "--store", f"local:{self.store}")
         self.assertEqual(b.returncode, 0, b.stderr)
-        with open(os.path.join(self.backend, "offsite_backup_status.local.json")) as f:  # local-store record
+        with open(Paths(self.backend).status_for(f"local:{self.store}")) as f:  # that store's record
             st = json.load(f)
         self.assertEqual(st["last_success_source_sha"], self.sha)
         d = self.cli("drill", "--store", f"local:{self.store}", "--generation", st["last_success_generation"],
@@ -105,8 +107,9 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(json.loads(d2.stdout)["label"], "recovery-point")
         after = tree_digest(self.repo)
         changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
-        expected_new = {os.path.join("backend", n) for n in
-                        ("offsite_backup_status.local.json", ".offsite_backup.lock")}  # never the production record
+        expected_new = {os.path.relpath(p, self.repo) for p in
+                        (Paths(self.backend).status_for(f"local:{self.store}"),
+                         os.path.join(self.backend, ".offsite_backup.lock"))}  # never the production record
         self.assertTrue(changed <= expected_new, changed)
         self.assertFalse(os.path.exists(os.path.join(self.backend, ".offsite_staging", st["last_success_generation"])))
 
@@ -238,7 +241,7 @@ class SourceIdentityTests(unittest.TestCase):
         store = os.path.join(self.tmp.name, "store")
         b = run_cli(self.backend, "backup", "--store", f"local:{store}")
         self.assertEqual(b.returncode, 0, b.stderr)
-        with open(os.path.join(self.backend, "offsite_backup_status.local.json")) as f:  # local-store record
+        with open(Paths(self.backend).status_for(f"local:{store}")) as f:  # that store's record
             st = json.load(f)
         d = run_cli(self.backend, "drill", "--store", f"local:{store}", "--generation",
                     st["last_success_generation"], "--target", os.path.join(self.tmp.name, "t"),
