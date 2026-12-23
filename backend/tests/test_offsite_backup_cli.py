@@ -161,15 +161,25 @@ class CliTests(unittest.TestCase):
         """X-39: the own-record exemption is exactly the tool's names; a copy of a record is an unknown file."""
         self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
         record = os.path.basename(cli.Paths(self.backend).status_for(f"local:{self.store}"))
-        for name in (record + ".bak", record.replace(".json", "0.json")):
-            path = os.path.join(self.backend, name)
+        for name in (record.replace(".json", "0.json"), record.replace("local-", "local-x"), "x" + record):
+            path = os.path.join(self.backend, name)  # top-level *.json: a capture candidate, so it must be classified
             with open(path, "w") as f:
                 f.write("{}")
             code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
             self.assertEqual(code, 2, name)
             self.assertIn(name, err)
             os.remove(path)
-        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)  # the record itself is fine
+        # record + ".bak" is not *.json, so (as for offsite_backup_status.json.bak) it is not a top-level candidate at
+        # all: never published and never classified. Copied under data/ it is a candidate, and it is unknown there.
+        with open(os.path.join(self.backend, record + ".bak"), "w") as f:
+            f.write("{}")
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        under_data = os.path.join(self.backend, "data", record + ".bak")
+        with open(under_data, "w") as f:
+            f.write("{}")
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 2)
+        self.assertIn(record + ".bak", err)
 
     def test_status_command_reads_the_selected_store(self) -> None:
         write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_generation": "r2-gen"})
