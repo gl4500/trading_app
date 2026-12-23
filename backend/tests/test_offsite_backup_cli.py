@@ -149,7 +149,13 @@ class CliTests(unittest.TestCase):
             self.assertEqual(out, "", bad)
             self.assertIn("--store", err, bad)
             self.assertEqual(self.run_cli("backup", "--store", bad)[0], 1, bad)
+            for cmd in (["drill", "--expect-digest", "d" * 64, "--expect-sha", SRC.git_sha], ["inspect"]):
+                code, out, err = self.run_cli(cmd[0], "--store", bad, "--generation", "g",
+                                              "--target", os.path.join(self.tmp.name, "t"), *cmd[1:])
+                self.assertEqual(code, 1, (bad, cmd[0]))
+                self.assertIn("--store", err)
         self.assertFalse(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
+        self.assertEqual([n for n in os.listdir(self.backend) if n.startswith("offsite_backup_status")], [])
 
     def test_status_command_reads_the_selected_store(self) -> None:
         write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_generation": "r2-gen"})
@@ -184,7 +190,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("R2_ENDPOINT", err)
         self.assertIn("R2_ACCESS_KEY_ID", err)
         with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:  # an R2 run: the production record
-            self.assertNotIn(SECRET, out + err + f.read())
+            text = f.read()
+        self.assertNotIn(SECRET, out + err + text)
+        self.assertEqual(json.loads(text)["store"], "r2")  # the production record says it is the R2 store
 
     def test_timeout_marks_failure(self) -> None:
         code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", "--timeout-seconds", "-1")
