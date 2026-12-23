@@ -157,6 +157,20 @@ class CliTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
         self.assertEqual([n for n in os.listdir(self.backend) if n.startswith("offsite_backup_status")], [])
 
+    def test_local_record_lookalikes_still_stop_publication(self) -> None:
+        """X-39: the own-record exemption is exactly the tool's names; a copy of a record is an unknown file."""
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        record = os.path.basename(cli.Paths(self.backend).status_for(f"local:{self.store}"))
+        for name in (record + ".bak", record.replace(".json", "0.json")):
+            path = os.path.join(self.backend, name)
+            with open(path, "w") as f:
+                f.write("{}")
+            code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+            self.assertEqual(code, 2, name)
+            self.assertIn(name, err)
+            os.remove(path)
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)  # the record itself is fine
+
     def test_status_command_reads_the_selected_store(self) -> None:
         write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_generation": "r2-gen"})
         write_status(cli.Paths(self.backend).status_for(f"local:{self.store}"), {"last_success_generation": "loc"})
