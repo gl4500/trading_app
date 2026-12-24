@@ -20,6 +20,7 @@ table in the same change that adds or retires a test module.
 | `agents/agent_utils.py` | `test_agent_utils.py` | ✅ covered |
 | `agents/base_agent.py` | `test_signals_and_drift.py` | ✅ covered |
 | `database.py` | `test_database.py` | ✅ covered |
+| `middleware.py` (auth exemption vs routed path, H01 / CVE-2026-48710) | `test_middleware.py` | ✅ covered |
 | `offsite_backup/db_snapshot.py` | `test_offsite_backup_db_snapshot.py` (SA-1) | ✅ covered |
 | `offsite_backup/store.py` | `test_offsite_backup_store.py` (SA-7, SA-8) | ✅ covered |
 | `offsite_backup/capture.py` | `test_offsite_backup_capture.py` (SA-2..SA-5) | ✅ covered |
