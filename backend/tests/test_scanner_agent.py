@@ -18,6 +18,13 @@ for _p in (_BACKEND, _SITE):
         sys.path.insert(0, _p)
 
 import agents.scanner_agent as scanner_module
+
+
+def _no_stooq():
+    """Mock the Stooq batch fetch that _pre_screen runs beside Alpaca, so
+    pre-screen tests never reach stooq.com (AGENTS.md: no live API calls)."""
+    return patch("data.stooq_client.stooq_client.get_bars_multi",
+                 new_callable=AsyncMock, return_value={})
 from agents.scanner_agent import (
     _coerce_rec,
     _merge_recommendations,
@@ -288,7 +295,8 @@ class TestPreScreenMocked(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch("trading.alpaca_client.alpaca_client.get_bars_multi", new_callable=AsyncMock) as mock_bm, \
-             patch("data.stock_universe.ALL_SYMBOLS", ["AAPL", "MSFT"]):
+             patch("data.stock_universe.ALL_SYMBOLS", ["AAPL", "MSFT"]), \
+             _no_stooq():
             mock_bm.return_value = fake_bars
             from agents.scanner_agent import _pre_screen
             candidates = await _pre_screen(top_n=10)
@@ -312,7 +320,8 @@ class TestPreScreenMocked(unittest.IsolatedAsyncioTestCase):
         }
 
         with patch("trading.alpaca_client.alpaca_client.get_bars_multi", new_callable=AsyncMock) as mock_bm, \
-             patch("data.stock_universe.ALL_SYMBOLS", ["AAPL", "MSFT"]):
+             patch("data.stock_universe.ALL_SYMBOLS", ["AAPL", "MSFT"]), \
+             _no_stooq():
             mock_bm.return_value = fake_bars
             from agents.scanner_agent import _pre_screen
             candidates = await _pre_screen(top_n=10)
@@ -320,6 +329,31 @@ class TestPreScreenMocked(unittest.IsolatedAsyncioTestCase):
         syms = [c["symbol"] for c in candidates]
         self.assertNotIn("AAPL", syms)
         self.assertIn("MSFT", syms)
+
+
+class TestPreScreenNeverTouchesNetwork(unittest.IsolatedAsyncioTestCase):
+    """2026-12-24: _pre_screen fetches Stooq bars alongside Alpaca. Tests that
+    mocked only Alpaca made real stooq.com lookups (AGENTS.md: no live API
+    calls). With both clients mocked, a pre-screen must make zero DNS lookups."""
+
+    async def test_mocked_pre_screen_makes_no_dns_lookup(self):
+        import socket  # noqa: F401
+        import pandas as pd
+        lookups = []
+
+        def _spy(host, *a, **kw):
+            lookups.append(host)
+            raise OSError(f"network disabled in tests: {host!r}")
+
+        fake_bars = {"MSFT": pd.DataFrame({"close": [200, 201], "volume": [500_000, 600_000]})}
+        with patch("socket.getaddrinfo", side_effect=_spy), \
+             _no_stooq(), \
+             patch("trading.alpaca_client.alpaca_client.get_bars_multi", new_callable=AsyncMock) as mock_bm, \
+             patch("data.stock_universe.ALL_SYMBOLS", ["MSFT"]):
+            mock_bm.return_value = fake_bars
+            from agents.scanner_agent import _pre_screen
+            await _pre_screen(top_n=10)
+        self.assertEqual(lookups, [], f"test reached the network: {lookups}")
 
 
 class TestScannerTokenLogging(unittest.IsolatedAsyncioTestCase):
