@@ -624,5 +624,22 @@ class CaptureMutationGuidedTests(unittest.TestCase):
         self.assertNotIn("learning.json", str(cm.exception))
 
 
+
+class LocalStatusRecordClassTests(unittest.TestCase):
+    """X-37: only the tool's exact local-record names are its own; lookalikes stay unclassified (refused)."""
+
+    def test_local_record_names(self) -> None:
+        from offsite_backup.capture import classify
+        self.assertEqual(classify("offsite_backup_status.local-0123456789abcdef.json"), "X")
+        for other in ("offsite_backup_status.local.json", "offsite_backup_status.local-0123456789ABCDEF.json",
+                      "offsite_backup_status.local-0123456789abcde.json", "offsite_backup_status.local-0123456789abcdef0.json",
+                      "offsite_backup_status.local-0123456789abcdeg.json", "offsite_backup_status.json.bak",
+                      "offsite_backup_status.local-0123456789abcdef.json.bak",
+                      "offsite_backup_status.local-0123456789abcdef.jsonx",
+                      "xoffsite_backup_status.local-0123456789abcdef.json",
+                      "offsite_backup_status.local-.json", "data/offsite_backup_status.local-0123456789abcdef.json",
+                      "unknown.json"):
+            self.assertEqual(classify(other), "U", other)
+
 if __name__ == "__main__":
     unittest.main()

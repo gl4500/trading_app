@@ -57,7 +57,8 @@ class CliTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def status(self):
-        with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:
+        """The record CLI tests write: they use a local store, so the local status file."""
+        with open(cli.Paths(self.backend).status_for(f"local:{self.store}")) as f:
             return json.load(f)
 
     def test_cli_backup_then_drill_exit0(self) -> None:
@@ -83,12 +84,110 @@ class CliTests(unittest.TestCase):
         self.assertEqual(st["last_success_digest"], good["last_success_digest"])
 
     def test_overlap_exits_3_and_status_untouched(self) -> None:
-        write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_utc": "x"})
+        write_status(cli.Paths(self.backend).status_for(f"local:{self.store}"), {"last_success_utc": "x"})
         before = self.status()
         code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", lock=FakeLock(BUSY))
         self.assertEqual(code, 3)
         self.assertEqual(self.status(), before)
         self.assertIn("skipped-overlap", err)
+
+    def test_local_store_runs_never_touch_production_status(self) -> None:
+        """Defect found 2026-12-22: the documented local-store lock check overwrote the R2 status record."""
+        prod = os.path.join(self.backend, "offsite_backup_status.json")
+        write_status(prod, {"last_success_generation": "r2-gen", "last_success_digest": "d" * 64})
+        with open(prod, "rb") as f:
+            before = f.read()
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 0, err)
+        st = self.status()
+        code, out, _ = self.run_cli("drill", "--store", f"local:{self.store}", "--generation",
+                                    st["last_success_generation"], "--target", os.path.join(self.tmp.name, "t"),
+                                    "--expect-digest", st["last_success_digest"], "--expect-sha", SRC.git_sha)
+        self.assertEqual(code, 0, out)
+        with open(prod, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(self.status()["last_drill_label"], "recovery-point")
+
+    def test_status_file_per_store(self) -> None:
+        paths = cli.Paths(self.backend)
+        self.assertEqual(paths.status_for("r2"), os.path.join(self.backend, "offsite_backup_status.json"))
+        local = paths.status_for(f"local:{self.store}")
+        self.assertEqual(os.path.dirname(local), self.backend)
+        self.assertRegex(os.path.basename(local), r"^offsite_backup_status\.local-[0-9a-f]{16}\.json$")
+
+    def test_same_local_store_any_spelling_same_record(self) -> None:
+        """X-37: one store, one record, whatever the spelling."""
+        paths = cli.Paths(self.backend)
+        rel = os.path.relpath(self.store)
+        for spelling in (self.store, self.store + os.sep, rel, os.path.join(self.store, ".")):
+            self.assertEqual(paths.status_for(f"local:{spelling}"), paths.status_for(f"local:{self.store}"), spelling)
+
+    def test_distinct_local_stores_never_share_attributed_history(self) -> None:
+        """X-37 counterexample: A succeeds, then B fails; B must not show A's success, digest or drill."""
+        a, b = self.store, os.path.join(self.tmp.name, "store_b")
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{a}")[0], 0)
+        st_a = self.status()
+        self.assertEqual(st_a["store"], f"local:{cli.store_identity(f'local:{a}')[1]}")
+        self.assertEqual(self.run_cli("drill", "--store", f"local:{a}", "--generation", st_a["last_success_generation"],
+                                      "--target", os.path.join(self.tmp.name, "t"), "--expect-digest",
+                                      st_a["last_success_digest"], "--expect-sha", SRC.git_sha)[0], 0)
+        with mock.patch.object(cli, "run_backup", side_effect=OSError("disk")):
+            self.assertEqual(self.run_cli("backup", "--store", f"local:{b}")[0], 1)
+        st_b = json.loads(self.run_cli("status", "--store", f"local:{b}")[1])
+        self.assertEqual(st_b["last_attempt_result"], "failed")
+        for k in ("last_success_generation", "last_success_digest", "last_drill_label", "last_drill_generation"):
+            self.assertNotIn(k, st_b)
+        st_a2 = json.loads(self.run_cli("status", "--store", f"local:{a}")[1])
+        self.assertEqual(st_a2["last_success_generation"], st_a["last_success_generation"])
+        self.assertEqual(st_a2["last_drill_label"], "recovery-point")
+        self.assertEqual(st_a2["last_attempt_result"], "ok")
+
+    def test_invalid_store_selectors_refused_everywhere(self) -> None:
+        for bad in ("s3", "R2", "local", "local:", "r2 ", "C:/backups"):
+            code, out, err = self.run_cli("status", "--store", bad)
+            self.assertEqual(code, 2, bad)
+            self.assertEqual(out, "", bad)
+            self.assertIn("--store", err, bad)
+            self.assertEqual(self.run_cli("backup", "--store", bad)[0], 1, bad)
+            for cmd in (["drill", "--expect-digest", "d" * 64, "--expect-sha", SRC.git_sha], ["inspect"]):
+                code, out, err = self.run_cli(cmd[0], "--store", bad, "--generation", "g",
+                                              "--target", os.path.join(self.tmp.name, "t"), *cmd[1:])
+                self.assertEqual(code, 1, (bad, cmd[0]))
+                self.assertIn("--store", err)
+        self.assertFalse(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
+        self.assertEqual([n for n in os.listdir(self.backend) if n.startswith("offsite_backup_status")], [])
+
+    def test_local_record_lookalikes_still_stop_publication(self) -> None:
+        """X-39: the own-record exemption is exactly the tool's names; a copy of a record is an unknown file."""
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        record = os.path.basename(cli.Paths(self.backend).status_for(f"local:{self.store}"))
+        for name in (record.replace(".json", "0.json"), record.replace("local-", "local-x"), "x" + record):
+            path = os.path.join(self.backend, name)  # top-level *.json: a capture candidate, so it must be classified
+            with open(path, "w") as f:
+                f.write("{}")
+            code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+            self.assertEqual(code, 2, name)
+            self.assertIn(name, err)
+            os.remove(path)
+        # record + ".bak" is not *.json, so (as for offsite_backup_status.json.bak) it is not a top-level candidate at
+        # all: never published and never classified. Copied under data/ it is a candidate, and it is unknown there.
+        with open(os.path.join(self.backend, record + ".bak"), "w") as f:
+            f.write("{}")
+        self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
+        under_data = os.path.join(self.backend, "data", record + ".bak")
+        with open(under_data, "w") as f:
+            f.write("{}")
+        code, _, err = self.run_cli("backup", "--store", f"local:{self.store}")
+        self.assertEqual(code, 2)
+        self.assertIn(record + ".bak", err)
+
+    def test_status_command_reads_the_selected_store(self) -> None:
+        write_status(os.path.join(self.backend, "offsite_backup_status.json"), {"last_success_generation": "r2-gen"})
+        write_status(cli.Paths(self.backend).status_for(f"local:{self.store}"), {"last_success_generation": "loc"})
+        self.assertEqual(json.loads(self.run_cli("status")[1])["last_success_generation"], "r2-gen")
+        self.assertEqual(json.loads(self.run_cli("status", "--store", "r2")[1])["last_success_generation"], "r2-gen")
+        self.assertEqual(json.loads(self.run_cli("status", "--store", f"local:{self.store}")[1])
+                         ["last_success_generation"], "loc")
 
     def test_old_live_owner_sets_hung_flag_in_skip_log(self) -> None:
         log = os.path.join(self.tmp.name, "skips.log")
@@ -114,7 +213,10 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("R2_ENDPOINT", err)
         self.assertIn("R2_ACCESS_KEY_ID", err)
-        self.assertNotIn(SECRET, out + err + json.dumps(self.status()))
+        with open(os.path.join(self.backend, "offsite_backup_status.json")) as f:  # an R2 run: the production record
+            text = f.read()
+        self.assertNotIn(SECRET, out + err + text)
+        self.assertEqual(json.loads(text)["store"], "r2")  # the production record says it is the R2 store
 
     def test_timeout_marks_failure(self) -> None:
         code, _, err = self.run_cli("backup", "--store", f"local:{self.store}", "--timeout-seconds", "-1")
@@ -148,7 +250,8 @@ class CliTests(unittest.TestCase):
             gens.append(self.status()["last_success_generation"])
             self.assertIs(self.status()["stale"], False)  # the written record itself, not the status command
         self.assertEqual(len(set(gens)), 3)
-        self.assertTrue(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
+        self.assertTrue(os.path.exists(cli.Paths(self.backend).status_for(f"local:{self.store}")))
+        self.assertFalse(os.path.exists(os.path.join(self.backend, "offsite_backup_status.json")))
 
     def test_failed_first_then_corrected_then_success_preserves_status(self) -> None:
         bad = os.path.join(self.backend, "data", "unknown.bin")
@@ -274,7 +377,7 @@ class CliTests(unittest.TestCase):
     def test_status_works_while_a_backup_holds_the_lock(self) -> None:
         self.assertEqual(self.run_cli("backup", "--store", f"local:{self.store}")[0], 0)
         busy = FakeLock(BUSY)
-        code, out, _ = self.run_cli("status", lock=busy)
+        code, out, _ = self.run_cli("status", "--store", f"local:{self.store}", lock=busy)
         self.assertEqual(code, 0)
         self.assertIn("last_success_generation", json.loads(out))
 

@@ -25,6 +25,7 @@ table in the same change that adds or retires a test module.
 | `offsite_backup/capture.py` | `test_offsite_backup_capture.py` (SA-2..SA-5) | ✅ covered |
 | `offsite_backup/manifest.py` | `test_offsite_backup_manifest.py` (SA-8, SA-10) | ✅ covered |
 | `offsite_backup/publish.py` | `test_offsite_backup_publish.py` (SA-6..SA-8) | ✅ covered |
+| `offsite_backup/_bootstrap.py` | `test_offsite_backup_bootstrap.py` (repo site-packages on `sys.path` for the scheduled task) | ✅ covered |
 | `offsite_backup/labels.py` | `test_offsite_backup_labels.py` (SA-11) | ✅ covered |
 | `offsite_backup/restore.py`, `backup.py` | `test_offsite_backup_restore.py` (SA-9..SA-11) | ✅ covered |
 | `offsite_backup/lock.py` | `test_offsite_backup_lock.py` (SA-12; same-session only, cross-session = operator check) | ✅ covered |
