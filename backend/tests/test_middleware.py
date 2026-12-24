@@ -76,7 +76,7 @@ class AuthExemptionFollowsRoutedPath(unittest.TestCase):
         for host in _POISONED_HOSTS:
             with self.subTest(host=host):
                 r = self.client.get(_PROTECTED, headers={"host": host})
-                self.assertNotEqual(r.status_code, 200, f"auth bypassed via Host {host!r}")
+                self.assertEqual(r.status_code, 401, f"unexpected auth response via Host {host!r}")
                 self.assertNotIn("secret", r.text)
 
     def test_valid_session_reaches_protected_route(self) -> None:
