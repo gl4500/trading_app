@@ -398,6 +398,45 @@ from xml.etree.ElementTree import fromstring as _xml_fromstring  # nosec B314
 
 ---
 
+## FastAPI/Starlette upgrade 2026-12-24 (TA-deps-starlette-20261224)
+
+Operator decision 2026-12-24: "upgrade to appropriate SW versions". Author: Claude. Reviewer: Codex.
+
+**Change.** `backend/requirements.txt` moves from fastapi 0.115.0 (which pins starlette <0.39) to
+**fastapi==0.168.4** and **starlette==1.11.2**. FastAPI 0.168.4 also needs `annotated-doc` and
+`opentelemetry-api`. Their wheels are added to `backend/packages/` with the new fastapi/starlette
+wheels, and the old two are removed. No application code changes were needed.
+
+**What it fixes.** Seven Snyk findings and one advisory that Snyk did not report:
+
+| Advisory | Fixed in | Was |
+|---|---|---|
+| STARLETTE-8186175 / CVE-2024-47874 (multipart) | 0.40.0 | `.snyk` exception, now removed |
+| STARLETTE-13733964 / CVE-2025-62727 (Range ReDoS) | 0.49.1 | `.snyk` exception, now removed |
+| STARLETTE-17342498 / CVE-2026-48818 (Windows StaticFiles) | 1.1.0 | `.snyk` exception, now removed |
+| STARLETTE-17342519 / CVE-2026-54282 (URL authority) | 1.3.0 | `.snyk` exception, now removed |
+| STARLETTE-17342515 / CVE-2026-54283 (form limits) | 1.3.1 | `.snyk` exception, now removed |
+| STARLETTE-24583851 / CVE-2026-155725 (multipart charset) | 1.11.0 | open PR131 finding |
+| STARLETTE-24633707 / CVE-2026-156195 (compound routes) | 1.11.2 | open PR131 finding |
+| GHSA-86qp-5c8j-p5mr / CVE-2026-48710 (Host header poisons `request.url.path`) | 1.0.1 | not reported by the HIGH-threshold scan |
+
+**CVE-2026-48710 (H01) applied to this app.** `backend/middleware.py` exempts
+`request.url.path in _AUTH_EXEMPT` from authentication. On starlette 0.38.6, a Host header such
+as `testserver/api/login?` made that path read `/api/login` while the router served the real
+protected route. `backend/tests/test_middleware.py` reproduces this on an isolated test app.
+On 0.38.6 all four poisoned hosts returned 200; on 1.11.2 all are rejected. It only mattered when
+`APP_PASSWORD` is set, for clients able to send a raw Host header. Exposure depended on the bind
+(`HOST`, default 127.0.0.1). The live app was not probed.
+
+**Still open after this change.** SNYK-PYTHON-HTTPX-23352778 and SNYK-PYTHON-CURLCFFI-23775794
+have no released fix. They stay visible, by operator decision 2026-12-24, and are handled with
+the drift follow-up TA-deps-drift-20261224. The Transformers entries are Track B
+(TA-deps-transformers-20261224).
+
+**Install state.** This is a repository change. The live runtime keeps fastapi 0.115.0 /
+starlette 0.38.6 until the merged requirements are installed into `site-packages/` and the
+backend is restarted by the operator.
+
 ## Authentication
 
 Session-based authentication is enforced when `APP_PASSWORD` and `SESSION_SECRET` are set in `.env`.
