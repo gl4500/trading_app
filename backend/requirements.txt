@@ -20,7 +20,18 @@ pytest-asyncio>=0.23.0
 pyarrow>=14.0.0
 boto3==1.42.83          # offsite_backup R2 (S3 API); exact pin = version installed in runtime 2026-12-20
 torch>=2.2.0
-transformers>=4.40.0
+# Validated Transformers closure (TB-R1..TB-R4); HF wheels are not in the committed cache.
+transformers==5.27.1
+huggingface-hub==2.8.0
+tokenizers==0.23.3
+safetensors==0.8.0
+kernels==0.19.1
+hf-xet==1.8.2
+click==8.5.1
+httpx2==2.18.2         # separate HF transport; the existing httpx pin is unchanged
+httpcore2==2.18.2
+truststore==0.10.5
+tomlkit==0.15.3
 xgboost>=2.0,<3.0
 
 # --- Security floors for transitively-pulled deps (CVE remediation 2026-08-09; Snyk + OSV) ---
@@ -29,7 +40,7 @@ xgboost>=2.0,<3.0
 # vulnerable version (Snyk was resolving urllib3 2.0.7, requests 2.31.0, etc.).
 urllib3>=2.7.0          # CVE-2026-44431/44432, 2025-66471/66418 (DoS, sensitive-info leak)
 requests>=2.33.0        # CVE-2026-25645, 2024-47081/35195
-idna>=3.15              # CVE-2026-45409 (ReDoS via idna.encode)
+idna==3.22             # httpx2>=2.18 requires >=3.18; also covers CVE-2026-45409
 cryptography>=46.0.7    # CVE-2026-39892 (buffer overflow), CVE-2026-34073 (DNS name constraints)
 soupsieve>=2.8.4        # CVE-2026-49476/49477 (ReDoS / unbounded allocation)
 curl-cffi>=0.15.0       # CVE-2026-33752 (redirect-based SSRF)
