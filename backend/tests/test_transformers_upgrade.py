@@ -4,7 +4,9 @@ Use the declared bundled interpreter. The worktree overlay precedes shared
 packages; Hypothesis properties additionally use the existing isolated TA tools
 via PYTHONPATH (see the Track B validation record). No test downloads a model.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 from contextlib import ExitStack
+import importlib.util
 import math
 import os
 import socket
@@ -18,6 +20,12 @@ except ImportError:
     HAVE_HYPOTHESIS = False
 
 
+# CI intentionally omits torch. A present but broken installation must still fail
+# during the real import; only absence selects this explicitly limited profile.
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+
+
+@unittest.skipUnless(HAVE_TORCH, "requires PyTorch; CI omits it; bundled-runtime validation is separate")
 class CustomGenerateAuthorization(unittest.TestCase):
     """Exercise the actual library method, replacing only external side effects."""
 
@@ -56,6 +64,7 @@ class CustomGenerateAuthorization(unittest.TestCase):
         self.loader.assert_called_once()
 
 
+@unittest.skipUnless(HAVE_TORCH, "requires PyTorch; CI omits it; bundled-runtime validation is separate")
 class RealOfflineClassificationPipeline(unittest.TestCase):
     """Real Transformers pipeline over a tiny local CPU model, not FinBERT weights."""
 

@@ -42,7 +42,11 @@ over a tiny local CPU BERT/tokenizer fixture, plus existing scorer and fallback
 contracts and generated aggregation boundaries. They do not download FinBERT
 weights or certify pretrained sentiment accuracy. The validation overlay uses
 the existing shared Torch and numerical packages; that is distinct from a fresh
-installation. Exact package/artifact and module-path evidence accompanies the
+installation. CI deliberately omits Torch, so its four Torch-dependent upgrade
+cases explicitly skip when Torch is absent; a present but broken installation
+still errors. The real security/pipeline coverage comes from the bundled-runtime
+run, and generated properties use the separate isolated Hypothesis tools.
+Exact package/artifact and module-path evidence accompanies the
 review record. SCA and Snyk Code results must identify their actual checked SHA
 and scope; the accepted no-fix HTTPX/curl-cffi residual findings are not a clean
 scan or coverage of skipped/below-threshold inputs.
