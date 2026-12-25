@@ -1,4 +1,5 @@
 """SA-12: CLI exit codes, status preservation, skip log, env key reporting. Local store, temp tree."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import io
 import json
 import os

@@ -1,4 +1,5 @@
 """SA-2..SA-5: classified, coherent artifact capture. Temp trees only."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import hashlib
 import json
 import os

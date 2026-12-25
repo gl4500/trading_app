@@ -4,6 +4,7 @@
     C:/Users/gl450/.ta_test_tools/venv/Scripts/python.exe -m unittest tests.test_offsite_backup_properties
 (with PYTHONPATH=..\\site-packages). Skipped under the bundled runtime, where Hypothesis is not installed.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import tempfile
 import unittest

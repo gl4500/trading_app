@@ -1,4 +1,5 @@
 """SA-8/SA-10 inputs: manifest identity, canonical form, validation."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import copy
 import json
 import random

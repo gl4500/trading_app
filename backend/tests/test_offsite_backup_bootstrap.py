@@ -1,4 +1,5 @@
 """The backup CLI finds the app's packages however it is launched (scheduled task: no PYTHONPATH)."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import subprocess
 import sys

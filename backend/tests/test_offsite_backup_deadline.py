@@ -1,4 +1,5 @@
 """X-33: the run deadline is checked inside every long step, and no manifest is published after it."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import io
 import json
 import os

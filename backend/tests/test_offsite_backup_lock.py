@@ -3,6 +3,7 @@
 Cross-session exclusion (scheduled task vs interactive) is NOT covered here: that is the
 operator-run Task 9 check, recorded as unverified until it passes.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import subprocess
 import sys
