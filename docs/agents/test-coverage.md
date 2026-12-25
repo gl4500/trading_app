@@ -12,6 +12,7 @@ table in the same change that adds or retires a test module.
 | `data/technicals.py` | `test_technicals.py` | ✅ covered |
 | `data/policy_monitor.py` | `test_policy_monitor.py` | ✅ covered |
 | `data/signal_aggregator.py` | `test_signal_aggregator.py` | ✅ covered |
+| `data/finbert_scorer.py`, Transformers authorization/pipeline boundary (TB-R1..TB-R3) | `test_finbert_scorer.py`, `test_transformers_upgrade.py` | ✅ covered |
 | `data/sentinel_sources.py` | `test_sentinel_sources.py` | ✅ covered |
 | `data/learning_manager.py` | `test_learning_manager.py` | ✅ covered |
 | `data/market_data.py` (cache) | `test_market_data_cache.py` | ✅ covered |

@@ -3,6 +3,67 @@
 This document describes the security controls in place for the AI Trading App,
 covering the pre-commit gate, static analysis, runtime hardening, and test coverage.
 
+## Transformers upgrade and finite exceptions (2026-12-24, Track B)
+
+`backend/requirements.txt` now declares **transformers==5.27.1**, with an exact
+validated dependency closure for Hugging Face Hub 2.8.0, tokenizers 0.23.3,
+safetensors 0.8.0 and the required transport/kernel helpers. The new `httpx2`
+and `httpcore2` packages are separate from the existing `httpx==0.27.0` pin.
+HTTPX, curl-cffi and NumPy drift remains a separate task; their shared packages
+are not repaired by this repository change. IDNA is pinned to 3.22 to satisfy
+the new transport's dependency floor.
+
+**Fixes.** The selected release covers CVE-2026-80047
+(SNYK-PYTHON-TRANSFORMERS-19500670, R01; fixed since 5.17.0), so R01's ignore
+is removed. It also covers CVE-2026-75104 checkpoint-index traversal (fixed
+since 5.25.0); the older minimum R01 fix alone would not cover that issue.
+The security regression exercises the actual generation loader with cache and
+network side effects stubbed: declined trust must reject before remote code is
+cached. The old 5.6.2 fails this ordering check; the replacement passes. The
+explicit-trust control remains functional without executing downloaded code.
+
+**Finite risk acceptance, not a fix.** The operator authorized renewal of only
+the seven no-fix Transformers exceptions on 2026-12-24:
+SNYK-PYTHON-TRANSFORMERS-14560695, -14563374, -14564275, -14564363,
+-14564364, -14564365 and -14564366. Their expiry is
+**2027-03-24T00:00:00.000Z**, 90 calendar days from the decision date;
+the next advisory/reachability review is due **2027-03-22**. Each policy entry
+records its non-use rationale. No Starlette exception or unrelated ignore is
+renewed here, and the expiry does not renew automatically.
+
+The reviewed app loads the constant, third-party `ProsusAI/finbert` BERT
+text-classification pipeline; it does not invoke the affected converter paths
+or accept user-selected checkpoints/repositories. This is bounded static
+non-use, not a claim of safety for arbitrary files. The model name is not an
+immutable model revision. Reassess if advisories, models or loading paths change.
+
+**Compatibility evidence.** Offline tests use the real replacement pipeline
+over a tiny local CPU BERT/tokenizer fixture, plus existing scorer and fallback
+contracts and generated aggregation boundaries. They do not download FinBERT
+weights or certify pretrained sentiment accuracy. The validation overlay uses
+the existing shared Torch and numerical packages; that is distinct from a fresh
+installation. CI deliberately omits Torch, so its four Torch-dependent upgrade
+cases explicitly skip when Torch is absent; a present but broken installation
+still errors. The real security/pipeline coverage comes from the bundled-runtime
+run, and generated properties use the separate isolated Hypothesis tools.
+Exact package/artifact and module-path evidence accompanies the
+review record. SCA and Snyk Code results must identify their actual checked SHA
+and scope; the accepted no-fix HTTPX/curl-cffi residual findings are not a clean
+scan or coverage of skipped/below-threshold inputs.
+
+**Offline cache gap.** The committed `backend/packages/` cache has no Hugging
+Face wheel closure; this change leaves that practice unchanged. Private staged
+wheels support isolated validation, but the checked-in project cannot promise
+a fully offline fresh Hugging Face installation. Fresh setup needs network
+access for these packages. No model weights are added to the cache.
+
+**Install state.** These are repository declarations, not a shared-runtime
+installation or backend restart. The shared environment still contains the
+previous Transformers 5.6.2 installation until the separately controlled
+post-merge installation. Operator merge/restart authority is unchanged.
+Earlier dated exception reviews below are historical; the policy and dates in
+this section supersede their R01/seven-entry acceptance descriptions.
+
 ## Temporary Transformers exception: SNYK-PYTHON-TRANSFORMERS-19500670
 
 **Requirement:** REQ-TRANSFORMERS-19500670. Recorded 2026-10-17. Implementer:
