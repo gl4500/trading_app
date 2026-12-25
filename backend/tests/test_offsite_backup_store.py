@@ -2,6 +2,7 @@
 
 R2 tests use botocore's Stubber; no network and no credentials.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import io
 import logging
 import os

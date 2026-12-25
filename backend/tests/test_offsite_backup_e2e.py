@@ -2,6 +2,7 @@
 
 The temp tree is its own git repo so source identity and class T are exercised for real.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import hashlib
 import json
 import os

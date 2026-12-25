@@ -1,4 +1,5 @@
 """SA-6/SA-7/SA-8: verified publication, manifest last, no delete/overwrite."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import tempfile
 import unittest

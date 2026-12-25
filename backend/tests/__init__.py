@@ -8,3 +8,8 @@ import os as _os
 import tempfile as _tempfile
 
 _os.environ["TRADING_APP_LOG_DIR"] = _tempfile.mkdtemp(prefix="ta_test_logs_")
+
+# The throwaway-database bootstrap lives in tests/_isolation.py so that every
+# test module can import it directly (X-14): top-level discovery never imports
+# this package, so each test_*.py repeats `import tests._isolation` first.
+import tests._isolation  # noqa: F401

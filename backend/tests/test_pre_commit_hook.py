@@ -5,6 +5,7 @@ TA-hook-secret-scan-20261128: the patterns used BRE ``\\{n,\\}`` repetition unde
 detected. These tests stage synthetic key-shaped strings (built at runtime, so
 this file holds no key-like literal) in a throwaway git repo and run the hook.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 
 import os
 import shutil

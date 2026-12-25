@@ -10,6 +10,7 @@ request.url.path then let an unauthenticated request reach a protected route.
 Run with:
     cd backend && runtime\\python\\python.exe -m unittest tests.test_middleware -v
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import sys
 import unittest

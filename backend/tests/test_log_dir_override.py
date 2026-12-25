@@ -5,6 +5,7 @@ scanner_recs.jsonl resolve their directory from TRADING_APP_LOG_DIR, falling bac
 backend/logs. tests/__init__.py points the override at a temp dir for the whole test session (it runs before
 any test module under run_tests.py, `python -m unittest tests.<module>` and pytest).
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import json
 import os
 import subprocess

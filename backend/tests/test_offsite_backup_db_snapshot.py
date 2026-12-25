@@ -2,6 +2,7 @@
 
 Uses temp databases only; never the live trading.db.
 """
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import sqlite3
 import tempfile

@@ -1,4 +1,5 @@
 """SA-9/SA-10/SA-11: restore confinement, trust inputs, drill labels. Local store, temp dirs."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import json
 import os
 import random

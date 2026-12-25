@@ -1,4 +1,5 @@
 """SA-11: section L label table and Tier 2 classification."""
+import tests._isolation  # noqa: F401 - must precede any backend import
 import os
 import sqlite3
 import tempfile
