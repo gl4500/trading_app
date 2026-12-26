@@ -5,7 +5,7 @@ import path from 'path'
 
 // Backend may be HTTPS (self-signed cert) — proxy handles the TLS internally.
 // Vite itself serves plain HTTP so the browser never sees a cert warning.
-const certsDir  = path.resolve(__dirname, '..', 'certs')
+const certsDir  = path.resolve(import.meta.dirname, '..', 'certs')
 const certFile  = path.join(certsDir, 'cert.pem')
 const hasCerts  = fs.existsSync(certFile)
 const backendBase = hasCerts ? 'https://localhost:8000' : 'http://localhost:8000'
