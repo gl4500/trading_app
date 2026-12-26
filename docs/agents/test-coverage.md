@@ -12,6 +12,7 @@ table in the same change that adds or retires a test module.
 | `data/technicals.py` | `test_technicals.py` | ✅ covered |
 | `data/policy_monitor.py` | `test_policy_monitor.py` | ✅ covered |
 | `data/signal_aggregator.py` | `test_signal_aggregator.py` | ✅ covered |
+| `data/finbert_scorer.py`, Transformers authorization/pipeline boundary (TB-R1..TB-R3) | `test_finbert_scorer.py`, `test_transformers_upgrade.py` | ✅ covered |
 | `data/sentinel_sources.py` | `test_sentinel_sources.py` | ✅ covered |
 | `data/learning_manager.py` | `test_learning_manager.py` | ✅ covered |
 | `data/market_data.py` (cache) | `test_market_data_cache.py` | ✅ covered |
@@ -20,6 +21,20 @@ table in the same change that adds or retires a test module.
 | `agents/agent_utils.py` | `test_agent_utils.py` | ✅ covered |
 | `agents/base_agent.py` | `test_signals_and_drift.py` | ✅ covered |
 | `database.py` | `test_database.py` | ✅ covered |
+| `middleware.py` (auth exemption vs routed path, H01 / CVE-2026-48710) | `test_middleware.py` | ✅ covered |
+| `offsite_backup/db_snapshot.py` | `test_offsite_backup_db_snapshot.py` (SA-1) | ✅ covered |
+| `offsite_backup/store.py` | `test_offsite_backup_store.py` (SA-7, SA-8) | ✅ covered |
+| `offsite_backup/capture.py` | `test_offsite_backup_capture.py` (SA-2..SA-5) | ✅ covered |
+| `offsite_backup/manifest.py` | `test_offsite_backup_manifest.py` (SA-8, SA-10) | ✅ covered |
+| `offsite_backup/publish.py` | `test_offsite_backup_publish.py` (SA-6..SA-8) | ✅ covered |
+| `offsite_backup/_bootstrap.py` | `test_offsite_backup_bootstrap.py` (repo site-packages on `sys.path` for the scheduled task) | ✅ covered |
+| `offsite_backup/labels.py` | `test_offsite_backup_labels.py` (SA-11) | ✅ covered |
+| `offsite_backup/restore.py`, `backup.py` | `test_offsite_backup_restore.py` (SA-9..SA-11) | ✅ covered |
+| `offsite_backup/lock.py` | `test_offsite_backup_lock.py` (SA-12; same-session only, cross-session = operator check) | ✅ covered |
+| `offsite_backup/status.py`, `__main__.py` | `test_offsite_backup_cli.py` (SA-12) | ✅ covered |
+| `offsite_backup` (connected workflow) | `test_offsite_backup_e2e.py` | ✅ covered |
+| `offsite_backup` (run deadline, X-33) | `test_offsite_backup_deadline.py` | ✅ covered |
+| `offsite_backup` (Hypothesis properties) | `test_offsite_backup_properties.py` (isolated tool venv only; skipped in runtime) | ✅ covered |
 | `agents/mean_reversion_agent.py` | `test_mean_reversion_agent.py` | ✅ covered |
 | `agents/tech_agent.py` | `test_tech_agent.py` | ✅ covered |
 | `agents/claude_agent.py` | `test_claude_agent.py` | ✅ covered |
@@ -35,6 +50,7 @@ table in the same change that adds or retires a test module.
 | `main.py` endpoints | `test_main_endpoints.py` | ✅ covered |
 | security surface (headers, CORS, SQL, secrets) | `test_security.py` | ✅ covered |
 | `scripts/hooks/pre-commit` step 2 (secret patterns) | `test_pre_commit_hook.py` | ✅ covered (skips without git + bash) |
+| `logging_setup.py` log dir (`TRADING_APP_LOG_DIR`) + `tests/__init__.py` test-session override | `test_log_dir_override.py` | ✅ covered |
 | `data/regime_detector.py` | `test_regime_detector.py` | ✅ covered |
 | `trading/portfolio.py` (Kelly sizing) | `test_portfolio.py::TestKellyFraction` | ✅ covered |
 | `trading/portfolio.py` (Bayesian confidence) | `test_portfolio.py::TestBayesianConfidence` | ✅ covered |

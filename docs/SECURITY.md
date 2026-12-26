@@ -3,6 +3,67 @@
 This document describes the security controls in place for the AI Trading App,
 covering the pre-commit gate, static analysis, runtime hardening, and test coverage.
 
+## Transformers upgrade and finite exceptions (2026-12-24, Track B)
+
+`backend/requirements.txt` now declares **transformers==5.27.1**, with an exact
+validated dependency closure for Hugging Face Hub 2.8.0, tokenizers 0.23.3,
+safetensors 0.8.0 and the required transport/kernel helpers. The new `httpx2`
+and `httpcore2` packages are separate from the existing `httpx==0.27.0` pin.
+HTTPX, curl-cffi and NumPy drift remains a separate task; their shared packages
+are not repaired by this repository change. IDNA is pinned to 3.22 to satisfy
+the new transport's dependency floor.
+
+**Fixes.** The selected release covers CVE-2026-80047
+(SNYK-PYTHON-TRANSFORMERS-19500670, R01; fixed since 5.17.0), so R01's ignore
+is removed. It also covers CVE-2026-75104 checkpoint-index traversal (fixed
+since 5.25.0); the older minimum R01 fix alone would not cover that issue.
+The security regression exercises the actual generation loader with cache and
+network side effects stubbed: declined trust must reject before remote code is
+cached. The old 5.6.2 fails this ordering check; the replacement passes. The
+explicit-trust control remains functional without executing downloaded code.
+
+**Finite risk acceptance, not a fix.** The operator authorized renewal of only
+the seven no-fix Transformers exceptions on 2026-12-24:
+SNYK-PYTHON-TRANSFORMERS-14560695, -14563374, -14564275, -14564363,
+-14564364, -14564365 and -14564366. Their expiry is
+**2027-03-24T00:00:00.000Z**, 90 calendar days from the decision date;
+the next advisory/reachability review is due **2027-03-22**. Each policy entry
+records its non-use rationale. No Starlette exception or unrelated ignore is
+renewed here, and the expiry does not renew automatically.
+
+The reviewed app loads the constant, third-party `ProsusAI/finbert` BERT
+text-classification pipeline; it does not invoke the affected converter paths
+or accept user-selected checkpoints/repositories. This is bounded static
+non-use, not a claim of safety for arbitrary files. The model name is not an
+immutable model revision. Reassess if advisories, models or loading paths change.
+
+**Compatibility evidence.** Offline tests use the real replacement pipeline
+over a tiny local CPU BERT/tokenizer fixture, plus existing scorer and fallback
+contracts and generated aggregation boundaries. They do not download FinBERT
+weights or certify pretrained sentiment accuracy. The validation overlay uses
+the existing shared Torch and numerical packages; that is distinct from a fresh
+installation. CI deliberately omits Torch, so its four Torch-dependent upgrade
+cases explicitly skip when Torch is absent; a present but broken installation
+still errors. The real security/pipeline coverage comes from the bundled-runtime
+run, and generated properties use the separate isolated Hypothesis tools.
+Exact package/artifact and module-path evidence accompanies the
+review record. SCA and Snyk Code results must identify their actual checked SHA
+and scope; the accepted no-fix HTTPX/curl-cffi residual findings are not a clean
+scan or coverage of skipped/below-threshold inputs.
+
+**Offline cache gap.** The committed `backend/packages/` cache has no Hugging
+Face wheel closure; this change leaves that practice unchanged. Private staged
+wheels support isolated validation, but the checked-in project cannot promise
+a fully offline fresh Hugging Face installation. Fresh setup needs network
+access for these packages. No model weights are added to the cache.
+
+**Install state.** These are repository declarations, not a shared-runtime
+installation or backend restart. The shared environment still contains the
+previous Transformers 5.6.2 installation until the separately controlled
+post-merge installation. Operator merge/restart authority is unchanged.
+Earlier dated exception reviews below are historical; the policy and dates in
+this section supersede their R01/seven-entry acceptance descriptions.
+
 ## Temporary Transformers exception: SNYK-PYTHON-TRANSFORMERS-19500670
 
 **Requirement:** REQ-TRANSFORMERS-19500670. Recorded 2026-10-17. Implementer:
@@ -397,6 +458,45 @@ from xml.etree.ElementTree import fromstring as _xml_fromstring  # nosec B314
 ```
 
 ---
+
+## FastAPI/Starlette upgrade 2026-12-24 (TA-deps-starlette-20261224)
+
+Operator decision 2026-12-24: "upgrade to appropriate SW versions". Author: Claude. Reviewer: Codex.
+
+**Change.** `backend/requirements.txt` moves from fastapi 0.115.0 (which pins starlette <0.39) to
+**fastapi==0.168.4** and **starlette==1.11.2**. FastAPI 0.168.4 also needs `annotated-doc` and
+`opentelemetry-api`. Their wheels are added to `backend/packages/` with the new fastapi/starlette
+wheels, and the old two are removed. No application code changes were needed.
+
+**What it fixes.** Seven Snyk findings and one advisory that Snyk did not report:
+
+| Advisory | Fixed in | Was |
+|---|---|---|
+| STARLETTE-8186175 / CVE-2024-47874 (multipart) | 0.40.0 | `.snyk` exception, now removed |
+| STARLETTE-13733964 / CVE-2025-62727 (Range ReDoS) | 0.49.1 | `.snyk` exception, now removed |
+| STARLETTE-17342498 / CVE-2026-48818 (Windows StaticFiles) | 1.1.0 | `.snyk` exception, now removed |
+| STARLETTE-17342519 / CVE-2026-54282 (URL authority) | 1.3.0 | `.snyk` exception, now removed |
+| STARLETTE-17342515 / CVE-2026-54283 (form limits) | 1.3.1 | `.snyk` exception, now removed |
+| STARLETTE-24583851 / CVE-2026-155725 (multipart charset) | 1.11.0 | open PR131 finding |
+| STARLETTE-24633707 / CVE-2026-156195 (compound routes) | 1.11.2 | open PR131 finding |
+| GHSA-86qp-5c8j-p5mr / CVE-2026-48710 (Host header poisons `request.url.path`) | 1.0.1 | not reported by the HIGH-threshold scan |
+
+**CVE-2026-48710 (H01) applied to this app.** `backend/middleware.py` exempts
+`request.url.path in _AUTH_EXEMPT` from authentication. On starlette 0.38.6, a Host header such
+as `testserver/api/login?` made that path read `/api/login` while the router served the real
+protected route. `backend/tests/test_middleware.py` reproduces this on an isolated test app.
+On 0.38.6 all four poisoned hosts returned 200; on 1.11.2 all are rejected. It only mattered when
+`APP_PASSWORD` is set, for clients able to send a raw Host header. Exposure depended on the bind
+(`HOST`, default 127.0.0.1). The live app was not probed.
+
+**Still open after this change.** SNYK-PYTHON-HTTPX-23352778 and SNYK-PYTHON-CURLCFFI-23775794
+have no released fix. They stay visible, by operator decision 2026-12-24, and are handled with
+the drift follow-up TA-deps-drift-20261224. The Transformers entries are Track B
+(TA-deps-transformers-20261224).
+
+**Install state.** This is a repository change. The live runtime keeps fastapi 0.115.0 /
+starlette 0.38.6 until the merged requirements are installed into `site-packages/` and the
+backend is restarted by the operator.
 
 ## Authentication
 
