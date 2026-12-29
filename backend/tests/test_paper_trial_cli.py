@@ -22,6 +22,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from paper_trial import __main__ as cli
@@ -218,9 +219,12 @@ class RunTests(_Roots):
         self.assertEqual(self.run_to(S[1])[0], 0)
         copy = self.base / "code"
         shutil.copytree(PKG, copy / "paper_trial", ignore=shutil.ignore_patterns("__pycache__"))
-        ok = run_sub(["run", "--root", str(self.root)], cwd=copy,
+        # Baseline (review 6 Minor 6): `report` from the unchanged copy runs the same integrity check and
+        # never consults the clock or the feed, so its exit code is exactly 0 at any real date.
+        ok = run_sub(["report", "--root", str(self.root)], cwd=copy,
                      pythonpath=str(copy) + os.pathsep + str(BACKEND.parent / "site-packages"))
-        self.assertNotEqual(ok.returncode, 2, ok.stderr)  # unchanged copy passes integrity (offline fetch fails)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(json.loads(ok.stdout)["integrity_problems"], [])
         self.assertFalse((self.root / "incidents").exists())
         with open(copy / "paper_trial" / "calendar.py", "a", encoding="utf-8") as fh:
             fh.write("# changed after init\n")
@@ -454,6 +458,113 @@ class ReconcileTests(_Roots):
         code, out = run_cli(["report", "--root", str(self.root)])
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out)["overall"], "ECON_FAIL")
+
+
+class RaisingFeed:
+    def fetch(self, symbols, start, end):
+        raise ConnectionError("vendor unreachable (scripted)")
+
+
+class FixRoundTests(_Roots):
+    """Review 6 fix round: Minors 1, 2, 4, 5 (Minor 6 is in test_run_refuses_on_source_change)."""
+
+    def incidents(self) -> list[dict]:
+        return [json.loads(b) for b in files_in(self.root, "incidents").values()]
+
+    def test_report_lists_incident_files_without_changing_validity(self):
+        self.init()
+        self.run_to(S[0])
+        self.assertEqual(self.run_to(S[1], FakeFeed(hide={S[1]}))[0], 4)  # one data_unavailable file
+        code, out = run_cli(["report", "--root", str(self.root)])
+        self.assertEqual(code, 0, out)
+        rep = json.loads(out)
+        inc = rep["incident_files"]
+        self.assertEqual((inc["count"], inc["kinds"]), (1, {"data_unavailable": 1}))
+        self.assertEqual(inc["files"], sorted(files_in(self.root, "incidents")))
+        self.assertIn("operator", inc["note"])
+        self.assertEqual(rep["integrity_problems"], [])
+        self.assertEqual(rep["overall"], "RUNNING")
+        clean = verdict.compute(engine.load_init(self.root), [store.SessionStore(self.root).load(S[0])], [])
+        self.assertEqual(clean["incident_files"], {"count": 0, "kinds": {}, "files": [], "note": None})
+
+    def test_refused_first_run_creates_no_sessions_dir(self):
+        self.init()
+        (self.root / "start_record.json").unlink()
+        code, _ = self.run_to(S[0])
+        self.assertEqual(code, 2)
+        self.assertFalse((self.root / "sessions").exists())
+        self.assertEqual(len(self.incidents()), 1)
+
+    def test_feed_exception_in_run_exit_4(self):
+        self.init()
+        self.run_to(S[0])
+        before = files_in(self.root, "sessions")
+        code, out = self.run_to(S[1], RaisingFeed())
+        self.assertEqual(code, 4, out)
+        self.assertEqual(files_in(self.root, "sessions"), before)
+        inc = self.incidents()
+        self.assertEqual([i["kind"] for i in inc], ["feed_error"])
+        self.assertIn("vendor unreachable", inc[0]["detail"])
+        self.assertFalse((self.root / "lock").exists())
+
+    def test_feed_exception_in_init_exit_4_then_retry(self):
+        code, out = run_cli(["init", "--root", str(self.root), "--universe", str(self.universe)],
+                            RaisingFeed(), lambda: INIT_AT)
+        self.assertEqual(code, 4, out)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["incidents"])
+        self.assertEqual([i["kind"] for i in self.incidents()], ["feed_error"])
+        self.init()  # a root holding only incidents/ may still be initialized
+        self.assertEqual(start_record.verify_start_record(self.root), [])
+
+    def test_corrupted_session_file_exit_2(self):
+        """Malformed data raising outside ValueError/OSError: an invalid Decimal tag (InvalidOperation)
+        and a non-dict JSON payload (AttributeError) -> incident file, exit 2, no traceback."""
+        self.init()
+        self.run_to(S[1])
+        path = self.root / "sessions" / f"{S[1].isoformat()}.json"
+        for n, body in enumerate((b'{"$dec":"not-a-number"}\n', b"[1, 2]\n"), start=1):
+            with self.subTest(body=body):
+                path.write_bytes(body)
+                code, out = self.run_to(S[3])
+                self.assertEqual(code, 2, out)
+                self.assertEqual(len(self.incidents()), n)
+                self.assertEqual(store.SessionStore(self.root).processed(), S[:2])
+                self.assertFalse((self.root / "lock").exists())
+
+    def test_lock_vanishing_after_lockheld_exit_3(self):
+        self.init()
+        with mock.patch.object(cli.Lock, "__enter__", side_effect=store.LockHeld("held")):
+            code, out = self.run_to(S[0])
+        self.assertEqual(code, 3)
+        self.assertIn("vanished", out)
+        self.assertFalse((self.root / "incidents").exists())
+
+    def test_report_holds_lock_and_uses_one_session_list(self):
+        self.init()
+        self.run_to(S[1])
+        (self.root / "lock").write_text('{"pid": 7}', encoding="utf-8")
+        before = tree(self.root)
+        code, out = run_cli(["report", "--root", str(self.root)])
+        self.assertEqual(code, 3, out)
+        self.assertEqual(tree(self.root), before)
+        with self.assertRaises(store.LockHeld):
+            verdict.verdict(self.root)
+        (self.root / "lock").unlink()
+        seen = []
+        real = verdict.check_integrity
+
+        def spy(root, done=None):
+            seen.append(done)
+            self.assertTrue((self.root / "lock").exists())  # report holds the lock while checking
+            return real(root, done)
+
+        with mock.patch.object(verdict, "check_integrity", spy), \
+                mock.patch.object(verdict, "processed_sessions", wraps=verdict.processed_sessions) as ps:
+            v = verdict.verdict(self.root)
+        self.assertEqual(seen, [S[:2]])
+        self.assertEqual(ps.call_count, 1)
+        self.assertEqual(v["sessions_processed"], 2)
+        self.assertFalse((self.root / "lock").exists())
 
 
 if __name__ == "__main__":

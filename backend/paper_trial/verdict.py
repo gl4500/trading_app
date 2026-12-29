@@ -33,8 +33,8 @@ from paper_trial import calendar as cal
 from paper_trial import engine, feed
 from paper_trial.params import ARMS, CASES, WITHDRAWAL
 from paper_trial.paths import safe_path
-from paper_trial.start_record import EXCEPTIONS, LABELS, RESEARCH_ASSUMPTIONS, verify_start_record
-from paper_trial.store import SessionStore, StoreIntegrityError, canonical_bytes, read
+from paper_trial.start_record import EXCEPTIONS, LABELS, RESEARCH_ASSUMPTIONS, sha256_file, verify_start_record
+from paper_trial.store import Lock, SessionStore, StoreIntegrityError, canonical_bytes, read
 
 ORDER = ("PASS", "INCONCLUSIVE", "ECON_FAIL", "RISK_FAIL", "INVALID")  # worst last
 ECON_MARGIN = Decimal(2000)
@@ -44,36 +44,47 @@ SHORT = dict(zip(("A", "B", "C"), ARMS))
 
 # ---------------------------------------------------------------- integrity
 
-def _sha(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
 def processed_sessions(root: Path) -> list[date]:
     if not safe_path(root, "sessions").is_dir():
         return []
     return SessionStore(root).processed()
 
 
-def check_integrity(root: Path) -> list[str]:
+def check_integrity(root: Path, done: list[date] | None = None) -> list[str]:
     """Problems (empty = intact), in order: init.json readable; start record verifies; session names
     valid and a gap-free prefix from t0; hash chain; every consumed-snapshot sha256 recorded in a
     session file matches the stored snapshot; a full replay from init.json and the stored snapshots
-    reproduces every session file byte for byte (catches an edited final file). Read-only."""
-    root = Path(root)
+    reproduces every session file byte for byte (catches an edited final file). Read-only.
+    `done`: the caller's session list (verdict lists sessions once); None = list them here.
+    Any exception while checking (malformed data of any type: InvalidOperation, AttributeError on a
+    non-dict payload, ...) is recorded as a problem, never raised and never a pass."""
+    problems: list[str] = []
+    try:
+        _check(Path(root), done, problems)
+    except Exception as exc:  # fail closed: an uncheckable trial is an integrity problem
+        problems.append(f"integrity check failed: {exc!r}")
+    return problems
+
+
+def _check(root: Path, done: list[date] | None, problems: list[str]) -> None:
     try:
         init = engine.load_init(root)
     except (OSError, ValueError) as exc:
-        return [f"init.json unreadable: {exc!r}"]
-    problems = list(verify_start_record(root))
-    try:
-        done = processed_sessions(root)
-    except StoreIntegrityError as exc:
-        return problems + [f"sessions: {exc}"]
+        problems.append(f"init.json unreadable: {exc!r}")
+        return
+    problems += verify_start_record(root)
+    if done is None:
+        try:
+            done = processed_sessions(root)
+        except StoreIntegrityError as exc:
+            problems.append(f"sessions: {exc}")
+            return
     t0, T = date.fromisoformat(init["t0"]), date.fromisoformat(init["T"])
     if done != cal.sessions_between(t0, T)[:len(done)]:
-        return problems + ["stored sessions are not a gap-free prefix of the trial"]
+        problems.append("stored sessions are not a gap-free prefix of the trial")
+        return
     if not done:
-        return problems
+        return
     store = SessionStore(root)
     problems += store.verify_chain()
     files = {d: safe_path(root, f"sessions/{d.isoformat()}.json") for d in done}
@@ -84,10 +95,9 @@ def check_integrity(root: Path) -> list[str]:
             continue  # reported by verify_chain
         for s, sha in sorted(recorded.items()):
             snap = safe_path(root, f"data/{s}.json")
-            if not snap.is_file() or _sha(snap) != sha:
+            if not snap.is_file() or sha256_file(snap) != sha:
                 problems.append(f"snapshot {s} hash mismatch (recorded by session {d.isoformat()})")
     problems += _replay(root, init, done, files)
-    return problems
 
 
 def _replay(root: Path, init: dict, done: list[date], files: dict) -> list[str]:
@@ -180,8 +190,36 @@ def _case(case: str, init: dict, payloads: list[dict], problems: list[str], fina
     return out
 
 
-def compute(init: dict, payloads: list[dict], problems: list[str]) -> dict:
-    """Pure: init payload + session payloads (in order) + integrity problems -> report dict."""
+def incident_files(root: Path) -> list[dict]:
+    """[{"file", "kind"}] for every incidents/*.json (kind "unreadable" if it cannot be parsed)."""
+    folder = safe_path(Path(root), "incidents")
+    out = []
+    for p in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            body = read(p)
+            kind = body.get("kind", "unknown") if isinstance(body, dict) else "unreadable"
+        except Exception:  # an unparsable incident file is still listed
+            kind = "unreadable"
+        out.append({"file": p.name, "kind": kind})
+    return out
+
+
+def _incident_summary(files: list[dict]) -> dict:
+    kinds: dict[str, int] = {}
+    for f in files:
+        kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    note = None
+    if files:
+        note = (f"{len(files)} incident file(s) from earlier runs exist (integrity refusals or unavailable "
+                "data). They do not change the verdict here: whether a past integrity refusal invalidates "
+                "the trial is an operator decision.")
+    return {"count": len(files), "kinds": kinds, "files": [f["file"] for f in files], "note": note}
+
+
+def compute(init: dict, payloads: list[dict], problems: list[str],
+            incidents_on_disk: list[dict] | None = None) -> dict:
+    """Pure: init payload + session payloads (in order) + integrity problems (+ the incidents/*.json
+    listing, reported only) -> report dict."""
     final = bool(payloads) and payloads[-1]["session"] == init["T"]
     cases = {c: _case(c, init, payloads, problems, final) for c in CASES}
     overall = max((cases[c]["verdict"] for c in CASES), key=ORDER.index) if final else "RUNNING"
@@ -190,18 +228,27 @@ def compute(init: dict, payloads: list[dict], problems: list[str]) -> dict:
             "last_session": payloads[-1]["session"] if payloads else None,
             "integrity_problems": list(problems), "cases": cases, "overall": overall,
             "notes": sum(len(p.get("notes", [])) for p in payloads),
+            "incident_files": _incident_summary(incidents_on_disk or []),
             "labels": dict(LABELS), "exceptions": list(EXCEPTIONS),
             "research_assumptions": list(RESEARCH_ASSUMPTIONS)}
 
 
 def verdict(root: Path) -> dict:
-    """Integrity check + compute over the stored trial (read-only)."""
+    """Integrity check + compute over the stored trial, holding the run lock (raises LockHeld while a
+    run holds it) and using one session list for both the check and the payloads. Writes nothing but
+    the transient lock file."""
     root = Path(root)
-    problems = check_integrity(root)
-    init = engine.load_init(root)
-    try:
-        done = processed_sessions(root)
-        payloads = [SessionStore(root).load(d) for d in done]
-    except (StoreIntegrityError, OSError, ValueError) as exc:
-        problems, payloads = problems + [f"sessions unreadable: {exc!r}"], []
-    return compute(init, payloads, problems)
+    with Lock(root):
+        init = engine.load_init(root)
+        listed = incident_files(root)
+        try:
+            done = processed_sessions(root)
+            payloads = [SessionStore(root).load(d) for d in done]
+        except Exception as exc:  # malformed session data: reported, never a crash
+            problems = check_integrity(root) + [f"sessions unreadable: {exc!r}"]
+            return compute(init, [], problems, listed)
+        problems = check_integrity(root, done)
+        try:
+            return compute(init, payloads, problems, listed)
+        except Exception as exc:  # payloads that fail integrity may not even be computable
+            return compute(init, [], problems + [f"payloads not computable: {exc!r}"], listed)

@@ -2,8 +2,12 @@
 
 Exit codes: 0 ok; 1 usage or precondition error (bad arguments, root not allowed or missing, init
 before the warm-up's last session closed, invalid universe); 2 integrity refusal (init on a non-empty
-root; run when any integrity check fails; report when integrity problems were found); 3 run lock
-held; 4 data unavailable (a due session, or a warm-up session at init, has no published bars).
+root; run when any integrity check fails, including malformed data of any exception type, or when
+processing fails after integrity passed; report when integrity problems were found); 3 run lock held
+(run, and report, which holds the lock while computing); 4 data unavailable (a due session, or a
+warm-up session at init, has no published bars; or the feed raised during run or init). Exits 2 and 4
+from run, and feed errors at init, write a new incidents/<utc>.json. `report` lists incidents/*.json
+(count, kinds, names) without changing validity (whether a past refusal invalidates: operator).
 
 init --root R --universe FILE
   t0 = the first session strictly after the init date (America/New_York). The 60 sessions before t0
@@ -52,6 +56,23 @@ DUE_AFTER = time(18, 0)  # 16:00 close + 2 h
 class _OfflineFeed:
     def fetch(self, symbols, start, end):
         raise RuntimeError("PAPER_TRIAL_OFFLINE=1: network fetch refused")
+
+
+class FeedFailure(RuntimeError):
+    """The vendor feed raised (network, vendor or parsing error); the run maps it to exit 4."""
+
+
+class _GuardedFeed:
+    """Wraps a feed so any exception from fetch surfaces as FeedFailure, distinct from engine errors."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def fetch(self, symbols, start, end):
+        try:
+            return self._inner.fetch(symbols, start, end)
+        except Exception as exc:  # any vendor-side failure: data unavailable, not an integrity issue
+            raise FeedFailure(f"{type(exc).__name__}: {exc}") from exc
 
 
 class _Parser(argparse.ArgumentParser):
@@ -105,8 +126,10 @@ def _root(args) -> Path:
 
 def cmd_init(args, feed, clock) -> int:
     root = _root(args)
-    if root.exists() and (not root.is_dir() or any(root.iterdir())):
-        print(f"refused: {root} is not empty (init runs once, on an absent or empty root)", file=sys.stderr)
+    if root.exists() and (not root.is_dir() or any(p.name != "incidents" for p in root.iterdir())):
+        print(f"refused: {root} is not empty (init runs once, on an absent or empty root; a root holding "
+              "only incidents/ is accepted; after a crashed init, inspect and clear the root by hand)",
+              file=sys.stderr)
         return EXIT_INTEGRITY
     try:
         universe = start_record.parse_universe(Path(args.universe))
@@ -121,8 +144,14 @@ def cmd_init(args, feed, clock) -> int:
         print(f"refused: warm-up session {warm[-1]} is not complete; run init after 18:00 ET",
               file=sys.stderr)
         return EXIT_USAGE
-    raw = _feed(feed).fetch(universe + [engine.SPY], warm[0], warm[-1])
-    snaps = [feed_mod.snapshot_for_session(raw, d) for d in warm]
+    try:
+        raw = _GuardedFeed(_feed(feed)).fetch(universe + [engine.SPY], warm[0], warm[-1])
+        snaps = [feed_mod.snapshot_for_session(raw, d) for d in warm]
+    except (FeedFailure, KeyError, TypeError, AttributeError, ValueError) as exc:
+        root.mkdir(parents=True, exist_ok=True)
+        path = _incident(root, {"kind": "feed_error", "stage": "init", "detail": str(exc)})
+        print(f"feed error at init ({path.name}): {exc}; nothing else written", file=sys.stderr)
+        return EXIT_DATA
     empty = [s["session"] for s in snaps if not s["bars"]]
     if empty:
         print(f"data unavailable: no bars for warm-up sessions {empty}; nothing written", file=sys.stderr)
@@ -148,11 +177,11 @@ def cmd_run(args, feed, clock) -> int:
     try:
         lock.__enter__()
     except LockHeld:
-        text = safe_path(root, "lock").read_text(encoding="utf-8", errors="replace")
-        print(f"lock held (another run, or a stale lock: `unlock` after checking): {text}", file=sys.stderr)
+        print(_lock_message(root), file=sys.stderr)
         return EXIT_LOCK
     try:
-        SessionStore(root).remove_orphans()
+        if safe_path(root, "sessions").is_dir():  # never create sessions/ before integrity passes
+            SessionStore(root).remove_orphans()
         problems = verdict.check_integrity(root)
         if problems:
             path = _incident(root, {"kind": "integrity_refusal", "problems": problems})
@@ -160,16 +189,32 @@ def cmd_run(args, feed, clock) -> int:
             return EXIT_INTEGRITY
         today = last_completed(_now(clock))
         try:
-            done = engine.run_locked(root, _feed(feed), today)
+            done = engine.run_locked(root, _GuardedFeed(_feed(feed)), today)
         except engine.DataUnavailable as exc:
             path = _incident(root, {"kind": "data_unavailable", "session": exc.session.isoformat(),
                                     "detail": str(exc)})
             print(f"data unavailable ({path.name}): {exc}", file=sys.stderr)
             return EXIT_DATA
+        except FeedFailure as exc:
+            path = _incident(root, {"kind": "feed_error", "stage": "run", "detail": str(exc)})
+            print(f"feed error ({path.name}): {exc}", file=sys.stderr)
+            return EXIT_DATA
+        except Exception as exc:  # malformed data or an engine failure after integrity: fail closed
+            path = _incident(root, {"kind": "run_failed", "detail": repr(exc)})
+            print(f"run failed ({path.name}): {exc!r}", file=sys.stderr)
+            return EXIT_INTEGRITY
         _print({"processed": [d.isoformat() for d in done], "through": today.isoformat()})
         return EXIT_OK
     finally:
         lock.__exit__(None, None, None)
+
+
+def _lock_message(root: Path) -> str:
+    try:
+        text = safe_path(root, "lock").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return "lock was held when checked but vanished before it could be read; rerun"
+    return f"lock held (another run, or a stale lock: `unlock` after checking): {text}"
 
 
 def cmd_status(args, feed, clock) -> int:
@@ -198,7 +243,11 @@ def cmd_report(args, feed, clock) -> int:
     if not safe_path(root, engine.INIT_REL).exists():
         print(f"no trial at {root}", file=sys.stderr)
         return EXIT_USAGE
-    v = verdict.verdict(root)
+    try:
+        v = verdict.verdict(root)
+    except LockHeld:
+        print(_lock_message(root), file=sys.stderr)
+        return EXIT_LOCK
     _print(v)
     return EXIT_INTEGRITY if v["integrity_problems"] else EXIT_OK
 
