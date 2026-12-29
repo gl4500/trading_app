@@ -362,13 +362,25 @@ def at(d: date, hour: int = 20):
     return lambda: datetime(d.year, d.month, d.day, hour, 0, tzinfo=NY)
 
 
+LIVE_STATE = ("trading.db",)  # the live app's database files (trading.db, -wal, -shm, ...)
+
+
 def tree_stat(top: Path, skip: Path) -> dict:
-    """(size, mtime_ns) of every file under top, except __pycache__ folders and skip."""
+    """(size, mtime_ns) of every file the runner could plausibly write outside its root: everything
+    under backend/paper_trial/ and backend/tests/ (except __pycache__ folders and skip), plus the files
+    directly in the process cwd other than the live app's database and log files. The rest of backend/
+    (trading.db, logs/, data/ caches) is deliberately not compared: a live backend may write there
+    while this test runs in the main checkout."""
     out = {}
-    for dirpath, dirnames, filenames in os.walk(top):
-        dirnames[:] = [n for n in dirnames if n != "__pycache__" and Path(dirpath, n) != skip]
-        for n in filenames:
-            p = Path(dirpath, n)
+    for sub in (top / "paper_trial", top / "tests"):
+        for dirpath, dirnames, filenames in os.walk(sub):
+            dirnames[:] = [n for n in dirnames if n != "__pycache__" and Path(dirpath, n) != skip]
+            for n in filenames:
+                p = Path(dirpath, n)
+                st = p.stat()
+                out[str(p)] = (st.st_size, st.st_mtime_ns)
+    for p in Path.cwd().iterdir():
+        if p.is_file() and not p.name.startswith(LIVE_STATE) and p.suffix != ".log":
             st = p.stat()
             out[str(p)] = (st.st_size, st.st_mtime_ns)
     return out
@@ -464,7 +476,7 @@ class FullYear(unittest.TestCase):
                                                                       "RISK_FAIL", "INVALID").index))
 
         after = tree_stat(BACKEND, self.base)
-        self.assertEqual(after, before)  # nothing under backend/ changed (the trial root is in TEMP)
+        self.assertEqual(after, before)  # no runner-writable file outside the temp root changed
         self.assertFalse((BACKEND / "data" / "paper_trial").exists())
 
 
