@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -31,7 +32,7 @@ from paper_trial import engine, feed, start_record, store, verdict
 from paper_trial.params import CASES, WITHDRAWAL
 
 D = Decimal
-RUNTIME = r"C:\Users\gl450\trading_app\runtime\python\python.exe"
+RUNTIME = sys.executable  # the interpreter running these tests (local runtime or CI python)
 BACKEND = Path(__file__).resolve().parent.parent
 PKG = BACKEND / "paper_trial"
 TMP = Path(tempfile.gettempdir()) / "paper_trial_cli_tests"
@@ -87,9 +88,19 @@ def run_cli(argv, feed_=None, clock=None) -> tuple[int, str]:
     return code, out.getvalue() + err.getvalue()
 
 
+def _child_pythonpath(first: str | None = None) -> str:
+    """PYTHONPATH for a child: ``first`` (or ../site-packages), then whatever the parent inherited.
+
+    Locally the packages sit in ../site-packages; in CI they are installed in the interpreter and
+    the inherited PYTHONPATH is empty. Keeping both makes the child import what the parent does.
+    """
+    parts = [first or str(BACKEND.parent / "site-packages"), os.environ.get("PYTHONPATH", "")]
+    return os.pathsep.join(p for p in parts if p)
+
+
 def run_sub(argv, cwd: Path = BACKEND, pythonpath: str | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
-    env["PYTHONPATH"] = pythonpath or str(BACKEND.parent / "site-packages")
+    env["PYTHONPATH"] = _child_pythonpath(pythonpath)
     env["PAPER_TRIAL_OFFLINE"] = "1"
     return subprocess.run([RUNTIME, "-m", "paper_trial", *argv], cwd=str(cwd), env=env,
                           capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
@@ -311,7 +322,7 @@ class RunTests(_Roots):
     def test_import_closure_clean(self):
         code = ("import json, sys, paper_trial, paper_trial.__main__, paper_trial.engine, "
                 "paper_trial.verdict, paper_trial.start_record; print(json.dumps(sorted(sys.modules)))")
-        env = dict(os.environ, PYTHONPATH=str(BACKEND.parent / "site-packages"))
+        env = dict(os.environ, PYTHONPATH=_child_pythonpath())
         r = subprocess.run([RUNTIME, "-c", code], cwd=str(BACKEND), env=env, capture_output=True,
                            text=True, timeout=120, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stderr)
