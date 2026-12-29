@@ -22,6 +22,14 @@ _TMP_RE = re.compile(r"^\.\d{4}-\d{2}-\d{2}\.tmp$")
 _TAG = "$dec"
 
 
+class SessionExists(RuntimeError):
+    """A session file for that date already exists; history is never rewritten."""
+
+
+class StoreIntegrityError(RuntimeError):
+    """The sessions directory holds a file the store cannot interpret (caller records an incident)."""
+
+
 class LockHeld(RuntimeError):
     """The run lock already exists (runner exits 3)."""
 
@@ -75,14 +83,23 @@ class SessionStore:
         return safe_path(self.root, f"sessions/{d.isoformat()}.json")
 
     def processed(self) -> list[date]:
-        return sorted(date.fromisoformat(p.stem) for p in self.dir.iterdir()
-                      if _SESSION_RE.match(p.name))
+        out = []
+        for p in self.dir.iterdir():
+            if not _SESSION_RE.match(p.name):
+                continue
+            try:
+                out.append(date.fromisoformat(p.stem))
+            except ValueError as exc:
+                raise StoreIntegrityError(f"invalid session file name: {p.name}") from exc
+        return sorted(out)
 
     def load(self, d: date) -> dict:
         return read(self._file(d))
 
     def commit(self, d: date, payload: dict) -> None:
         """Add prev_sha256 (sha of the latest earlier session file, else None) and write atomically."""
+        if self._file(d).exists():
+            raise SessionExists(f"session already stored: {d.isoformat()}")
         earlier = [x for x in self.processed() if x < d]
         prev = _sha(self._file(earlier[-1])) if earlier else None
         write_atomic(self._file(d), {**payload, "prev_sha256": prev})
@@ -126,9 +143,13 @@ class Lock:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError as exc:
             raise LockHeld(f"lock exists: {self.path}") from exc
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"pid": os.getpid(),
-                       "started_utc": datetime.now(timezone.utc).isoformat()}, fh)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"pid": os.getpid(),
+                           "started_utc": datetime.now(timezone.utc).isoformat()}, fh)
+        except BaseException:
+            self.path.unlink(missing_ok=True)
+            raise
         self._held = True
         return self
 

@@ -23,9 +23,9 @@ def safe_path(root: Path, rel: str) -> Path:
 
 
 def check_root(root: Path) -> Path:
-    """Return the resolved root if under backend/data/paper_trial/ or the OS temp dir."""
+    """Return the resolved root if a strict subdirectory of backend/data/paper_trial/ or the OS temp dir."""
     resolved = Path(root).resolve()
     for allowed in (DATA_BASE.resolve(), Path(tempfile.gettempdir()).resolve()):
-        if _inside(resolved, allowed):
+        if resolved != allowed and _inside(resolved, allowed):
             return resolved
     raise ValueError(f"trial root not allowed: {resolved}")

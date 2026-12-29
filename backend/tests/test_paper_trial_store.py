@@ -68,6 +68,13 @@ class TestPaths(unittest.TestCase):
                 paths.check_root(bad)
 
 
+class TestRootStrict(unittest.TestCase):
+    def test_check_root_rejects_base_dirs_themselves(self):
+        for bad in (paths.DATA_BASE, Path(tempfile.gettempdir())):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                paths.check_root(bad)
+
+
 class StoreBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -110,6 +117,20 @@ class TestStore(StoreBase):
         self.assertFalse(orphan.exists())
         self.assertTrue((self.root / "sessions" / "2027-01-04.json").exists())
 
+    def test_commit_refuses_existing_session(self):
+        self.s.commit(date(2027, 1, 4), {"a": 1})
+        f = self.root / "sessions" / "2027-01-04.json"
+        before = f.read_bytes()
+        with self.assertRaises(store.SessionExists):
+            self.s.commit(date(2027, 1, 4), {"a": 2})
+        self.assertEqual(f.read_bytes(), before)
+
+    def test_processed_invalid_date_name_raises_integrity_error(self):
+        (self.root / "sessions" / "2027-13-45.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(store.StoreIntegrityError) as cm:
+            self.s.processed()
+        self.assertIn("2027-13-45.json", str(cm.exception))
+
     def test_decimal_roundtrip(self):
         self.s.commit(date(2027, 1, 4), {"px": D("101.23"), "n": [{"v": D("0.10")}]})
         got = self.s.load(date(2027, 1, 4))
@@ -141,6 +162,15 @@ class TestLock(StoreBase):
             info = json.loads((self.root / "lock").read_text(encoding="utf-8"))
             self.assertEqual(info["pid"], os.getpid())
             self.assertIn("started_utc", info)
+
+    def test_lock_body_write_failure_unlinks_lock(self):
+        with mock.patch("paper_trial.store.json.dump", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                with store.Lock(self.root):
+                    pass
+        self.assertFalse((self.root / "lock").exists())
+        with store.Lock(self.root):
+            pass
 
     def test_failed_acquire_leaves_existing_lock(self):
         with store.Lock(self.root):
