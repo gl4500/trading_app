@@ -17,7 +17,8 @@ Session payload (``process_session``; ``SessionStore.commit`` adds "prev_sha256"
   "notes": [{"session", "symbol", "kind": "data_gap", "cause"}, ...], and per book
   {"state", "orders" (queued for the next open), "events", "valuation" (Book.Valuation fields at
    this close), "final" (T only, else None: B_T, tax_paid, cash_after, receivables, reconciled,
-   final = cash_after + receivables + WITHDRAWAL)}.
+   final = cash_after + receivables + WITHDRAWAL), "frozen" ({symbol: {"since", "last_close",
+   "ratio"}} positions frozen by an unresolved split, R23)}.
 Order: {"kind": "liquidate" | "exit" | "entry", "symbol", "shares": int | None (None = all entry
   cash, Arm C), "z": repr(float) | None}. Entries fill in z order (ascending), ties by symbol.
 Event: {"stage": "corporate" | "open" | "intraday" | "close", "kind", ...}; fills carry symbol,
@@ -26,8 +27,10 @@ Event: {"stage": "corporate" | "open" | "intraday" | "close", "kind", ...}; fill
 Incident kinds: missing_bar (no stored bar for d), units_gap (a session between d and a used
   snapshot's units_as_of lacks the symbol's bar: R15 conversion unsafe), split_check_failed (split
   not applied), history_gap (bar present but the 25-session z window has a hole: no signal),
-  units_mismatch (overlap refetch disagrees with a stored close, R12/R14), order_unfilled,
-  stale_mark (held symbol marked at its last stored close), final_unfilled. The symbol is not
+  units_mismatch (overlap refetch disagrees with a stored close, R12/R14), overlap_missing (a
+  symbol stored at the overlap session is absent from the refetch), order_unfilled, stale_mark
+  (held symbol without a usable bar), frozen (R23, each session a position is frozen),
+  final_unfilled. The symbol is not
   traded (and gets no signal) that session (fail-closed) but processing continues (R14).
   Ruling R18: a symbol-level data incident (missing_bar, units_gap, split_check_failed,
   history_gap, units_mismatch) lists, and so invalidates, only the books that hold the symbol or
@@ -48,6 +51,8 @@ Causal order per book and session (constraints "Causal order"), in ``_run_book``
       ``_close_stage``: MOC sale of everything (kind "final"), pay exactly L, queue nothing.
 Prices for session d come only from feed.bar_for_session / feed.normalized_closes (R15).
 
+Vendor lag (R22): run_until raises DataUnavailable, storing and committing nothing, when a due
+session has no bars at all; a per-symbol gap in a published session is a genuine gap (R18).
 Crash safety (R20): a crash at any point after a fetch's snapshots are all stored replays to
 byte-identical session files. A crash BETWEEN two snapshot writes of one fetch recovers
 deterministically from what was stored, but not byte-identically to an uninterrupted run: the
@@ -133,6 +138,7 @@ class _Mkt:
     dividend: Decimal
     z: float | None
     stale: Decimal | None  # last stored close (marking) when bar is None
+    pending: Decimal = Decimal(1)  # recorded split ratio whose cross-check failed (R23)
 
 
 def _has(snaps: dict, d: date, sym: str) -> bool:
@@ -164,13 +170,15 @@ def _market(snaps: dict, sym: str, d: date, used: set) -> tuple[_Mkt, list[str]]
         raw = None
     elif raw is None:
         kinds.append("missing_bar")
+    pending = Decimal(1)
     if raw is not None and raw["split"] != 1:
         prev = [x for x in sorted(snaps) if x < d and _has(snaps, x, sym)]
+        used.update(prev[-1:])
         ok = bool(prev) and feed.split_crosscheck(
             feed.bar_for_session(snaps, sym, prev[-1])["close"], prev[-1], d, raw["split"], raw["open"])
         if not ok:
             kinds.append("split_check_failed")
-            raw = None
+            pending, raw = raw["split"], None
     z = None
     if raw is not None:
         if all(_has(snaps, x, sym) for x in _window(d)):
@@ -179,7 +187,7 @@ def _market(snaps: dict, sym: str, d: date, used: set) -> tuple[_Mkt, list[str]]
         else:
             kinds.append("history_gap")
     if raw is None:
-        return _Mkt(None, Decimal(1), _ZERO, None, _last_close(snaps, sym, d, used)), kinds
+        return _Mkt(None, Decimal(1), _ZERO, None, _last_close(snaps, sym, d, used), pending), kinds
     b = exits.Bar(d, raw["open"], raw["high"], raw["low"], raw["close"])
     return _Mkt(b, raw["split"], raw["dividend"], z, None), kinds
 
@@ -224,6 +232,7 @@ class _Ctx:
         self.orders = [dict(o) for o in entry["orders"]]
         self.events: list[dict] = []
         self.received = _ZERO
+        self.frozen = {s: dict(f) for s, f in entry.get("frozen", {}).items()}
 
     def incident(self, sym: str, kind: str) -> None:
         self.incidents.append(_incident(self.d, sym, kind, [self.key]))
@@ -244,7 +253,38 @@ def _level(arm: str, pos: Position) -> tuple[Decimal, str] | None:
     return None
 
 
+def _rescale_orders(cx: _Ctx, sym: str, ratio: Decimal) -> None:
+    for o in cx.orders:
+        if o["symbol"] == sym and o["shares"] is not None:
+            o["shares"] = int(Decimal(o["shares"]) * ratio)
+
+
+def _freeze_step(cx: _Ctx) -> None:
+    """R23: a held symbol whose bar is unusable (missing_bar, units_gap, split_check_failed) is
+    frozen for this book at its last good close, with any recorded-but-unverified split ratio. It
+    stays frozen (no stops, no trades, marked at that close, incident each session) until a usable
+    bar's open agrees within 25% with last close / (pending ratio x today's ratio); then the pending
+    split is applied at that open. A split never seen keeps it frozen rather than mixing units."""
+    for sym in sorted(cx.book.positions):
+        m, f = cx.market[sym], cx.frozen.get(sym)
+        if f is None:
+            if m.bar is None:
+                cx.frozen[sym] = {"since": cx.d.isoformat(), "last_close": m.stale, "ratio": m.pending}
+            continue
+        if m.bar is None or not feed.split_crosscheck(
+                f["last_close"], date.fromisoformat(f["since"]), cx.d, f["ratio"] * m.split, m.bar.open):
+            continue
+        if f["ratio"] != 1:
+            cx.book.split(cx.d, sym, f["ratio"], m.bar.open)
+            _rescale_orders(cx, sym, f["ratio"])
+            cx.events.append({"stage": "corporate", "kind": "split", "symbol": sym, "ratio": f["ratio"]})
+        del cx.frozen[sym]
+    for sym in sorted(cx.frozen):
+        cx.incident(sym, "frozen")
+
+
 def _corporate(cx: _Ctx) -> None:
+    _freeze_step(cx)
     got = cx.book.dividend_cash(cx.d)
     if got:
         cx.received = got
@@ -253,9 +293,7 @@ def _corporate(cx: _Ctx) -> None:
         if m.split == 1:
             continue
         cx.book.split(cx.d, sym, m.split, m.bar.open)
-        for o in cx.orders:
-            if o["symbol"] == sym and o["shares"] is not None:
-                o["shares"] = int(Decimal(o["shares"]) * m.split)
+        _rescale_orders(cx, sym, m.split)
         cx.events.append({"stage": "corporate", "kind": "split", "symbol": sym, "ratio": m.split})
     for sym, m in cx.market.items():
         if m.dividend > 0 and sym in cx.book.positions:
@@ -269,7 +307,7 @@ def _stop_candidates(cx: _Ctx):
     for sym in sorted(cx.book.positions):
         pos, bar = cx.book.positions[sym], cx.market[sym].bar
         lvl = _level(cx.book.arm, pos)
-        if lvl is not None and bar is not None and pos.entry_session < cx.d:
+        if lvl is not None and bar is not None and pos.entry_session < cx.d and sym not in cx.frozen:
             yield sym, bar, lvl
 
 
@@ -291,7 +329,7 @@ def _queued_sell(cx: _Ctx, o: dict, reason: str) -> None:
     if sym not in cx.book.positions:
         return
     bar = cx.market[sym].bar
-    if bar is None:
+    if bar is None or sym in cx.frozen:
         cx.incident(sym, "order_unfilled")
         cx.events.append({"stage": "open", "kind": "unfilled", "symbol": sym, "reason": reason})
         return
@@ -301,7 +339,7 @@ def _queued_sell(cx: _Ctx, o: dict, reason: str) -> None:
 def _entry(cx: _Ctx, o: dict) -> None:
     sym, book = o["symbol"], cx.book
     bar = cx.market[sym].bar
-    if bar is None:
+    if bar is None or sym in cx.frozen:
         cx.incident(sym, "order_unfilled")
         cx.events.append({"stage": "open", "kind": "unfilled", "symbol": sym, "reason": "entry"})
         return
@@ -328,6 +366,9 @@ def _closes(cx: _Ctx) -> dict[str, Decimal]:
         m = cx.market[sym]
         if m.bar is None:
             cx.incident(sym, "stale_mark")
+        if sym in cx.frozen:
+            out[sym] = cx.frozen[sym]["last_close"]
+        elif m.bar is None:
             out[sym] = m.stale
         else:
             exits.close_update(pos, cx.d, m.bar.close)
@@ -343,14 +384,17 @@ def _next_orders(cx: _Ctx, v, universe: list[str], last_entry_day: bool) -> list
     if book.arm == _A:
         for sym, pos in sorted(book.positions.items()):
             m = cx.market[sym]
-            if m.bar is not None and m.z is not None:
+            if m.bar is not None and m.z is not None and sym not in cx.frozen:
                 pnl = float((m.bar.close - pos.ref) / pos.ref)
                 if exits.mr_signal_exit(m.z, pnl):
                     out.append(_order("exit", sym, pos.shares, m.z))
     if last_entry_day:
         return out
-    if book.arm == _C:
-        return out + ([_order("entry", SPY, None, None)] if cx.received > 0 else [])
+    if book.arm == _C:  # R24: re-derived while flat and one share is affordable; reinvest receipts
+        m = cx.market[SPY]
+        px = m.stale if m.bar is None else m.bar.close
+        flat = SPY not in book.positions and px is not None and v.entry_cash >= px * (1 + book.cost)
+        return out + ([_order("entry", SPY, None, None)] if cx.received > 0 or flat else [])
     total = v.cash + v.holdings  # R16: receivables excluded
     for sym in universe:
         m = cx.market[sym]
@@ -366,7 +410,7 @@ def _close_stage(cx: _Ctx, closes: dict, v) -> dict:
     """T only: MOC sale of every position at the close, then pay exactly L; nothing queued."""
     for sym in sorted(cx.book.positions):
         bar = cx.market[sym].bar
-        if bar is None:
+        if bar is None or sym in cx.frozen:
             cx.incident(sym, "final_unfilled")
             continue
         cx.sell(sym, bar.close, "close", "final", kind="final")
@@ -390,7 +434,7 @@ def _run_book(cx: _Ctx, universe: list[str], is_t: bool, last_entry_day: bool) -
     else:
         orders = _next_orders(cx, v, universe, last_entry_day)
     return {"state": cx.book.to_dict(), "orders": orders, "events": cx.events,
-            "valuation": asdict(v), "final": final}
+            "valuation": asdict(v), "final": final, "frozen": cx.frozen}
 
 
 # ---------------------------------------------------------------- session
@@ -408,8 +452,9 @@ def process_session(state: dict, d: date, snaps: dict) -> dict:
     incidents: list[dict] = []
     notes: list[dict] = []
     check = snaps[d].get("overlap_check")
-    for sym in (check or {}).get("mismatch", []):
-        _data_issue(state, check["session"], sym, "units_mismatch", incidents, notes)
+    for field, kind in (("mismatch", "units_mismatch"), ("missing", "overlap_missing")):
+        for sym in (check or {}).get(field, []):
+            _data_issue(state, check["session"], sym, kind, incidents, notes)
     used: set = set()
     market = {}
     for sym in universe + [SPY]:
@@ -428,14 +473,24 @@ def process_session(state: dict, d: date, snaps: dict) -> dict:
 
 # ---------------------------------------------------------------- runner
 
+class DataUnavailable(RuntimeError):
+    """A due session has no published bars yet; nothing was stored or committed (R22)."""
+
+    def __init__(self, session: date) -> None:
+        super().__init__(f"no bars published for session {session.isoformat()}")
+        self.session = session
+
+
 def _overlap_check(old: dict, raw: dict, overlap: date, symbols: list[str]) -> dict:
     """Compare the refetched overlap session with the stored one (feed.check_units, R12)."""
     key = overlap.isoformat()
     refetch = feed.units_as_of(raw["retrieved_utc"])
     stored_units = date.fromisoformat(old["units_as_of"])
-    closes, bad = {}, []
+    closes, bad, missing = {}, [], []
     for sym in symbols:
         rows = raw["bars"].get(sym, {})
+        if sym in old["bars"] and key not in rows:
+            missing.append(sym)
         if sym not in old["bars"] or key not in rows:
             continue
         splits = {date.fromisoformat(k): b["split"] for k, b in rows.items() if b["split"] != 1}
@@ -444,13 +499,14 @@ def _overlap_check(old: dict, raw: dict, overlap: date, symbols: list[str]) -> d
                                 refetch, splits):
             bad.append(sym)
     return {"session": key, "refetch_units_as_of": refetch.isoformat(), "closes": closes,
-            "mismatch": bad}
+            "mismatch": bad, "missing": missing}
 
 
 def _fetch_missing(root: Path, source, symbols: list[str], todo: list[date]) -> None:
     """Fetch every unstored session of todo in one request that also covers the latest stored
-    session before them (overlap); store every snapshot before any is processed. A session the
-    vendor returns no bar for at all is not stored, nor any later one (not yet published)."""
+    session before them (overlap); store every snapshot before any is processed. R22: if any
+    needed session has no bar at all (vendor not yet published), nothing from the fetch is stored
+    and DataUnavailable is raised (retried on the next run)."""
     stored = feed.stored_sessions(root)
     need = [x for x in todo if x not in stored]
     if not need:
@@ -461,19 +517,21 @@ def _fetch_missing(root: Path, source, symbols: list[str], todo: list[date]) -> 
     check = None
     if overlap is not None:
         check = _overlap_check(feed.load_snapshot(root, overlap), raw, overlap, symbols)
-    for x in need:
-        snap = feed.snapshot_for_session(raw, x)
+    snaps = [feed.snapshot_for_session(raw, x) for x in need]
+    for x, snap in zip(need, snaps):
         if not snap["bars"]:
-            return
-        if check is not None:
-            snap["overlap_check"], check = check, None
+            raise DataUnavailable(x)
+    if check is not None:
+        snaps[0]["overlap_check"] = check
+    for snap in snaps:
         feed.save_snapshot(root, snap)
 
 
 def run_until(root: Path, feed_source, today: date) -> list[date]:
     """Process, in order, every session from t0 through min(today, T) not yet stored; return them.
     Holds the run lock, removes orphan temp files first, fetches missing snapshots, then commits
-    one session file per session. Rerunning after a crash recomputes byte-identical files."""
+    one session file per session. Rerunning after a crash recomputes byte-identical files.
+    Raises DataUnavailable (before processing anything) when a due session is unpublished."""
     root = check_root(root)
     with Lock(root):
         sessions = SessionStore(root)

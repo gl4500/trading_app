@@ -485,6 +485,48 @@ class OpenStageTests(unittest.TestCase):
         self.assertEqual(p2["books"][key]["valuation"]["cash"], D(358))
         self.assertEqual(p2["books"][key]["orders"], [])
 
+    def test_unresolved_split_freezes_until_applied(self):
+        """R23: B:base_base holds 10 BBB @ ref 50 (level 46). d: BBB records a 2:1 split but opens at 10
+        (prior close 50 / 2 = 25 vs 10: cross-check fails) -> split not applied, position frozen: no
+        stop (the open 10 is far below 46), marked at the last good close 50 (holdings 500),
+        incidents split_check_failed + frozen on that book only. d2: usable bar O25 L25 C25.5 and
+        50 / 2 = 25 agrees with the open -> the pending 2:1 is applied at d2's open (20 shares,
+        ref 25, level 23, no stop), hw = 25.5 after the close, holdings 20 x 25.5 = 510, no freeze."""
+        d, d2 = fwd(self.P, 1), fwd(self.P, 2)
+        key = "B_mr_proxy_p13:base_base"
+        st = state_at(self.P)
+        st["books"][key]["state"] = new_book(key, [(back(self.P, 5), "BBB", 10, "50")]).to_dict()
+        w = world(back(self.P, 30), self.P + timedelta(days=20), {
+            ("BBB", d): bar("10", split="2"), ("BBB", d2): bar("25", "25.5", "25", "25.5")})
+        sn = snaps_of(w, d2)
+        p1 = engine.process_session(st, d, sn)
+        self.assertEqual(trades(p1, key, d), [])
+        self.assertEqual(shares(p1, key, "BBB"), 10)
+        self.assertEqual(p1["books"][key]["valuation"]["holdings"], D(500))
+        for kind in ("split_check_failed", "frozen"):
+            self.assertEqual([(i["symbol"], i["books"]) for i in incidents(p1, kind)], [("BBB", [key])])
+        p2 = engine.process_session(p1, d2, sn)
+        pos = p2["books"][key]["state"]["positions"]
+        self.assertEqual([(x["shares"], D(x["ref"]), D(x["hw"])) for x in pos], [(20, D(25), D("25.5"))])
+        self.assertEqual(trades(p2, key, d2), [])
+        self.assertEqual(p2["books"][key]["valuation"]["holdings"], D(510))
+        self.assertEqual(incidents(p2, "frozen"), [])
+
+    def test_split_crosscheck_snapshot_is_hashed(self):
+        """Minor 4: BBB has no bars for the 25 sessions before d (last bar at back(d, 26)); its 2:1 split
+        at d is cross-checked against that old close (50 / 2 = 25 vs open 25.5: applied), so that
+        snapshot is consumed and must appear in the session's snapshot hashes."""
+        d = fwd(self.P, 1)
+        old = back(d, 26)
+        over = {("BBB", x): None for x in cal.sessions_between(old + timedelta(days=1), self.P)}
+        over[("BBB", old)] = bar("50")
+        over[("BBB", d)] = bar("25.5", split="2")
+        w = world(back(self.P, 30), self.P + timedelta(days=20), over)
+        p = engine.process_session(state_at(self.P), d, snaps_of(w, d))
+        self.assertLess(old, cal.previous_sessions(d, 24)[0])
+        self.assertIn(old.isoformat(), p["snapshots"])
+        self.assertEqual(incidents(p, "split_check_failed"), [])
+
     def test_rejects_skipped_session(self):
         st = state_at(self.P)
         w = world(back(self.P, 30), self.P + timedelta(days=20))
@@ -560,7 +602,85 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(g["cash_after"] + g["receivables"], g["B_T"])
 
 
+    def test_ab_position_sold_at_t_close(self):
+        """Minor 5a: A:base_base holds 100 AAA (basis 100.1) and 100 BBB (basis 50.05), cash 74985, into
+        T. T closes AAA 110, BBB 48 (no stops: levels 92 / 46). Close stage, kind "final" (never
+        wash-tested), at close x 0.999: AAA 10989, BBB 4795.2; realized 979 - 209.8 = 769.2 (ST);
+        tax 0.37 x 769.2 = 284.604 paid. cash_after = 74985 + 10989 + 4795.2 - 284.604 = 90484.596
+        = B_T (74985 + 15800 - 15.8 - 284.604); FINAL 100484.596."""
+        T = date(2027, 3, 31)
+        prev = back(T, 1)
+        key = "A_mr_proxy:base_base"
+        st = state_at(prev, T=T)
+        st["books"][key]["state"] = new_book(key, [(back(T, 10), "AAA", 100, "100"),
+                                                   (back(T, 10), "BBB", 100, "50")]).to_dict()
+        w = world(back(prev, 30), T + timedelta(days=5), {("AAA", T): bar("110"), ("BBB", T): bar("48")})
+        p = engine.process_session(st, T, snaps_of(w, T))
+        t = trades(p, key, T)
+        self.assertEqual([(x["symbol"], x["side"], x["shares"], D(x["price"]), x["kind"]) for x in t],
+                         [("AAA", "sell", "100", D("109.89"), "final"), ("BBB", "sell", "100", D("47.952"), "final")])
+        f = p["books"][key]["final"]
+        self.assertEqual((f["tax_paid"], f["cash_after"], f["receivables"], f["B_T"], f["final"]),
+                         (D("284.604"), D("90484.596"), D(0), D("90484.596"), D("100484.596")))
+        self.assertTrue(f["reconciled"])
+        self.assertEqual(p["books"][key]["state"]["positions"], [])
+
+
 class RunUntilTests(unittest.TestCase):
+    def test_unpublished_session_stores_and_commits_nothing(self):
+        """R22: S2 not yet published (no bars at all): run_until(..., S2) raises DataUnavailable naming
+        S2, commits no session and stores no snapshot from that fetch (only the warm-up remains).
+        After S2 is published, a rerun equals an uninterrupted run byte for byte (C buys SPY at the t0
+        open; the AAA entry is queued at S0)."""
+        ref = self.track(setup_root(WEEK))
+        engine.run_until(ref, FakeFeed(WEEK), S[2])
+        lag = copy.deepcopy(WEEK)
+        for s in ALL:
+            del lag[s][S[2]]
+        root = self.track(setup_root(WEEK))
+        warm = data_files(root)
+        with self.assertRaises(engine.DataUnavailable) as cm:
+            engine.run_until(root, FakeFeed(lag), S[2])
+        self.assertEqual(cm.exception.session, S[2])
+        self.assertEqual(session_files(root), {})
+        self.assertEqual(data_files(root), warm)
+        self.assertFalse((root / "lock").exists())
+        self.assertEqual(engine.run_until(root, FakeFeed(WEEK), S[2]), S[:3])
+        self.assertEqual(session_files(root), session_files(ref))
+        p0 = store_mod.SessionStore(root).load(S[0])
+        self.assertEqual([x["side"] for x in trades(p0, "C_spy:base_base", S[0])], ["buy"])
+        self.assertEqual([o["symbol"] for o in p0["books"]["A_mr_proxy:base_base"]["orders"]], ["AAA"])
+
+    def test_unfilled_c_buy_is_requeued(self):
+        """R24: SPY has no bar at t0: every C book's t0 buy is unfilled (order_unfilled + missing_bar on
+        the C books, which had the order). At the S0 close C holds no SPY and 90000 buys >= 1 share at
+        the last close, so "SPY with all entry cash" is queued again; S1 fills at the open 401:
+        base floor(90000 / 401.401) = 224."""
+        w = copy.deepcopy(WEEK)
+        del w["SPY"][S[0]]
+        root = self.track(setup_root(w))
+        engine.run_until(root, FakeFeed(w), S[1])
+        sto = store_mod.SessionStore(root)
+        p0, p1 = sto.load(S[0]), sto.load(S[1])
+        self.assertEqual([(i["symbol"], i["books"]) for i in incidents(p0, "order_unfilled")],
+                         [("SPY", [k]) for k in C_KEYS])
+        for k in C_KEYS:
+            self.assertEqual(p0["books"][k]["orders"], [entry("SPY", None, None)])
+        t = trades(p1, "C_spy:base_base", S[1])
+        self.assertEqual([(x["side"], x["shares"], D(x["price"])) for x in t], [("buy", "224", D("401.401"))])
+
+    def test_symbol_missing_from_overlap_refetch_is_reported(self):
+        """Minor 3b: the overlap refetch lacks BBB (stored at the overlap session): a data_gap note with
+        cause overlap_missing (nobody holds or orders BBB at t0), never silent."""
+        root = self.track(setup_root(WEEK))
+        w = copy.deepcopy(WEEK)
+        del w["BBB"][WARM[-1]]
+        engine.run_until(root, FakeFeed(w), S[0])
+        p = store_mod.SessionStore(root).load(S[0])
+        self.assertEqual(p["notes"], [{"session": WARM[-1].isoformat(), "symbol": "BBB", "kind": "data_gap",
+                                       "cause": "overlap_missing"}])
+        self.assertEqual(p["incidents"], [])
+
     def tearDown(self):
         for r in getattr(self, "roots", []):
             shutil.rmtree(r, ignore_errors=True)
@@ -673,6 +793,12 @@ class RunUntilTests(unittest.TestCase):
                                      [("BBB", dm1.isoformat())])
                     self.assertEqual(q["books"][key]["valuation"]["holdings"], 10 * w["BBB"][p0]["close"])
                     self.assertEqual([i["symbol"] for i in incidents(q, "stale_mark")], ["BBB"])
+                    # R23: the split is never seen, so d+1's 25.5 (post-split) is not used: still 10
+                    # shares marked at the last good pre-split close, frozen, no trade
+                    s = sto.load(dp1)
+                    self.assertEqual(trades(s, key, dp1), [])
+                    self.assertEqual(s["books"][key]["valuation"]["holdings"], 10 * w["BBB"][p0]["close"])
+                    self.assertEqual([(i["symbol"], i["books"]) for i in incidents(s, "frozen")], [("BBB", [key])])
 
     def test_overlap_units_mismatch_incident(self):
         """The first fetch refetches the last warm-up session; the vendor now reports AAA's close there
