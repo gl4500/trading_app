@@ -17,8 +17,9 @@ are the implementation rulings recorded in the PR description.
 - **The research assumptions below** need an operator disposition before `init`.
 - **Scheduling.** No agent creates a Windows scheduled task, cron entry or any other timer for the
   trial. If the operator wants the daily run automated, the operator creates the task.
-- **Unlocking** a stale lock, **removing** a crashed init's root, and whether an earlier integrity
-  refusal invalidates the trial.
+- **Unlocking** a stale lock and **removing** a crashed init's root. (Whether an earlier integrity
+  refusal or run failure invalidates the trial is not an operator decision: it always does, for
+  every case; ruling R38, see "Incident files" under report.)
 - **Offsite backup** of the trial root (out of scope here; the root is gitignored).
 
 ## Research assumptions needing operator disposition (printed in every report)
@@ -149,11 +150,13 @@ reconciliation `cash_after + receivables == B_T`.
 |---|---|---|
 | 0 | OK (run: printed the sessions processed) | Nothing. |
 | 1 | Usage or precondition: bad arguments, root not allowed or missing, `init` before the warm-up closed, invalid universe | Fix the command or wait until after 18:00 ET. |
-| 2 | Integrity refusal: `init` on a non-empty root; `run` when any integrity check fails (including malformed data of any kind) or when processing fails after integrity passed (`run_failed`, which includes a disk-full or other write failure mid-run); `report` when integrity problems were found | Read the new `incidents\<utc>.json` (run) or the printed problems. Do not edit or delete session or snapshot files. A write failure: free space and rerun (no partial session is ever committed). Anything else: stop and decide; whether a refusal invalidates the trial is the operator's call. |
+| 2 | Integrity refusal: `init` on a non-empty root; `run` when any integrity check fails (including malformed data of any kind) or when processing fails after integrity passed (`run_failed`, which includes a disk-full or other write failure mid-run); `report` when integrity problems were found | Read the new `incidents\<utc>.json` (run) or the printed problems. Do not edit or delete session or snapshot files. A write failure: free space and rerun (no partial session is ever committed). Either way the trial's verdict is already lost: an `integrity_refusal` or `run_failed` incident file makes every case `INVALID` for good, even if the cause is reverted (ruling R38). The trial can still be run to T for its figures. |
 | 3 | Run lock held: another `run` or `report` is active, or a stale lock remains | Wait and retry. If no runner is alive (check the pid printed with the lock against the process list), use `unlock`. |
 | 4 | Data unavailable: a due session (or an init warm-up session) has no published bars yet, or the feed raised (network, vendor), or the fetch cannot be stored yet: a catch-up on a session day before 18:00 ET (R33, message "rerun after 18:00 ET") or a symbol that returned zero rows although it has a bar in the stored overlap session (R34) | Rerun later (after 18:00 ET for R33); nothing from that fetch was stored. A day that never gets published, or a symbol that never comes back, stalls the trial visibly here (see "A symbol the vendor stops returning"). |
 
-`run` exits 2 and 4 write a new `incidents\<utc>.json` (so does a feed error at init).
+`run` exits 2 and 4 write a new `incidents\<utc>.json` (so does a feed error at init). Exit 2 files
+(`integrity_refusal`, `run_failed`) invalidate every case permanently; exit-4 files (`data_unavailable`,
+`feed_error`) do not (see "Incident files" under report).
 
 ### report
 
@@ -165,7 +168,7 @@ Integrity check plus the verdict (JSON). Before T is processed the status is `RU
 figures, never a verdict. After T, per case: `INVALID` > `RISK_FAIL` > `ECON_FAIL` > `INCONCLUSIVE`
 > `PASS`, overall = worst case (checks: B >= A + 2,000; B > C; B never stopped; B's coverage >= 100
 episodes, >= 30 symbols, >= 200 marked sessions). It also lists `incidents\*.json` (count, kinds,
-names) without changing the verdict, plus the labels, exceptions and research assumptions.
+names, and which of them invalidate), plus the labels, exceptions and research assumptions.
 
 `report` takes the run lock while it computes, so it exits 3 while a run (or a stale lock) holds
 it. It writes nothing except that transient lock file. Exit 2 if integrity problems were found.
@@ -176,6 +179,17 @@ no path to clear one: the design's exception (a data error corrected by a snapsh
 decision) cannot occur, because snapshots are immutable and never refetched. A false `INVALID` is
 reviewable by the operator, not repairable by the runner. Non-invalidating `data_gap` notes (a gap
 in a symbol no book holds or has ordered) are counted in the report only.
+
+**Incident files: integrity refusals and run failures invalidate every case for good (ruling
+R38).** Any `incidents\*.json` of kind `integrity_refusal` (any integrity mismatch: hash chain,
+snapshot hash, replay, start record, code, library or universe file) or `run_failed` makes every
+case `INVALID`, even if the cause is later reverted and later runs pass the integrity check. The
+report names the files (`incident_files.invalidating`, and `invalidating_incident_files` per case).
+An unrecognized kind, or an incident file that cannot be read, also invalidates (fail-closed).
+Exit-4 retries do not: `data_unavailable` and `feed_error` files are listed only. A lock held
+(exit 3) writes no incident file. There is no operator disposition record: the history is never
+edited, and a wrongly lost verdict (for example a benign disk-full crash) is reviewable by the
+operator from that history, not repairable by the runner.
 
 ### status
 

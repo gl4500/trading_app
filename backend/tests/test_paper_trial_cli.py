@@ -492,11 +492,13 @@ class FixRoundTests(_Roots):
         inc = rep["incident_files"]
         self.assertEqual((inc["count"], inc["kinds"]), (1, {"data_unavailable": 1}))
         self.assertEqual(inc["files"], sorted(files_in(self.root, "incidents")))
-        self.assertIn("operator", inc["note"])
+        self.assertEqual(inc["invalidating"], [])
+        self.assertIn("exit-4", inc["note"])
         self.assertEqual(rep["integrity_problems"], [])
         self.assertEqual(rep["overall"], "RUNNING")
         clean = verdict.compute(engine.load_init(self.root), [store.SessionStore(self.root).load(S[0])], [])
-        self.assertEqual(clean["incident_files"], {"count": 0, "kinds": {}, "files": [], "note": None})
+        self.assertEqual(clean["incident_files"], {"count": 0, "kinds": {}, "files": [], "invalidating": [],
+                                                   "note": None})
 
     def test_refused_first_run_creates_no_sessions_dir(self):
         self.init()
@@ -890,6 +892,90 @@ class FinalFixCliTests(_Roots):
             code, out = run_cli(["status", "--root", str(self.root)])
         self.assertEqual(code, 0, out)
         self.assertIsNone(json.loads(out)["lock"])
+
+
+class IncidentFileValidityTests(_Roots):
+    """Ruling R38 (Codex PR137 R2): CLI incident files of kind integrity_refusal or run_failed make
+    EVERY case INVALID for good, even after the cause is restored; data_unavailable and feed_error
+    (exit-4 retries) are listed only; any other kind (unknown, unreadable) invalidates (fail-closed).
+    The report names the incident files that invalidated it. No operator disposition exists."""
+
+    def final_pass(self, files):
+        v = verdict.compute(*mini({c: PASS for c in CASES}), [], files)
+        return v, {c: v["cases"][c]["verdict"] for c in CASES}
+
+    def test_control_without_incident_files_passes(self):
+        self.assertEqual(self.final_pass([])[0]["overall"], "PASS")
+
+    def test_integrity_refusal_file_invalidates_every_case(self):
+        files = [{"file": "20270105T230000Z.json", "kind": "integrity_refusal"}]
+        v, cases = self.final_pass(files)
+        self.assertEqual(cases, {c: "INVALID" for c in CASES})
+        self.assertEqual(v["overall"], "INVALID")
+        self.assertEqual(v["incident_files"]["invalidating"], ["20270105T230000Z.json"])
+        for c in CASES:
+            self.assertEqual(v["cases"][c]["invalidating_incident_files"], ["20270105T230000Z.json"])
+
+    def test_run_failed_file_invalidates_every_case(self):
+        v, cases = self.final_pass([{"file": "x.json", "kind": "run_failed"}])
+        self.assertEqual(cases, {c: "INVALID" for c in CASES})
+        self.assertEqual(v["incident_files"]["invalidating"], ["x.json"])
+
+    def test_retryable_exit_4_files_do_not_invalidate(self):
+        files = [{"file": "a.json", "kind": "data_unavailable"}, {"file": "b.json", "kind": "feed_error"}]
+        v, cases = self.final_pass(files)
+        self.assertEqual(cases, {c: "PASS" for c in CASES})
+        self.assertEqual(v["incident_files"]["invalidating"], [])
+        self.assertEqual(v["incident_files"]["count"], 2)
+        self.assertEqual(v["cases"]["base_base"]["invalidating_incident_files"], [])
+
+    def test_unknown_or_unreadable_kind_invalidates(self):
+        for kind in ("something_new", "unknown", "unreadable"):
+            with self.subTest(kind=kind):
+                v, cases = self.final_pass([{"file": "a.json", "kind": "data_unavailable"},
+                                            {"file": "z.json", "kind": kind}])
+                self.assertEqual(cases, {c: "INVALID" for c in CASES})
+                self.assertEqual(v["incident_files"]["invalidating"], ["z.json"])
+
+    def test_every_kind_the_cli_writes_is_mapped(self):
+        """Each kind string written by __main__._incident is in the explicit map (none relies on the
+        fail-closed default)."""
+        import re
+        written = set(re.findall(r'_incident\(root, \{"kind": "([a-z_]+)"', (PKG / "__main__.py").read_text("utf-8")))
+        self.assertEqual(written, {"feed_error", "integrity_refusal", "data_unavailable", "run_failed"})
+        self.assertEqual(set(verdict.INCIDENT_INVALIDATES), written)
+        self.assertEqual({k for k, inv in verdict.INCIDENT_INVALIDATES.items() if inv},
+                         {"integrity_refusal", "run_failed"})
+
+    def test_restored_integrity_refusal_still_invalidates_final_report(self):
+        """Real engine, T = S1: a refusal (start record removed) is recorded, the start record is put
+        back byte for byte, the trial runs to T with a clean integrity check, yet the report is INVALID
+        in every case and names the refusal file (without it the verdict would be ECON_FAIL)."""
+        self.root.mkdir()
+        warm = cal.previous_sessions(T0, 60)
+        raw = FakeFeed().fetch(ALL, warm[0], warm[-1])
+        for d in warm:
+            feed.save_snapshot(self.root, feed.snapshot_for_session(raw, d))
+        init = engine.make_init("test", T0, SYMS)
+        init["T"] = S[1].isoformat()
+        engine.save_init(self.root, init)
+        start_record.write_start_record(self.root, self.universe, T0)
+        rec = self.root / "start_record.json"
+        saved = rec.read_bytes()
+        rec.unlink()
+        self.assertEqual(self.run_to(S[0])[0], 2)
+        rec.write_bytes(saved)
+        self.assertEqual(self.run_to(S[1])[0], 0)
+        refusal = sorted(files_in(self.root, "incidents"))
+        self.assertEqual(len(refusal), 1)
+        code, out = run_cli(["report", "--root", str(self.root)])
+        rep = json.loads(out)
+        self.assertEqual(rep["integrity_problems"], [])
+        self.assertEqual(rep["status"], "FINAL")
+        self.assertEqual({c: rep["cases"][c]["verdict"] for c in CASES}, {c: "INVALID" for c in CASES})
+        self.assertEqual(rep["overall"], "INVALID")
+        self.assertEqual(rep["incident_files"]["invalidating"], refusal)
+        self.assertEqual(rep["incident_files"]["kinds"], {"integrity_refusal": 1})
 
 
 if __name__ == "__main__":

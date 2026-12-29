@@ -9,7 +9,8 @@ warm-up session at init, has no published bars; or the feed raised during run or
 cannot be stored yet: retrieved on a later session's date, R33 "rerun after 18:00 ET", or a symbol
 returned zero rows although it has a bar in the stored overlap session, R34). Exits 2 and 4
 from run, and feed errors at init, write a new incidents/<utc>.json. `report` lists incidents/*.json
-(count, kinds, names) without changing validity (whether a past refusal invalidates: operator).
+(count, kinds, names); kinds integrity_refusal and run_failed (and any unrecognized kind) make every
+case INVALID for good, data_unavailable and feed_error do not (ruling R38, verdict.INCIDENT_INVALIDATES).
 
 init --root R --universe FILE
   t0 = the first session strictly after the init date (America/New_York). The 60 sessions before t0

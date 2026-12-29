@@ -11,6 +11,10 @@ coverage) > ECON_FAIL (item 1 or 2) > INCONCLUSIVE (coverage short) > PASS. A an
 reported, not failing. Before T is processed the status is RUNNING with current figures, never a
 verdict. Every incident counts as unresolved (no resolution record exists); data_gap notes are
 reported and never invalidate.
+CLI incident files (incidents/*.json, ruling R38): kinds integrity_refusal and run_failed make EVERY
+case INVALID for good, even after the cause is restored, and the report names those files;
+data_unavailable and feed_error (exit-4 retries) are listed only; any other kind (including "unknown"
+and "unreadable") invalidates (fail-closed). There is no operator disposition.
 
 Counting, from the session payloads of B's book:
   held(d)   = symbols in the book's positions at d's close; at T the close stage has already sold
@@ -40,6 +44,18 @@ ORDER = ("PASS", "INCONCLUSIVE", "ECON_FAIL", "RISK_FAIL", "INVALID")  # worst l
 ECON_MARGIN = Decimal(2000)
 MIN_EPISODES, MIN_SYMBOLS, MIN_MARKED = 100, 30, 200
 SHORT = dict(zip(("A", "B", "C"), ARMS))
+# Every kind __main__._incident writes, mapped explicitly (ruling R38); a kind not listed invalidates.
+INCIDENT_INVALIDATES: dict[str, bool] = {
+    "integrity_refusal": True,   # any integrity mismatch: chain, snapshot, replay, start record, code, ...
+    "run_failed": True,          # processing failed after integrity passed
+    "data_unavailable": False,   # exit 4: a due session has no published bars yet; retry
+    "feed_error": False,         # exit 4: the vendor feed raised (run or init); retry
+}
+
+
+def invalidating_files(files: list[dict]) -> list[str]:
+    """Names of incident files whose kind invalidates every case (unknown kinds fail closed)."""
+    return [f["file"] for f in files if INCIDENT_INVALIDATES.get(f["kind"], True)]
 
 
 # ---------------------------------------------------------------- integrity
@@ -145,7 +161,8 @@ def _coverage(init: dict, payloads: list[dict], key: str, T: str) -> tuple[int, 
     return episodes, len(symbols), marked
 
 
-def _case(case: str, init: dict, payloads: list[dict], problems: list[str], final: bool) -> dict:
+def _case(case: str, init: dict, payloads: list[dict], problems: list[str], final: bool,
+          invalidating: list[str]) -> dict:
     keys = {s: f"{arm}:{case}" for s, arm in SHORT.items()}
     T = init["T"]
     vals = {s: [p["books"][k]["valuation"] for p in payloads] for s, k in keys.items()}
@@ -160,6 +177,7 @@ def _case(case: str, init: dict, payloads: list[dict], problems: list[str], fina
         "stopped": {s: any(v["stopped"] for v in vals[s]) for s in keys},
         "episodes": episodes, "symbols": symbols, "marked_sessions": marked,
         "incidents": len(incidents), "incident_kinds": kinds,
+        "invalidating_incident_files": list(invalidating),
     }
     for s in keys:
         out[f"current_{s}"] = vals[s][-1]["B"] + WITHDRAWAL if vals[s] else None
@@ -177,7 +195,7 @@ def _case(case: str, init: dict, payloads: list[dict], problems: list[str], fina
     covered = episodes >= MIN_EPISODES and symbols >= MIN_SYMBOLS and marked >= MIN_MARKED
     out["checks"] = {"B_ge_A_plus_2000": econ_a, "B_gt_C": econ_c, "B_not_stopped": not out["stopped"]["B"],
                      "coverage": covered}
-    if problems or incidents or not out["reconciled"]:
+    if problems or incidents or invalidating or not out["reconciled"]:
         out["verdict"] = "INVALID"
     elif out["stopped"]["B"]:
         out["verdict"] = "RISK_FAIL"
@@ -208,20 +226,26 @@ def _incident_summary(files: list[dict]) -> dict:
     kinds: dict[str, int] = {}
     for f in files:
         kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1
+    bad = invalidating_files(files)
     note = None
-    if files:
-        note = (f"{len(files)} incident file(s) from earlier runs exist (integrity refusals or unavailable "
-                "data). They do not change the verdict here: whether a past integrity refusal invalidates "
-                "the trial is an operator decision.")
-    return {"count": len(files), "kinds": kinds, "files": [f["file"] for f in files], "note": note}
+    if bad:
+        note = (f"{len(bad)} incident file(s) record an integrity refusal, a run failure or an unrecognized "
+                f"event ({', '.join(bad)}): every case is INVALID for good, even if the cause was reverted "
+                "(ruling R38).")
+    elif files:
+        note = (f"{len(files)} incident file(s) record only unavailable data or feed errors (exit-4 retries); "
+                "they do not change the verdict.")
+    return {"count": len(files), "kinds": kinds, "files": [f["file"] for f in files], "invalidating": bad,
+            "note": note}
 
 
 def compute(init: dict, payloads: list[dict], problems: list[str],
             incidents_on_disk: list[dict] | None = None) -> dict:
     """Pure: init payload + session payloads (in order) + integrity problems (+ the incidents/*.json
-    listing, reported only) -> report dict."""
+    listing: integrity_refusal, run_failed and unknown kinds invalidate every case) -> report dict."""
     final = bool(payloads) and payloads[-1]["session"] == init["T"]
-    cases = {c: _case(c, init, payloads, problems, final) for c in CASES}
+    bad = invalidating_files(incidents_on_disk or [])
+    cases = {c: _case(c, init, payloads, problems, final, bad) for c in CASES}
     overall = max((cases[c]["verdict"] for c in CASES), key=ORDER.index) if final else "RUNNING"
     return {"status": "FINAL" if final else "RUNNING", "t0": init["t0"], "T": init["T"],
             "sessions_processed": len(payloads),
