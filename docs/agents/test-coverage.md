@@ -66,3 +66,4 @@ table in the same change that adds or retires a test module.
 | `trading/alpaca_client.py` (get_filled_orders) | `test_tax_estimator.py` | ✅ covered |
 | `data/news_service.py` (retry, circuit breaker, timeout) | `test_news_service.py` | ✅ covered |
 | `paper_trial/params.py`, `paper_trial/paths.py`, `paper_trial/store.py` (atomic session store, hash chain, lock) | `test_paper_trial_store.py` | ✅ covered |
+| `paper_trial/tax.py` (FIFO lots, wash sales, dividend rate, L and R) | `test_paper_trial_tax.py` | ✅ covered |
