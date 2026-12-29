@@ -1,0 +1,40 @@
+# Cosmic Ray 8.9.0 configuration used for the paper_trial mutation run (task 7, 2026-12-29).
+#
+# NEVER run Cosmic Ray in a checkout: it mutates source files in place. Copy backend/paper_trial/,
+# backend/run_tests.py, tests/__init__.py, tests/_isolation.py, tests/test_paper_trial_*.py and
+# tests/fixtures/paper_trial/ into a scratch directory <SCRATCH>/<module>/backend, add a read-only
+# junction <SCRATCH>/<module>/site-packages -> C:\Users\gl450\trading_app\site-packages (remove it
+# with `rmdir` on that exact path), and run from <SCRATCH>/<module>/backend with
+#   set PYTHONPATH=..\site-packages
+#   cosmic-ray init <this file> <module>.sqlite
+#   cosmic-ray baseline <this file>
+#   cosmic-ray exec <this file> <module>.sqlite
+#   cosmic-ray dump <module>.sqlite > <module>.jsonl
+# (cosmic-ray.exe from the test-tools venv C:\Users\gl450\.ta_test_tools\venv; never installed into
+# the runtime or site-packages).
+#
+# One session per module; only module-path, timeout and the test modules change:
+#   tax.py      timeout 60   tests.test_paper_trial_tax tests.test_paper_trial_book tests.test_paper_trial_engine
+#   book.py     timeout 60   tests.test_paper_trial_book tests.test_paper_trial_tax tests.test_paper_trial_engine
+#   exits.py    timeout 60   tests.test_paper_trial_exits tests.test_paper_trial_engine
+#   engine.py   timeout 90   tests.test_paper_trial_engine
+#   verdict.py  timeout 120  tests.test_paper_trial_cli
+# Operators: the full standard core set (no operators filter): the full set fit the time budget.
+# Phase 2 (task 7) re-applied each phase-1 survivor on a fresh scratch copy holding the extended tests
+# (`cosmic-ray apply paper_trial/<module>.py <operator> <occurrence>`, original bytes restored after
+# each mutant) and ran, failfast and in order until one failed: (1) the module's own tests; (2) all
+# paper_trial test modules except signals (only EntrySharesTests: the calendar and z-score tests import
+# live backend modules a scratch copy lacks) and store (only TestParams: its root checks reject paths
+# under TEMP), with the Hypothesis properties (test-tools venv site-packages on PYTHONPATH); (3) for
+# exits and verdict survivors only, the scripted full-year e2e. Mutants on annotation-only lines
+# (`X | None` under `from __future__ import annotations`) are equivalent; in tax.py, exits.py and
+# engine.py they were not rerun. Results, survivor dispositions and exact commands: the task-7 report.
+
+[cosmic-ray]
+module-path = "paper_trial/engine.py"
+timeout = 90
+excluded-modules = []
+test-command = "C:/Users/gl450/trading_app/runtime/python/python.exe -m unittest -f tests.test_paper_trial_engine"
+
+[cosmic-ray.distributor]
+name = "local"

@@ -90,6 +90,7 @@ class EntrySharesTests(unittest.TestCase):
         self.assertEqual(entry_shares(-1.5, D(100), D(100000), D(100000)), 75)
         self.assertEqual(entry_shares(-5.0, D(100), D(100000), D(100000)), 150)  # |z|/3 capped at 1
         self.assertEqual(entry_shares(-3.0, D(100), D(100000), D(1000)), 9)      # 0.95 x 1000 / 100
+        self.assertEqual(entry_shares(-3.0, D(100), D(100000), D(10000)), 95)    # 0.95 x 10000 / 100 exactly
 
     def test_entry_shares_nonpositive_cash(self):
         self.assertEqual(entry_shares(-3.0, D(100), D(100000), D(0)), 0)

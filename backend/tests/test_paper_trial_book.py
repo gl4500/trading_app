@@ -327,5 +327,140 @@ class TestPayTax(unittest.TestCase):
         self.assertEqual(b.tax_paid, D(0))
 
 
+def rt(text: str) -> str:
+    """The same text as a distinct runtime string object (session files are parsed, not literals)."""
+    return "".join(list(text))
+
+
+class TestMutationKills(unittest.TestCase):
+    """Cosmic Ray survivors of book.py (task 7), each killed by an explicit hand-computed example."""
+
+    def test_valuation_is_frozen(self):
+        import dataclasses
+        v = new_book().mark(day(1), {})
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            v.B = D(0)
+
+    def test_unknown_case_rejected(self):
+        with self.assertRaises(ValueError):
+            Book("A_mr_proxy", "bogus")
+
+    def test_price_and_share_validation(self):
+        """Prices: 0, -1, NaN, float rejected; 0.5 accepted. Shares: -1, 0, True, 1.0 rejected for a
+        buy and for a sell of a held symbol (no zero-share trade is recorded); 1 accepted."""
+        b = new_book()
+        for px in (D(0), D(-1), D("NaN"), 1.0):
+            with self.subTest(px=px), self.assertRaises(ValueError):
+                b.fill(day(1), "X", "buy", 1, px)
+        for n in (-1, 0, True, 1.0):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                b.fill(day(1), "X", "buy", n, D(10))
+        self.assertEqual(b.fill(day(1), "X", "buy", 1, D("0.5")), 1)
+        for n in (-1, 0, True, 1.0):
+            with self.subTest(sell=n), self.assertRaises(ValueError):
+                b.fill(day(2), "X", "sell", n, D(10))
+        self.assertEqual(len(b.trades), 1)
+
+    def test_side_must_be_exactly_buy_or_sell(self):
+        """"bogus" (sorts before "buy") and "zzz"/"hold" are rejected; runtime-built sides work."""
+        b = new_book()
+        self.assertEqual(b.fill(day(1), "X", rt("buy"), 2, D(10)), 2)
+        for side in ("bogus", "zzz", "hold"):  # X is held, so a mistaken sell would succeed
+            with self.subTest(side=side), self.assertRaises(ValueError):
+                b.fill(day(2), "X", side, 1, D(10))
+        self.assertEqual(b.positions["X"].shares, 2)
+        self.assertEqual(b.fill(day(2), "X", rt("sell"), 2, D(10)), 2)
+
+    def test_add_to_held_only_for_c_even_after_reload(self):
+        """A (and a reloaded A) cannot add to a held symbol; a reloaded C can."""
+        a = new_book("A_mr_proxy")
+        a.fill(day(1), "X", "buy", 10, D(10))
+        for book in (a, Book.from_dict(json.loads(json.dumps(a.to_dict())))):
+            with self.assertRaises(ValueError):
+                book.fill(day(2), "X", "buy", 1, D(10))
+        c = new_book("C_spy")
+        c.fill(day(1), "SPY", "buy", 10, D(100))
+        c = Book.from_dict(json.loads(json.dumps(c.to_dict())))
+        self.assertEqual(c.fill(day(2), "SPY", "buy", 30, D(120)), 30)
+
+    def test_c_add_averages_ref(self):
+        """C: 10 @ 100 then 30 @ 121 -> 40 sh, ref (1,000 + 3,630) / 40 = 115.75, hw max(100, 115.75)
+        = 115.75; then 40 @ 115 with hw set to 130: ref (4,630 + 4,600) / 80 = 115.375, hw stays 130."""
+        c = new_book("C_spy")
+        c.fill(day(1), "SPY", "buy", 10, D(100))
+        c.fill(day(2), "SPY", "buy", 30, D(121))
+        p = c.positions["SPY"]
+        self.assertEqual((p.shares, p.ref, p.hw), (40, D("115.75"), D("115.75")))
+        p.hw = D(130)
+        c.fill(day(3), "SPY", "buy", 40, D(115))
+        self.assertEqual((p.shares, p.ref, p.hw), (80, D("115.375"), D(130)))
+
+    def test_small_budget_and_no_budget(self):
+        """Entry cash 0.5 buys 4 sh at 0.1 x 1.001 (0.1001 each); entry cash 0 buys nothing."""
+        b = new_book()
+        b.cash = D("0.5")
+        self.assertEqual(b.fill(day(1), "X", "buy", 10, D("0.1")), 4)
+        b.cash = D(0)
+        self.assertEqual(b.fill(day(1), "Y", "buy", 10, D("0.1")), 0)
+        self.assertNotIn("Y", b.positions)
+
+    def test_partial_sell_keeps_the_rest(self):
+        b = new_book()
+        b.fill(day(1), "X", "buy", 10, D(10))
+        self.assertEqual(b.fill(day(2), "X", "sell", 4, D(10)), 4)
+        self.assertEqual(b.positions["X"].shares, 6)
+
+    def test_split_touches_only_that_symbol(self):
+        """Split XYZ 2:1 with "AAA" and "ZZZ" history and dividends: their trades and dividend shares
+        are unchanged; XYZ's dividend entitlement doubles (10 -> 20); a runtime-built symbol matches
+        (multi-character, because CPython shares one-character strings)."""
+        b = new_book()
+        for s in ("AAA", "XYZ", "ZZZ"):
+            b.fill(day(1), s, "buy", 10, D(10))
+            b.dividend_ex(day(2), s, D("0.1"), day(40))
+        sym = rt("XYZ")
+        self.assertIsNot(sym, "XYZ")
+        b.split(day(3), sym, D(2), D(5))
+        self.assertEqual({t.symbol: t.shares for t in b.trades}, {"AAA": 10, "XYZ": D(20), "ZZZ": 10})
+        self.assertEqual({d.symbol: d.shares for d in b.divs}, {"AAA": 10, "XYZ": D(20), "ZZZ": 10})
+        self.assertEqual(b.positions["XYZ"].shares, 20)
+
+    def test_reverse_split_to_zero_or_one_whole_share(self):
+        """3 sh at 1:4 -> 0.75: all sold as cash in lieu, position removed; 5 sh -> 1 whole + 0.25."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 3, D(10))
+        b.fill(day(1), "Y", "buy", 5, D(10))
+        b.split(day(2), "X", D("0.25"), D(40))
+        b.split(day(2), "Y", D("0.25"), D(40))
+        self.assertNotIn("X", b.positions)
+        self.assertEqual(b.positions["Y"].shares, 1)
+        self.assertEqual([(t.symbol, t.shares) for t in b.trades if t.side == "sell"],
+                         [("X", D("0.75")), ("Y", D("0.25"))])
+
+    def test_dividend_input_bounds(self):
+        """per_share 0 and 0.5 accepted; -0.1, NaN, float rejected; due must be after the ex-date
+        (an equal but distinct date object is still the same day)."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 10, D(10))
+        b.dividend_ex(day(2), "X", D(0), day(30))
+        b.dividend_ex(day(3), "X", D("0.5"), day(30))
+        self.assertEqual([a for _, _, a in b.receivables], [D(0), D(5)])
+        for bad in (D("-0.1"), D("NaN"), 0.5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                b.dividend_ex(day(4), "X", bad, day(30))
+        for due in (day(3), date(day(4).year, day(4).month, day(4).day)):
+            with self.subTest(due=due), self.assertRaises(ValueError):
+                b.dividend_ex(day(4), "X", D("0.1"), due)
+
+    def test_overdue_receivable_collected_once(self):
+        """A receivable due day 30 collected on day 35 (catch-up) is paid once."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 10, D(10))
+        b.dividend_ex(day(2), "X", D(1), day(30))
+        self.assertEqual(b.dividend_cash(day(35)), D(10))
+        self.assertEqual(b.dividend_cash(day(36)), D(0))
+        self.assertEqual(b.receivables, [])
+
+
 if __name__ == "__main__":
     unittest.main()

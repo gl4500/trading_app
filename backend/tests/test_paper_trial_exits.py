@@ -100,6 +100,40 @@ class TestMrSignalExit(unittest.TestCase):
         self.assertFalse(mr_signal_exit(0.51, 0.02))
         self.assertFalse(mr_signal_exit(0.4, 0.01))
 
+    def test_z_above_sell_threshold_exits_without_profit(self):
+        """z 2.0 > 1.5 is a SELL even with pnl 0 (outside the profit-take band)."""
+        self.assertTrue(mr_signal_exit(2.0, 0.0))
+        self.assertTrue(mr_signal_exit(1.6, -0.05))
+
+
+class TestMutationKills(unittest.TestCase):
+    """Cosmic Ray survivors of exits.py (task 7), each killed by an explicit example."""
+
+    def test_arm_a_trailing_level_is_exact_division(self):
+        """ref 100, 10 sh, peak 105: 100 + 0.9 x 105 / 10 = 109.45 (not floor-divided to 109)."""
+        self.assertEqual(arm_a_level(pos(peak=105)), D("109.45"))
+
+    def test_close_below_ref_leaves_peak_at_zero(self):
+        """ref 100, 10 sh, a later close 95: hw stays 100, peak stays 0 ((95 - 100) x 10 < 0)."""
+        p = pos()
+        close_update(p, day(1), D(95))
+        self.assertEqual((p.hw, p.peak_pnl), (D(100), D(0)))
+
+    def test_entry_session_skip_uses_date_equality(self):
+        """An equal but distinct date object for the entry session is still skipped, and a close
+        dated before the entry session never updates hw or peak."""
+        p = pos()
+        close_update(p, date(D0.year, D0.month, D0.day), D(130))
+        close_update(p, day(-1), D(130))
+        self.assertEqual((p.hw, p.peak_pnl), (D(100), D(0)))
+
+    def test_bar_is_immutable(self):
+        """Bars are frozen: a stop decision cannot alter the stored session bar."""
+        import dataclasses
+        b = bar(95, 96, 91, 94)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            b.low = D(1)
+
 
 # 12 scripted paths: entry at the open of D0 at ENTRY_PX; bars are sessions day(1..n)
 # as (open, high, low, close); splits map session index -> ratio. Expected (hand-computed):

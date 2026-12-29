@@ -245,6 +245,13 @@ class PostSplitFetchTests(unittest.TestCase):
         self.assertTrue(feed.split_crosscheck(series["2024-06-07"], date(2026, 12, 28), sday, D(2), op))
         self.assertFalse(feed.split_crosscheck(series["2024-06-07"] * 10, date(2026, 12, 28), sday, D(10), op))
 
+    def test_split_crosscheck_tolerance_is_25_percent(self):
+        """Prior 100 (pre-split units), 2:1 -> 50 expected: open 40 gives 50 / 40 - 1 = 0.25 exactly
+        (accepted); open 38.5 gives 0.2987 (refused)."""
+        pre, sday = date(2027, 1, 4), date(2027, 1, 5)
+        self.assertTrue(feed.split_crosscheck(D(100), pre, sday, D(2), D(40)))
+        self.assertFalse(feed.split_crosscheck(D(100), pre, sday, D(2), D("38.5")))
+
     def test_nan_split_is_no_split(self):
         rows = [{"date": "2024-01-03", "Open": "1.0", "High": "1.0", "Low": "1.0", "Close": "1.0",
                  "Dividends": "nan", "Stock Splits": "nan"}]

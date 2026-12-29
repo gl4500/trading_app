@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from paper_trial.params import CASES
-from paper_trial.tax import Div, Trade, compute_tax
+from paper_trial.tax import Div, Lot, Trade, compute_tax
 
 D = Decimal
 CASE = CASES["base_base"]
@@ -285,6 +285,159 @@ class TestDividends(unittest.TestCase):
             as_of=day(100),
         )
         self.assertEqual(r.div_tax, D("28.50"))
+
+
+def lot(sym, n, basis, acq_day):
+    return Lot(sym, D(n), D(basis), day(acq_day))
+
+
+def rt(text: str) -> str:
+    """The same text as a distinct runtime string object (session files are parsed, not literals)."""
+    return "".join(list(text))
+
+
+class TestMutationKills(unittest.TestCase):
+    """Cosmic Ray survivors of tax.py (task 7), each killed by an explicit hand-computed example."""
+
+    def test_records_are_frozen(self):
+        import dataclasses
+        res = run([buy(0, "X", 10, "100")])
+        for obj, field in ((buy(0, "X", 1, "1"), "shares"), (Div(day(0), "X", D(1), 1), "amount"),
+                           (res.lots[0], "shares"), (res, "L")):
+            with self.assertRaises(dataclasses.FrozenInstanceError):
+                setattr(obj, field, D(0))
+
+    def test_negative_shares_and_bad_side_or_kind_rejected(self):
+        for t in (buy(0, "X", -5, "100"), Trade(day(0), "X", "short", 1, D(1), "real"),
+                  Trade(day(0), "X", "buy", 1, D(1), "bogus")):
+            with self.assertRaises(ValueError):
+                run([t])
+
+    def test_dividend_amount_bounds(self):
+        """Amount 0 and 0.5 are valid; -0.5, NaN and a float are not."""
+        held = [buy(0, "X", 10, "100")]
+        self.assertEqual(run(held, [Div(day(5), "X", D(0), 10)], as_of=day(6)).div_tax, D(0))
+        self.assertEqual(run(held, [Div(day(5), "X", D("0.5"), 10)], as_of=day(6)).div_tax, D("0.185"))
+        for amount in (D("-0.5"), D("NaN"), 1.0):
+            with self.assertRaises(ValueError):
+                run(held, [Div(day(5), "X", amount, 10)], as_of=day(6))
+
+    def test_replacement_bought_exactly_30_days_before(self):
+        """Lot day 10 is 30 days before the day-40 loss sale of lot day 0 (loss 10/sh): a wash; the
+        loss moves into lot day 10's basis (100 -> 110) and realized is 0."""
+        r = run([buy(0, "X", 10, "100"), buy(10, "X", 10, "100"), sell(40, "X", 10, "90")])
+        self.assertEqual(r.realized_net, D(0))
+        self.assertEqual(r.lots, (lot("X", 10, "110", 10),))
+
+    def test_holding_31_days_before_is_not_a_replacement(self):
+        """Lot day 9 is 31 days before the sale: allowed loss -100, basis unchanged."""
+        r = run([buy(0, "X", 10, "100"), buy(9, "X", 10, "100"), sell(40, "X", 10, "90")])
+        self.assertEqual(r.realized_net, D(-100))
+        self.assertEqual(r.lots, (lot("X", 10, "100", 9),))
+
+    def test_partial_before_replacement_keeps_the_rest(self):
+        """Lot day 5 (20 sh) replaces 10 loss shares: 10 sh at 110, 10 sh at 100 stay held."""
+        r = run([buy(0, "X", 10, "100"), buy(5, "X", 20, "100"), sell(10, "X", 10, "90")])
+        self.assertEqual(r.realized_net, D(0))
+        self.assertEqual(r.lots, (lot("X", 10, "100", 5), lot("X", 10, "110", 5)))
+
+    def test_washed_before_lot_is_not_reused(self):
+        """Two 5-share loss sales of lot day 0 (loss 10/sh): the first washes 5 sh of lot day 1, the
+        second the other 5 (never the same 5 twice): lot day 1 = 10 sh at 110."""
+        r = run([buy(0, "X", 10, "100"), buy(1, "X", 10, "100"), sell(10, "X", 5, "90"), sell(11, "X", 5, "90")])
+        self.assertEqual(r.realized_net, D(0))
+        self.assertEqual(r.lots, (lot("X", 10, "110", 1),))
+
+    def test_after_replacement_lot_is_not_reused(self):
+        """Sale 1 (day 10, 10 of 20 sh, loss 10/sh) washes into the day-12 buy (95 -> 105). Sale 2
+        (day 20, the other 10 sh, loss 10/sh) finds no unwashed replacement: allowed -100."""
+        r = run([buy(0, "X", 20, "100"), sell(10, "X", 10, "90"), buy(12, "X", 10, "95"), sell(20, "X", 10, "90")])
+        self.assertEqual(r.realized_net, D(-100))
+        self.assertEqual(r.lots, (lot("X", 10, "105", 12),))
+
+    def test_buy_right_after_the_sale_is_a_replacement(self):
+        """Sale at list index 2; the X buy at index 3 (5 days later) replaces it: realized 0."""
+        r = run([buy(0, "X", 10, "100"), buy(1, "Y", 1, "50"), sell(40, "X", 10, "90"), buy(45, "X", 10, "95")])
+        self.assertEqual(r.realized_net, D(0))
+        self.assertIn(lot("X", 10, "105", 45), r.lots)
+
+    def test_replacement_scan_skips_other_tickers_and_compares_by_value(self):
+        """A buy of "A" (sorts before "X") is never X's replacement; an X buy after an intervening
+        other-ticker trade still is; symbols built at runtime match by equality."""
+        r = run([buy(0, "X", 10, "100"), sell(10, "X", 10, "90"), buy(12, "A", 10, "50")],
+                marks={"A": D(50)})
+        self.assertEqual(r.realized_net, D(-100))
+        self.assertEqual(r.lots, (lot("A", 10, "50", 12),))
+        r = run([buy(0, "X", 10, "100"), sell(10, "X", 10, "90"), buy(11, "Y", 1, "50"), buy(12, "X", 10, "95")])
+        self.assertEqual(r.realized_net, D(0))
+        s1, s2 = rt("XY"), rt("XY")
+        r = run([Trade(day(0), s1, "buy", 10, D(100)), Trade(day(10), s1, "sell", 10, D(90)),
+                 Trade(day(12), s2, "buy", 10, D(95))], marks={"XY": D(95)})
+        self.assertEqual(r.realized_net, D(0))
+
+    def test_fully_claimed_buy_adds_no_empty_lot(self):
+        """Both loss sales (10/sh, then 15/sh) look at the day-15 buy; the first claims all 10 sh,
+        the second gets nothing (allowed -150): exactly one lot, 10 sh at 105."""
+        r = run([buy(0, "X", 20, "100"), sell(10, "X", 10, "90"), sell(11, "X", 10, "85"), buy(15, "X", 10, "95")])
+        self.assertEqual(r.realized_net, D(-150))
+        self.assertEqual(r.lots, (lot("X", 10, "105", 15),))
+
+    def test_single_share_replacement(self):
+        """A 1-share buy after a 10-share loss (10/sh) replaces 1 share: realized -90, basis 105."""
+        r = run([buy(0, "X", 10, "100"), sell(10, "X", 10, "90"), buy(12, "X", 1, "95")])
+        self.assertEqual(r.realized_net, D(-90))
+        self.assertEqual(r.lots, (lot("X", 1, "105", 12),))
+
+    def test_zero_and_small_gains_and_losses(self):
+        """Zero gain is not a loss (the later day-7 buy stays free to replace the day-10 loss);
+        a 0.5/sh gain is recognised; a 0.5/sh loss is washed; a runtime-built kind "real" is real."""
+        r = run([buy(0, "X", 20, "100"), sell(5, "X", 10, "100"), buy(7, "X", 10, "100"), sell(10, "X", 10, "90")])
+        self.assertEqual(r.realized_net, D(0))
+        r = run([buy(0, "X", 10, "100"), sell(5, "X", 10, "100.5"), buy(7, "X", 10, "100")])
+        self.assertEqual(r.realized_net, D(5))
+        r = run([buy(0, "X", 10, "100"), sell(5, "X", 10, "99.5"), buy(7, "X", 10, "100")])
+        self.assertEqual(r.realized_net, D(0))
+        r = run([buy(0, "X", 10, "100"), Trade(day(5), "X", "sell", 10, D(90), rt("real")), buy(7, "X", 10, "100")])
+        self.assertEqual(r.realized_net, D(0))
+        r = run([buy(0, "X", 10, "100"), sell(5, "X", 10, "90"), Trade(day(7), "X", rt("buy"), 10, D(100), "real")])
+        self.assertEqual(r.realized_net, D(0))  # a runtime-built "buy" side is still a replacement
+
+    def test_dividend_pieces_use_only_the_dividend_ticker(self):
+        """XYZ bought day 69 (ex day 70), as of day 100: 31 days, non-qualified (0.37 x 10 = 3.70),
+        even with older "AAA" and "ZZZ" lots that would qualify; a runtime-built symbol still matches
+        (multi-character, because CPython shares one-character strings)."""
+        trades = [buy(0, "AAA", 10, "10"), buy(0, "ZZZ", 10, "10"), buy(69, "XYZ", 10, "100")]
+        marks = {"AAA": D(10), "ZZZ": D(10), "XYZ": D(100)}
+        r = run(trades, [Div(day(70), "XYZ", D(10), 10)], marks=marks, as_of=day(100))
+        self.assertEqual(r.div_tax, D("3.70"))
+        sym = rt("XYZ")
+        self.assertIsNot(sym, "XYZ")
+        r = run(trades, [Div(day(70), sym, D(10), 10)], marks=marks, as_of=day(100))
+        self.assertEqual(r.div_tax, D("3.70"))
+
+    def test_partial_sale_after_ex_keeps_remaining_claim(self):
+        """10 sh from day 0, ex day 70, 9 sold day 80, as of day 200: both pieces held >= 61 days in
+        the window, so all 10 paid-on shares qualify: 10 x 0.20 = 2.00."""
+        r = run([buy(0, "X", 10, "100"), sell(80, "X", 9, "100")], [Div(day(70), "X", D(10), 10)],
+                as_of=day(200))
+        self.assertEqual(r.div_tax, D("2.00"))
+
+    def test_sale_after_an_emptied_lot(self):
+        """Lots of 10 (day 0) and 10 (day 1), ex day 70 on 20 sh, sell 10 day 80 (empties lot 1),
+        sell 5 day 81: every piece qualifies: 20 x 0.20 = 4.00."""
+        r = run([buy(0, "X", 10, "100"), buy(1, "X", 10, "100"), sell(80, "X", 10, "100"), sell(81, "X", 5, "100")],
+                [Div(day(70), "X", D(20), 20)], as_of=day(200))
+        self.assertEqual(r.div_tax, D("4.00"))
+
+    def test_62_days_in_window_qualify(self):
+        """Bought day 0, ex day 61 (window day 1..121), sold day 62: 62 days -> qualified, 2.00."""
+        r = run([buy(0, "X", 10, "100"), sell(62, "X", 10, "100")], [Div(day(61), "X", D(10), 10)],
+                as_of=day(200))
+        self.assertEqual(r.div_tax, D("2.00"))
+
+    def test_dividend_after_as_of_is_ignored(self):
+        r = run([buy(0, "X", 10, "100")], [Div(day(100), "X", D(10), 10)], as_of=day(50))
+        self.assertEqual(r.div_tax, D(0))
 
 
 if __name__ == "__main__":

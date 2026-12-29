@@ -25,7 +25,7 @@ from unittest import mock
 from paper_trial import calendar as cal
 from paper_trial import engine, feed
 from paper_trial import store as store_mod
-from paper_trial.book import Book
+from paper_trial.book import Book, Position
 from paper_trial.params import CASES
 
 D = Decimal
@@ -525,6 +525,8 @@ class OpenStageTests(unittest.TestCase):
         p = engine.process_session(state_at(self.P), d, snaps_of(w, d))
         self.assertLess(old, cal.previous_sessions(d, 24)[0])
         self.assertIn(old.isoformat(), p["snapshots"])
+        window = cal.previous_sessions(d, 24) + [d]
+        self.assertEqual(sorted(p["snapshots"]), sorted([old.isoformat()] + [x.isoformat() for x in window]))
         self.assertEqual(incidents(p, "split_check_failed"), [])
 
     def test_rejects_skipped_session(self):
@@ -624,6 +626,423 @@ class TerminalTests(unittest.TestCase):
                          (D("284.604"), D("90484.596"), D(0), D("90484.596"), D("100484.596")))
         self.assertTrue(f["reconciled"])
         self.assertEqual(p["books"][key]["state"]["positions"], [])
+
+
+class MutationKillTests(unittest.TestCase):
+    """Targeted semantic mutants that survived the earlier tests (task 7): session shifts."""
+
+    def test_entries_still_queued_at_t_minus_2(self):
+        """T = S2, so S0 = T-2: the AAA signal (z -4.156) still queues the 150-share entry in every
+        A/B book (only T-1's close queues none)."""
+        root = setup_root(WEEK, T=S[2])
+        try:
+            engine.run_until(root, FakeFeed(WEEK), S[0])
+            p0 = store_mod.SessionStore(root).load(S[0])
+            for key in AB_KEYS:
+                self.assertEqual([(o["kind"], o["symbol"], o["shares"]) for o in p0["books"][key]["orders"]],
+                                 [("entry", "AAA", 150)], key)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_no_stop_in_the_entry_session(self):
+        """AAA is bought at S1's open 91; S1's low 80 is below the hard level 91 x 0.92 = 83.72, but a
+        position is never stopped in its entry session: every A/B book still holds 150 at S1's close."""
+        w = copy.deepcopy(WEEK)
+        w["AAA"][S[1]] = bar("91", "91", "80", "90.5")
+        root = setup_root(w)
+        try:
+            engine.run_until(root, FakeFeed(w), S[1])
+            p1 = store_mod.SessionStore(root).load(S[1])
+            for key in AB_KEYS:
+                self.assertEqual(shares(p1, key, "AAA"), 150, key)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_dividend_cash_due_30_sessions_after_ex(self):
+        """SPY ex-dividend 0.5 (below one dollar) at S1: every C book records it, due exactly 30 sessions later."""
+        w = copy.deepcopy(WEEK)
+        w["SPY"][S[1]] = bar("401", div="0.5")
+        root = setup_root(w)
+        try:
+            engine.run_until(root, FakeFeed(w), S[1])
+            p1 = store_mod.SessionStore(root).load(S[1])
+            due = fwd(S[1], 30).isoformat()
+            for key in C_KEYS:
+                ev = [e for e in p1["books"][key]["events"] if e["kind"] == "dividend_ex"]
+                self.assertEqual([e["due"] for e in ev], [due], key)
+                self.assertEqual([r["due"] for r in p1["books"][key]["state"]["receivables"]], [due], key)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def held(key: str, buys, hw=None, peak=None, cash=None) -> dict:
+    """A book state dict holding `buys` (session, sym, n, price), optionally with hw / peak_pnl set.
+    With `cash`, the running maxima restart at that cash (so a small book is not drawdown-stopped)."""
+    b = new_book(key, buys, cash)
+    if cash is not None:
+        b.max_b, b.max_nav = D(cash), D(cash) / b.units
+    for p in b.positions.values():
+        if hw is not None:
+            p.hw = D(hw)
+        if peak is not None:
+            p.peak_pnl = D(peak)
+    return b.to_dict()
+
+
+class EngineMutationKills(unittest.TestCase):
+    """Cosmic Ray survivors of engine.py (task 7): each test pins one decision the earlier tests left
+    open. P = 2027-02-01 (Mon), d = P + 1 session; baseline world from 30 sessions before P."""
+    P = date(2027, 2, 1)
+
+    def setUp(self):
+        self.d = fwd(self.P, 1)
+        self.e = back(self.P, 5)
+
+    def world(self, over=None, start=None):
+        return world(start or back(self.P, 30), self.P + timedelta(days=20), over)
+
+    def run_d(self, st, over=None, start=None):
+        w = self.world(over, start)
+        return engine.process_session(st, self.d, snaps_of(w, self.d))
+
+    @staticmethod
+    def causes(p):
+        return [(n["symbol"], n["cause"]) for n in p["notes"]]
+
+    def test_arm_levels_and_stop_labels(self):
+        """5 sh, ref 100, hw 110, peak 50 (< 100): A = hard 92 ("stop_hard"); B = P13 trail 110 x 0.88
+        = 96.8 ("stop_trail"); C has no stop. 10 sh, peak 200: A trails at 100 + 0.9 x 200 / 10 = 118."""
+        pos = Position("AAA", 5, D(100), D(110), D(50), self.e)
+        self.assertEqual(engine._level("A_mr_proxy", pos), (D(92), "stop_hard"))
+        self.assertEqual(engine._level("B_mr_proxy_p13", pos), (D("96.8"), "stop_trail"))
+        self.assertIsNone(engine._level("C_spy", pos))
+        self.assertEqual(engine._level("A_mr_proxy", Position("AAA", 10, D(100), D(120), D(200), self.e)),
+                         (D(118), "stop_trail"))
+
+    def test_arm_a_does_not_use_the_p13_trail(self):
+        """A and B hold 5 AAA (ref 100, hw 110, peak 50). d: O99 L95 C97. B's P13 level 96.8 is
+        touched intraday (sold at 96.8); A's level is the hard 92: still holds 5."""
+        st = state_at(self.P)
+        for key in ("A_mr_proxy:base_base", "B_mr_proxy_p13:base_base"):
+            st["books"][key]["state"] = held(key, [(self.e, "AAA", 5, "100")], hw="110", peak="50")
+        p = self.run_d(st, {("AAA", self.d): bar("99", "99", "95", "97")})
+        self.assertEqual(shares(p, "A_mr_proxy:base_base", "AAA"), 5)
+        self.assertEqual([(t["side"], D(t["price"])) for t in trades(p, "B_mr_proxy_p13:base_base", self.d)],
+                         [("sell", D("96.8") * D("0.999"))])
+
+    def test_open_equal_to_level_is_a_gap_stop(self):
+        """B holds 10 AAA, ref = hw = 100: level 92. d opens exactly at 92 -> sold in the OPEN stage."""
+        key = "B_mr_proxy_p13:base_base"
+        st = state_at(self.P)
+        st["books"][key]["state"] = held(key, [(self.e, "AAA", 10, "100")])
+        p = self.run_d(st, {("AAA", self.d): bar("92", "92", "90", "91")})
+        ev = [(x["stage"], x["kind"], x["price"], x["reason"]) for x in p["books"][key]["events"]]
+        self.assertEqual(ev, [("open", "sell", D(92), "stop_hard")])
+
+    def test_entry_z_at_threshold_and_share_count_boundaries(self):
+        """z exactly -1.5 (= MR_BUY_Z) still signals (scale 0.5). A:stress_base cash 1400: target
+        1400 x 0.15 x 0.5 = 105 -> AAA (close 100) 1 share, BBB (50) 2, CCC (200) 0 -> not queued."""
+        key = "A_mr_proxy:stress_base"
+        st = state_at(self.P)
+        st["books"][key]["state"] = held(key, [], cash="1400")
+        st["books"]["A_mr_proxy:base_adverse"]["state"] = held("A_mr_proxy:base_adverse", [(self.e, "AAA", 10, "100")])
+        over = {("AAA", self.d): bar("100"), ("BBB", self.d): bar("50"), ("CCC", self.d): bar("200")}
+        with mock.patch("paper_trial.signals.zscore", return_value=(-1.5, 0.0)):
+            p = self.run_d(st, over)
+        self.assertEqual([(o["symbol"], o["shares"]) for o in p["books"][key]["orders"]], [("AAA", 1), ("BBB", 2)])
+        self.assertEqual([o["symbol"] for o in p["books"]["A_mr_proxy:base_base"]["orders"]], ["AAA", "BBB", "CCC"])
+        # held AAA is skipped, the later symbols are still considered
+        self.assertEqual([o["symbol"] for o in p["books"]["A_mr_proxy:base_adverse"]["orders"]], ["BBB", "CCC"])
+
+    def test_arm_a_profit_take_needs_more_than_one_percent(self):
+        """z 0.0 is in the profit-take band; A holds 10 AAA at ref 100. Close 100.5 (+0.5%) or 98: no
+        exit; close 102 (+2%): exit order for 10. B never takes profit."""
+        for close, want in (("100.5", []), ("98", []), ("102", [("exit", "AAA", 10)])):
+            with self.subTest(close=close):
+                st = state_at(self.P)
+                for key in ("A_mr_proxy:base_base", "B_mr_proxy_p13:base_base"):
+                    st["books"][key]["state"] = held(key, [(self.e, "AAA", 10, "100")])
+                with mock.patch("paper_trial.signals.zscore", return_value=(0.0, 0.0)):
+                    p = self.run_d(st, {("AAA", self.d): bar(close)})
+                got = [(o["kind"], o["symbol"], o["shares"]) for o in p["books"]["A_mr_proxy:base_base"]["orders"]]
+                self.assertEqual(got, want)
+                self.assertEqual(p["books"]["B_mr_proxy_p13:base_base"]["orders"], [])
+
+    def test_c_rederives_only_when_one_share_is_affordable(self):
+        """SPY close 400. Flat C books: cash 400.4 = 400 x 1.001 (base) -> SPY entry queued; 400.39
+        (base cost) or 400.99 < 401 (stress cost) -> nothing. C:stress_adverse holds 100 SPY and
+        collects a 0.50 receivable at d -> reinvest order although not flat."""
+        st = state_at(self.P)
+        for key, cash in (("C_spy:base_base", "400.4"), ("C_spy:base_adverse", "400.39"),
+                          ("C_spy:stress_base", "400.99")):
+            st["books"][key]["state"] = held(key, [], cash=cash)
+        key = "C_spy:stress_adverse"
+        b = new_book(key, [(back(self.P, 40), "SPY", 100, "400")])
+        b.dividend_ex(back(self.P, 10), "SPY", D("0.005"), self.d)
+        st["books"][key]["state"] = b.to_dict()
+        p = self.run_d(st)
+        self.assertEqual(p["books"]["C_spy:base_base"]["orders"], [entry("SPY", None, None)])
+        self.assertEqual(p["books"]["C_spy:base_adverse"]["orders"], [])
+        self.assertEqual(p["books"]["C_spy:stress_base"]["orders"], [])
+        self.assertEqual([e["amount"] for e in p["books"][key]["events"] if e["kind"] == "dividend_cash"], [D("0.5")])
+        self.assertEqual(p["books"][key]["orders"], [entry("SPY", None, None)])
+
+    def test_c_entry_shares_include_the_cost(self):
+        """C:base_base, cash 800.5, queued "SPY with all entry cash"; open 400: floor(800.5 / 400.4) = 1
+        requested and bought (without the cost it would be 2)."""
+        key = "C_spy:base_base"
+        st = state_at(self.P)
+        st["books"][key]["state"] = held(key, [], cash="800.5")
+        st["books"][key]["orders"] = [entry("SPY", None, None)]
+        p = self.run_d(st)
+        ev = [(x["kind"], x["shares"], x["requested"], x["price"]) for x in p["books"][key]["events"]]
+        self.assertEqual(ev, [("buy", 1, 1, D(400))])
+
+    def test_window_and_consumed_snapshots(self):
+        """The z window is the 25 sessions ending d: the payload hashes exactly those snapshots. CCC
+        missing at the window's first session -> history_gap; missing one session earlier -> no note."""
+        p = self.run_d(state_at(self.P))
+        window = cal.previous_sessions(self.d, 24) + [self.d]
+        self.assertEqual(p["format"], 1)
+        self.assertEqual(sorted(p["snapshots"]), [x.isoformat() for x in window])
+        self.assertEqual(self.causes(self.run_d(state_at(self.P), {("CCC", window[0]): None})), [("CCC", "history_gap")])
+        self.assertEqual(self.causes(self.run_d(state_at(self.P), {("CCC", back(self.d, 25)): None})), [])
+
+    def test_stale_mark_uses_the_last_stored_close_outside_the_window(self):
+        """A holds 10 AAA. AAA's last bar is 31 sessions before d (close 97); none since. d: AAA frozen
+        at 97 with ratio 1, holdings 970, and that old snapshot is among the hashed ones."""
+        key = "A_mr_proxy:base_base"
+        start = back(self.P, 35)
+        last = back(self.d, 31)
+        over = {("AAA", last): bar("97")}
+        for x in cal.sessions_between(fwd(last, 1), self.d):
+            over[("AAA", x)] = None
+        st = state_at(self.P)
+        st["books"][key]["state"] = held(key, [(back(self.P, 40), "AAA", 10, "100")])
+        p = self.run_d(st, over, start)
+        f = p["books"][key]["frozen"]["AAA"]
+        self.assertEqual((D(f["last_close"]), D(f["ratio"])), (D(97), D(1)))
+        self.assertEqual(p["books"][key]["valuation"]["holdings"], D(970))
+        self.assertIn(last.isoformat(), p["snapshots"])
+        self.assertNotIn(back(self.d, 32).isoformat(), p["snapshots"])
+
+    def test_split_crosscheck_uses_the_previous_stored_close(self):
+        """AAA closes 300 everywhere except P (100); d records 2:1 and opens 50 = 100 / 2: verified,
+        no note (other sessions, including the later stored d+1 at 999, would fail the check), and only
+        P beyond the window is hashed (P is inside it). A 1:2 reverse split opening 100 (expect 200)
+        fails the check."""
+        base = {("AAA", x): bar("300") for x in cal.sessions_between(back(self.P, 30), fwd(self.P, 2))}
+        base[("AAA", self.P)] = bar("100")
+        base[("AAA", fwd(self.P, 2))] = bar("999")
+        window = cal.previous_sessions(self.d, 24) + [self.d]
+        for split, opn, want in (("2", "50", []), ("0.5", "100", [("AAA", "split_check_failed")])):
+            with self.subTest(split=split):
+                w = self.world({**base, ("AAA", self.d): bar(opn, split=split)})
+                p = engine.process_session(state_at(self.P), self.d, snaps_of(w, fwd(self.P, 2)))
+                self.assertEqual(self.causes(p), want)
+                self.assertEqual(sorted(p["snapshots"]), [x.isoformat() for x in window])
+
+    def test_reverse_split_applied_to_holdings(self):
+        """B holds 10 AAA @ 100; d records 1:2 and opens 200 (P close 100 x 2): 5 shares, ref 200."""
+        key = "B_mr_proxy_p13:base_base"
+        st = state_at(self.P)
+        st["books"][key]["state"] = held(key, [(self.e, "AAA", 10, "100")])
+        p = self.run_d(st, {("AAA", self.P): bar("100"), ("AAA", self.d): bar("200", split="0.5")})
+        pos = p["books"][key]["state"]["positions"]
+        self.assertEqual([(x["shares"], D(x["ref"])) for x in pos], [(5, D(200))])
+        self.assertEqual([e["ratio"] for e in p["books"][key]["events"] if e["kind"] == "split"], [D("0.5")])
+        self.assertEqual(trades(p, key, self.d), [])
+
+    def test_frozen_symbols_each_freeze_and_recover_without_a_split(self):
+        """A holds 10 AAA and 10 BBB. d: both bars missing -> both frozen (ratio 1). d2: AAA still
+        missing, BBB back -> only AAA frozen; BBB keeps 10 shares (no split applied)."""
+        key = "A_mr_proxy:base_base"
+        d2 = fwd(self.P, 2)
+        st = state_at(self.P)
+        st["books"][key]["state"] = held(key, [(self.e, "AAA", 10, "100"), (self.e, "BBB", 10, "50")])
+        w = self.world({("AAA", self.d): None, ("BBB", self.d): None, ("AAA", d2): None})
+        sn = snaps_of(w, d2)
+        p1 = engine.process_session(st, self.d, sn)
+        self.assertEqual({s: D(f["ratio"]) for s, f in p1["books"][key]["frozen"].items()}, {"AAA": D(1), "BBB": D(1)})
+        p2 = engine.process_session(p1, d2, sn)
+        self.assertEqual(sorted(p2["books"][key]["frozen"]), ["AAA"])
+        self.assertEqual((shares(p2, key, "AAA"), shares(p2, key, "BBB")), (10, 10))
+        self.assertEqual([e for e in p2["books"][key]["events"] if e["kind"] == "split"], [])
+
+    def test_exposure_matches_the_symbol_exactly(self):
+        """BBB has no bar at d. Books hold or order only AAA or CCC -> BBB is a data_gap note, no incident."""
+        st = state_at(self.P)
+        st["books"]["A_mr_proxy:base_base"]["state"] = held("A_mr_proxy:base_base", [(self.e, "AAA", 10, "100")])
+        st["books"]["B_mr_proxy_p13:base_base"]["state"] = held("B_mr_proxy_p13:base_base", [(self.e, "CCC", 10, "200")])
+        st["books"]["A_mr_proxy:stress_base"]["orders"] = [entry("AAA", 1, "-2.0")]
+        st["books"]["B_mr_proxy_p13:stress_base"]["orders"] = [entry("CCC", 1, "-2.0")]
+        p = self.run_d(st, {("BBB", self.d): None})
+        self.assertEqual(p["incidents"], [])
+        self.assertEqual(self.causes(p), [("BBB", "missing_bar")])
+
+    def test_split_rescales_only_that_symbols_orders(self):
+        """A:base_base has entries for 10 AAA, 10 BBB (symbol string built at runtime), 10 CCC; BBB
+        records 2:1 at d (P close 50, open 25): fills AAA 10, BBB 20, CCC 10."""
+        key = "A_mr_proxy:base_base"
+        st = state_at(self.P)
+        st["books"][key]["orders"] = [entry("AAA", 10, "-2.0"), entry("".join(["B", "BB"]), 10, "-1.9"),
+                                      entry("CCC", 10, "-1.8")]
+        p = self.run_d(st, {("BBB", self.P): bar("50"), ("BBB", self.d): bar("25", split="2")})
+        self.assertEqual([(t["symbol"], t["shares"]) for t in trades(p, key, self.d)],
+                         [("AAA", "10"), ("BBB", "20"), ("CCC", "10")])
+
+    def test_units_gap_when_the_next_stored_session_lacks_the_symbol(self):
+        """d's snapshot is in units as of d+1 and d+1's snapshot has no AAA -> units_gap at d."""
+        d1 = fwd(self.P, 2)
+        sn = snaps_of(self.world(), d1)
+        sn[self.d]["units_as_of"] = d1.isoformat()
+        del sn[d1]["bars"]["AAA"]
+        p = engine.process_session(state_at(self.P), self.d, sn)
+        self.assertEqual(self.causes(p), [("AAA", "units_gap")])
+
+    def test_process_session_rejects_out_of_order_sessions(self):
+        sn = snaps_of(self.world(), fwd(self.P, 2))
+        with self.assertRaises(ValueError):
+            engine.process_session(state_at(self.P, T=self.P), self.d, sn)  # past T
+        with self.assertRaises(ValueError):
+            engine.process_session(state_at(self.P), self.P, sn)  # already processed
+
+    def test_make_init_rejects_spy_and_an_empty_universe(self):
+        for universe in (["AAA", "SPY"], []):
+            with self.subTest(universe=universe), self.assertRaises(ValueError):
+                engine.make_init("t", T0, universe)
+
+    def test_overlap_check_reports_every_symbol_and_counts_only_splits(self):
+        """Stored P (units P): AAA 100, BBB 50. Refetch at d+1: AAA missing at P; BBB at P 60 ->
+        mismatch (both reported). BBB rescaled by a 2:1 (or 1:2) at d+1 -> 25 (or 100) is consistent."""
+        k, d1 = self.P.isoformat(), fwd(self.P, 2)
+        old = {"units_as_of": k, "bars": {"AAA": bar("100"), "BBB": bar("50")}}
+        raw = {"retrieved_utc": f"{d1.isoformat()}T22:00:00+00:00", "bars": {"AAA": {}, "BBB": {k: bar("60")}}}
+        c = engine._overlap_check(old, raw, self.P, ["AAA", "BBB"])
+        self.assertEqual((c["missing"], c["mismatch"]), (["AAA"], ["BBB"]))
+        for ratio, close in (("2", "25"), ("0.5", "100")):
+            with self.subTest(ratio=ratio):
+                raw = {"retrieved_utc": f"{d1.isoformat()}T22:00:00+00:00",
+                       "bars": {"BBB": {k: bar(close), d1.isoformat(): bar(close, split=ratio)}}}
+                c = engine._overlap_check(old, raw, self.P, ["BBB"])
+                self.assertEqual((c["missing"], c["mismatch"]), ([], []))
+
+    def test_overlap_check_stored_on_the_first_new_snapshot(self):
+        root = setup_root(WEEK)
+        try:
+            engine.run_until(root, FakeFeed(WEEK), S[0])
+            engine.run_until(root, FakeFeed(WEEK), S[2])
+            self.assertEqual(feed.load_snapshot(root, S[1])["overlap_check"]["session"], S[0].isoformat())
+            self.assertNotIn("overlap_check", feed.load_snapshot(root, S[2]))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_pending_reverse_split_applied_on_recovery(self):
+        """B holds 10 BBB @ 50. d: BBB records 1:2 but opens 10 (50 / 0.5 = 100 expected; closes 100):
+        frozen with pending 0.5. d2 opens 100 -> pending 1:2 applied: 5 shares, ref 100. Variant: d2
+        also records its own 2:1 and opens 50 (d's close 100 / 2 = 50, and 50 / (0.5 x 2) = 50 agree)
+        -> 1:2 then 2:1: 10 shares, ref 50."""
+        key = "B_mr_proxy_p13:base_base"
+        d2 = fwd(self.P, 2)
+        for d2bar, want in ((bar("100"), (5, D(100))), (bar("50", split="2"), (10, D(50)))):
+            with self.subTest(d2=d2bar["split"]):
+                st = state_at(self.P)
+                st["books"][key]["state"] = held(key, [(self.e, "BBB", 10, "50")])
+                w = self.world({("BBB", self.P): bar("50"), ("BBB", self.d): bar("10", "100", "10", "100", split="0.5"), ("BBB", d2): d2bar})
+                sn = snaps_of(w, d2)
+                p1 = engine.process_session(st, self.d, sn)
+                self.assertEqual(D(p1["books"][key]["frozen"]["BBB"]["ratio"]), D("0.5"))
+                p2 = engine.process_session(p1, d2, sn)
+                self.assertEqual(p2["books"][key]["frozen"], {})
+                pos = p2["books"][key]["state"]["positions"]
+                self.assertEqual([(x["shares"], D(x["ref"])) for x in pos], [want])
+
+    def test_c_entry_below_one_share_is_rejected_for_cash(self):
+        """C:base_base, queued SPY entry, open 400: 0 requested, nothing filled, no crash, for entry
+        cash 100; 0 (1 SPY 100 -> 300: realized 199.6, reserve R = 0.37 x 199.6 = 73.852, cash 73.852,
+        1 SPY held); and -439.186 (1 SPY 100 -> 2100: realized 1997.8, R = 739.186, cash 300, 2 SPY
+        held; Decimal // truncates, so only an entry cash below -400.4 would give a negative request)."""
+        key = "C_spy:base_base"
+        for cash, sell_px, n_held, reserve in (("100", None, 0, "0"), ("73.852", "300", 1, "73.852"),
+                                               ("300", "2100", 2, "739.186")):
+            with self.subTest(cash=cash):
+                st = state_at(self.P)
+                if sell_px is None:
+                    st["books"][key]["state"] = held(key, [], cash=cash)
+                else:
+                    b = new_book(key)
+                    b.fill(back(self.P, 9), "SPY", "buy", 1, D(100))
+                    b.fill(back(self.P, 8), "SPY", "sell", 1, D(sell_px))
+                    b.fill(back(self.P, 7), "SPY", "buy", n_held, D(400))
+                    b.cash = D(cash)
+                    self.assertEqual(b.entry_cash(self.d), D(cash) - D(reserve))
+                    st["books"][key]["state"] = b.to_dict()
+                st["books"][key]["orders"] = [entry("SPY", None, None)]
+                p = self.run_d(st)
+                ev = [(x["kind"], x["shares"], x["requested"]) for x in p["books"][key]["events"]]
+                self.assertEqual(ev, [("rejected_for_cash", 0, 0)])
+
+    def test_dividend_due_date_over_holidays(self):
+        """_sessions_after(d, 30) is exactly the next 30 sessions for every 2027 session, including
+        mid-December starts that span Christmas, New Year and MLK day."""
+        for d in cal.sessions_between(date(2027, 1, 4), date(2027, 12, 31)):
+            want = cal.sessions_between(d + timedelta(days=1), d + timedelta(days=120))[:30]
+            self.assertEqual(engine._sessions_after(d, 30), want, d)
+
+    def test_final_sale_continues_past_an_unfillable_position(self):
+        """At T, A holds AAA (no bar at T: final_unfilled) and BBB: BBB is still sold at the close."""
+        T = self.d
+        key = "A_mr_proxy:base_base"
+        st = state_at(self.P, T=T)
+        st["books"][key]["state"] = held(key, [(self.e, "AAA", 10, "100"), (self.e, "BBB", 10, "50")])
+        p = self.run_d(st, {("AAA", T): None})
+        self.assertEqual([(t["symbol"], t["kind"]) for t in trades(p, key, T)], [("BBB", "final")])
+        self.assertEqual([i["symbol"] for i in incidents(p, "final_unfilled")], ["AAA"])
+
+    def test_final_reconciliation_detects_a_wrong_tax_payment(self):
+        """At T (tax L = 0.37 x 97.9 = 36.223) a payment 1 higher or 1 lower than L leaves cash +
+        receivables = B_T -/+ 1: not reconciled either way."""
+        T = self.d
+        key = "A_mr_proxy:base_base"
+        real = Book.pay_tax
+        for delta in (1, -1):
+            with self.subTest(delta=delta):
+                st = state_at(self.P, T=T)
+                st["books"][key]["state"] = held(key, [(self.e, "AAA", 10, "100")])
+                with mock.patch.object(Book, "pay_tax", lambda b, s, amount: real(b, s, amount + delta if amount else amount)):
+                    p = self.run_d(st, {("AAA", T): bar("110")})
+                f = p["books"][key]["final"]
+                self.assertEqual(f["tax_paid"], D("36.223"))
+                self.assertEqual(f["cash_after"] + f["receivables"], f["B_T"] - delta)
+                self.assertFalse(f["reconciled"])
+
+    def test_run_removes_orphan_temp_files_first(self):
+        root = setup_root(WEEK)
+        try:
+            engine.run_until(root, FakeFeed(WEEK), S[0])
+            orphan = root / "sessions" / f".{S[3].isoformat()}.tmp"  # a session this run does not write
+            orphan.write_text("partial", encoding="utf-8")
+            self.assertEqual(engine.run_until(root, FakeFeed(WEEK), S[1]), [S[1]])
+            self.assertFalse(orphan.exists())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_stored_sessions_must_be_a_gap_free_prefix(self):
+        """A missing middle session file, or a session file dated before t0, refuses the run."""
+        for case in ("gap", "early"):
+            with self.subTest(case=case):
+                root = setup_root(WEEK)
+                try:
+                    engine.run_until(root, FakeFeed(WEEK), S[2])
+                    sdir = root / "sessions"
+                    if case == "gap":
+                        (sdir / f"{S[1].isoformat()}.json").unlink()
+                    else:
+                        (sdir / f"{WARM[-1].isoformat()}.json").write_bytes((sdir / f"{S[0].isoformat()}.json").read_bytes())
+                    with self.assertRaises(RuntimeError):
+                        engine.run_until(root, FakeFeed(WEEK), S[4])
+                finally:
+                    shutil.rmtree(root, ignore_errors=True)
 
 
 class RunUntilTests(unittest.TestCase):

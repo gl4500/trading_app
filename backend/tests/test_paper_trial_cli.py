@@ -567,5 +567,220 @@ class FixRoundTests(_Roots):
         self.assertFalse((self.root / "lock").exists())
 
 
+# ---------------------------------------------------------------- mutation kills (task 7)
+
+def _rt(text: str) -> str:
+    """The same text as a distinct runtime string object (payloads are parsed JSON, not literals)."""
+    return "".join(list(text))
+
+
+def cov_trial(n_marked=200, episodes=100, mod=30, finals=("100000", "102000", "101999.99"), stale_frozen=False,
+              t_kind="final", other_incidents=False, stale_only=False):
+    """Like mini(), but B holds over the LAST n_marked sessions of SESS, one symbol per two sessions
+    (S{min(i // 2, episodes - 1) % mod}), and at T its position is gone with a kind "final" sale of
+    that symbol in T's trades (the close stage), so held(T) comes only from the final-sale rule.
+    stale_frozen: at the 5th held session the held symbol has a stale_mark incident and is frozen.
+    t_kind: the kind of T's sale ("real", e.g. a stop at T, does not make the symbol held at T).
+    stale_only: a stale_mark incident (no freeze) on the held symbol at the 5th held session.
+    other_incidents: order_unfilled / units_mismatch incidents (kinds sorting before and after
+    stale_mark) on the held symbol at the 5th / 6th held session: they do not unmark it.
+    Kinds and the T session string are built at runtime, as in parsed session files."""
+    T = SESS[-1].isoformat()
+    init = {"t0": SESS[0].isoformat(), "T": T, "universe": [],
+            "books": {k: {"state": {"positions": []}} for k in KEYS}}
+    start = len(SESS) - n_marked
+    payloads = []
+    for j, d in enumerate(SESS):
+        books, incidents = {}, []
+        for key in KEYS:
+            short = "ABC"[("A_mr_proxy", "B_mr_proxy_p13", "C_spy").index(key.split(":")[0])]
+            pos, trades_, frozen = [], [], {}
+            if short == "B" and j >= start:
+                sym = f"S{min((j - start) // 2, episodes - 1) % mod:03d}"
+                if d.isoformat() == T:
+                    trades_ = [{"session": _rt(T), "symbol": sym, "kind": _rt(t_kind)}]
+                else:
+                    pos = [{"symbol": sym}]
+                if stale_frozen and j - start == 4:
+                    frozen = {sym: {}}
+                    incidents.append({"session": d.isoformat(), "symbol": sym, "kind": _rt("stale_mark"), "books": [key]})
+                if stale_only and j - start == 4:
+                    incidents.append({"session": d.isoformat(), "symbol": sym, "kind": _rt("stale_mark"), "books": [key]})
+                if other_incidents and j - start in (4, 5):
+                    kind = "order_unfilled" if j - start == 4 else "units_mismatch"
+                    incidents.append({"session": d.isoformat(), "symbol": sym, "kind": kind, "books": [key]})
+            fin = None
+            if d.isoformat() == T:
+                f = D(finals["ABC".index(short)])
+                fin = {"final": f, "reconciled": True}
+            books[key] = {"state": {"positions": pos, "trades": trades_},
+                          "valuation": {"B": D(90000) + j, "dd_a": D(0), "dd_b": D(0), "stopped": False},
+                          "final": fin, "frozen": frozen}
+        payloads.append({"session": d.isoformat(), "incidents": incidents, "notes": [], "books": books})
+    return init, payloads
+
+
+class VerdictMutationKills(unittest.TestCase):
+    """Cosmic Ray survivors of verdict.py: exact thresholds, held(T) from final sales, RUNNING figures."""
+
+    def cases(self, **kw):
+        v = verdict.compute(*cov_trial(**kw), [])
+        return v, v["cases"]["base_base"]
+
+    def test_coverage_boundaries(self):
+        """Exactly 100 episodes / 30 symbols / 200 marked: PASS; strictly above: PASS; one below in
+        any one: INCONCLUSIVE. held(T) counts T's final sale (else marked would be 199)."""
+        v, c = self.cases()
+        self.assertEqual((c["episodes"], c["symbols"], c["marked_sessions"], c["verdict"]), (100, 30, 200, "PASS"))
+        v, c = self.cases(n_marked=202, episodes=101, mod=31)
+        self.assertEqual((c["episodes"], c["symbols"], c["marked_sessions"], c["verdict"]), (101, 31, 202, "PASS"))
+        for kw, figures in (({"n_marked": 199}, (100, 30, 199)), ({"episodes": 99}, (99, 30, 200)),
+                            ({"mod": 29}, (100, 29, 200))):
+            with self.subTest(kw=kw):
+                v, c = self.cases(**kw)
+                self.assertEqual((c["episodes"], c["symbols"], c["marked_sessions"]), figures)
+                self.assertEqual(c["verdict"], "INCONCLUSIVE")
+
+    def test_econ_boundaries(self):
+        """B = A + 2,000.01 (> C) passes; B < C fails (B > C is strict)."""
+        self.assertEqual(self.cases(finals=("100000", "102000.01", "90000"))[1]["verdict"], "PASS")
+        self.assertEqual(self.cases(finals=("100000", "102000", "102000.01"))[1]["verdict"], "ECON_FAIL")
+
+    def test_stale_mark_alone_unmarks(self):
+        v, c = self.cases(stale_only=True)
+        self.assertEqual(c["marked_sessions"], 199)
+
+    def test_other_incident_kinds_do_not_unmark(self):
+        v, c = self.cases(other_incidents=True)
+        self.assertEqual((c["marked_sessions"], c["incidents"], c["verdict"]), (200, 2, "INVALID"))
+
+    def test_checks_reported(self):
+        c = self.cases()[1]
+        self.assertEqual(c["checks"], {"B_ge_A_plus_2000": True, "B_gt_C": True, "B_not_stopped": True,
+                                      "coverage": True})
+
+    def test_real_sale_at_t_does_not_count_as_held(self):
+        v, c = self.cases(t_kind="real")
+        self.assertEqual((c["episodes"], c["marked_sessions"]), (100, 199))
+
+    def test_stale_and_frozen_symbol_is_not_marked(self):
+        v, c = self.cases(stale_frozen=True)
+        self.assertEqual(c["marked_sessions"], 199)
+
+    def test_case_incident_kinds_are_counted(self):
+        """Two stale_mark incidents on B:base_base -> that case counts {"stale_mark": 2}, INVALID."""
+        init, payloads = cov_trial()
+        for j in (3, 4):
+            payloads[j]["incidents"].append({"session": payloads[j]["session"], "symbol": "S000",
+                                             "kind": "stale_mark", "books": ["B_mr_proxy_p13:base_base"]})
+        c = verdict.compute(init, payloads, [])["cases"]["base_base"]
+        self.assertEqual((c["incidents"], c["incident_kinds"], c["verdict"]), (2, {"stale_mark": 2}, "INVALID"))
+
+    def test_running_figures_and_incident_summary(self):
+        """RUNNING after 2 sessions: current = last session's B + 10,000; last_session is the 2nd;
+        two incident files of one kind count 2."""
+        init, payloads = cov_trial()
+        files = [{"file": "a.json", "kind": "integrity_refusal"}, {"file": "b.json", "kind": "integrity_refusal"}]
+        v = verdict.compute(init, payloads[:2], [], files)
+        self.assertEqual(v["last_session"], payloads[1]["session"])
+        self.assertEqual(v["cases"]["base_base"]["current_B"], D(90001) + WITHDRAWAL)
+        self.assertEqual(v["incident_files"]["kinds"], {"integrity_refusal": 2})
+
+
+class IntegrityMutationKills(_Roots):
+    """Cosmic Ray survivors of verdict.py's integrity path: which problem is reported, never a crash."""
+
+    def test_session_list_must_be_a_gap_free_prefix(self):
+        """A missing middle session file, or a session file dated before t0, is reported."""
+        self.init()
+        self.run_to(S[2])
+        sdir = self.root / "sessions"
+        early = sdir / f"{(S[0] - timedelta(days=3)).isoformat()}.json"
+        early.write_bytes((sdir / f"{S[0].isoformat()}.json").read_bytes())
+        self.assertIn("stored sessions are not a gap-free prefix of the trial", verdict.check_integrity(self.root))
+        early.unlink()
+        (sdir / f"{S[1].isoformat()}.json").unlink()
+        self.assertIn("stored sessions are not a gap-free prefix of the trial", verdict.check_integrity(self.root))
+
+    def test_replay_failure_and_truncated_file_are_reported(self):
+        """A session file missing its last byte (sorting below the replayed bytes) does not reproduce;
+        an exception while recomputing a session is reported as a replay failure of that session."""
+        self.init()
+        self.run_to(S[1])
+        last = self.root / "sessions" / f"{S[1].isoformat()}.json"
+        body = last.read_bytes()
+        last.write_bytes(body[:-1])
+        self.assertIn(f"{S[1].isoformat()}: replay does not reproduce the stored session file",
+                      verdict.check_integrity(self.root))
+        last.write_bytes(body)
+        self.assertEqual(verdict.check_integrity(self.root), [])
+        with mock.patch.object(engine, "process_session", side_effect=RuntimeError("boom")):
+            problems = verdict.check_integrity(self.root)
+        self.assertEqual(problems, [f"{S[0].isoformat()}: replay failed: RuntimeError('boom')"])
+
+    def test_unparsable_incident_file_is_listed(self):
+        self.init()
+        (self.root / "incidents").mkdir()
+        (self.root / "incidents" / "bad.json").write_bytes(b"{")
+        self.assertEqual(verdict.incident_files(self.root), [{"file": "bad.json", "kind": "unreadable"}])
+
+    def test_missing_init_is_reported_as_unreadable(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        problems = verdict.check_integrity(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith("init.json unreadable"), problems)
+
+    def test_invalid_session_name_is_a_sessions_problem(self):
+        self.init()
+        self.run_to(S[0])
+        (self.root / "sessions" / "2027-13-45.json").write_text("{}", encoding="utf-8")
+        problems = verdict.check_integrity(self.root)
+        self.assertTrue(any(p.startswith("sessions: invalid session file name") for p in problems), problems)
+
+    def test_snapshot_hash_checked_after_an_unreadable_session_and_in_both_orders(self):
+        """A whitespace-only snapshot edit leaves the content (and so the replay) unchanged; only the
+        recorded sha256 catches it, whether the new hash sorts above or below the recorded one, and
+        also when an earlier session file is unreadable (the check continues past it)."""
+        import hashlib
+        self.init()
+        self.run_to(S[2])
+        path = self.root / "data" / f"{S[1].isoformat()}.json"
+        original = path.read_bytes()
+        recorded = hashlib.sha256(original).hexdigest()
+        for want_greater in (True, False):
+            k = 1
+            while (hashlib.sha256(original + b" " * k).hexdigest() > recorded) != want_greater:
+                k += 1
+            path.write_bytes(original + b" " * k)
+            with self.subTest(greater=want_greater):
+                problems = verdict.check_integrity(self.root)
+                self.assertIn(f"snapshot {S[1].isoformat()} hash mismatch (recorded by session {S[1].isoformat()})",
+                              problems)
+                self.assertFalse(any("replay" in p for p in problems), problems)
+        (self.root / "sessions" / f"{S[0].isoformat()}.json").write_bytes(b"{")
+        problems = verdict.check_integrity(self.root)
+        self.assertTrue(any(p.startswith(f"snapshot {S[1].isoformat()} hash mismatch") for p in problems), problems)
+
+    def test_unreadable_unrecorded_snapshot_is_a_replay_problem(self):
+        self.init()
+        self.run_to(S[1])
+        (self.root / "data" / f"{S[4].isoformat()}.json").write_bytes(b"{")
+        problems = verdict.check_integrity(self.root)
+        self.assertTrue(any(p.startswith("replay: snapshots unreadable") for p in problems), problems)
+
+    def test_report_survives_unreadable_and_uncomputable_sessions(self):
+        """An unparsable session file -> "sessions unreadable"; a parsable payload without books ->
+        "payloads not computable"; verdict() returns a report either way."""
+        self.init()
+        self.run_to(S[1])
+        path = self.root / "sessions" / f"{S[1].isoformat()}.json"
+        path.write_bytes(b"{")
+        v = verdict.verdict(self.root)
+        self.assertTrue(any(p.startswith("sessions unreadable") for p in v["integrity_problems"]), v)
+        path.write_bytes(b'{"session": "%s"}\n' % S[1].isoformat().encode())
+        v = verdict.verdict(self.root)
+        self.assertTrue(any(p.startswith("payloads not computable") for p in v["integrity_problems"]), v)
+
+
 if __name__ == "__main__":
     unittest.main()
