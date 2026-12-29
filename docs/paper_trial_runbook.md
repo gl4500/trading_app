@@ -58,6 +58,27 @@ set PYTHONPATH=..\site-packages
 C:\Users\gl450\trading_app\runtime\python\python.exe -m paper_trial <command> --root data\paper_trial\trial-2027
 ```
 
+## What is frozen for the trial (ruling R36)
+
+The start record pins, for the whole trial (t0 through T):
+
+- the six recorded library versions: pandas, numpy, yfinance, curl_cffi, requests and tzdata
+  (and the interpreter's Python version, which is recorded and verified the same way);
+- the universe file: the source file named at `init`, while it exists at that path (its sha256 is
+  recorded over the raw bytes, so even a line-ending change counts), and the copy in the root;
+- the `backend\paper_trial\*.py` code (hashed over LF-normalised bytes, so a line-ending-only
+  rewrite is not a change; ruling R35).
+
+Any change to one of them makes every later `run` exit 2 (integrity refusal), permanently: there
+is no re-baseline command or procedure, because one would weaken the integrity check the design
+requires. In particular, upgrading yfinance mid-trial (often needed when Yahoo changes its API)
+ends the trial's ability to run; not upgrading may leave it stalled at exit 4. The libraries live in
+the live app's shared `site-packages`, so an upgrade made for the live app also ends the trial.
+
+**Operator decision before `init`:** whether to run the trial from a dedicated, pinned interpreter
+or environment used only by the trial, so that live-app upgrades cannot reach it. Creating one is
+an install and needs operator authorization; no agent sets it up.
+
 ## Commands
 
 ### init (once, operator-authorized)
@@ -95,9 +116,27 @@ the sessions not yet stored (plus one stored overlap session, checked for the ve
 store snapshots; process and commit one session file per session. A late-trial run spends roughly
 30-40 s on the replay (ruling R25).
 
-**Catch-up.** Missed days need nothing special: the next `run` processes every due session in
-order, from the stored snapshots, one file each. Rerunning after a crash recomputes the same files
-(byte-identical once a fetch's snapshots were all stored).
+**Catch-up.** Missed days are caught up by the next `run` after 18:00 ET on a session day, or at
+any time on a non-session day (weekend or holiday): it processes every due session in order, from
+the stored snapshots, one file each. A catch-up run on a session day before 18:00 ET (for example
+the morning after the PC was off at 18:00, or a missed scheduled task that fires on wake) exits 4
+with "rerun after 18:00 ET" and stores nothing (ruling R33): a fetch retrieved on the date of a
+later session may already be in that session's split units, which are not known until its own
+snapshot is stored, and storing it would record a permanent validity incident on every held symbol.
+Rerun that evening. A fetch retrieved after midnight ET on a session day (a run that crosses
+midnight) is refused the same way. Rerunning
+after a crash recomputes the same files (byte-identical once a fetch's snapshots were all stored).
+
+**A symbol the vendor stops returning** (ruling R34). If a symbol that has a bar in the stored
+overlap session (the last stored session before the ones being fetched) comes back with zero rows
+for the whole request, `run` treats it as a feed failure: exit 4, nothing stored. yfinance hides
+most per-ticker errors behind an empty result, so this is normally transient: rerun later. If it
+persists over several runs (for example the symbol was delisted, renamed or halted), the trial
+stalls at exit 4 by design; the runner has no way to drop the symbol. The operator decides, and
+there is no clean resolution: changing the universe file or the code ends the trial's ability to
+run (exit 2, see "What is frozen for the trial" below), and every validity incident invalidates
+its case (R26) with no resolution path, so a later stored gap in a held symbol makes its cases
+`INVALID`.
 
 **Final session T.** No entries are queued at T-1's close. At T every remaining position is sold at
 T's close (MOC), the tax due is paid and nothing is queued; the session file carries each book's
@@ -112,7 +151,7 @@ reconciliation `cash_after + receivables == B_T`.
 | 1 | Usage or precondition: bad arguments, root not allowed or missing, `init` before the warm-up closed, invalid universe | Fix the command or wait until after 18:00 ET. |
 | 2 | Integrity refusal: `init` on a non-empty root; `run` when any integrity check fails (including malformed data of any kind) or when processing fails after integrity passed (`run_failed`, which includes a disk-full or other write failure mid-run); `report` when integrity problems were found | Read the new `incidents\<utc>.json` (run) or the printed problems. Do not edit or delete session or snapshot files. A write failure: free space and rerun (no partial session is ever committed). Anything else: stop and decide; whether a refusal invalidates the trial is the operator's call. |
 | 3 | Run lock held: another `run` or `report` is active, or a stale lock remains | Wait and retry. If no runner is alive (check the pid printed with the lock against the process list), use `unlock`. |
-| 4 | Data unavailable: a due session (or an init warm-up session) has no published bars yet, or the feed raised (network, vendor) | Rerun later; nothing from that fetch was stored. A day that never gets published stalls the trial visibly here. |
+| 4 | Data unavailable: a due session (or an init warm-up session) has no published bars yet, or the feed raised (network, vendor), or the fetch cannot be stored yet: a catch-up on a session day before 18:00 ET (R33, message "rerun after 18:00 ET") or a symbol that returned zero rows although it has a bar in the stored overlap session (R34) | Rerun later (after 18:00 ET for R33); nothing from that fetch was stored. A day that never gets published, or a symbol that never comes back, stalls the trial visibly here (see "A symbol the vendor stops returning"). |
 
 `run` exits 2 and 4 write a new `incidents\<utc>.json` (so does a feed error at init).
 
