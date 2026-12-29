@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from paper_trial.book import Book, Position
 from paper_trial.exits import (
-    Bar, arm_a_level, close_update, mr_signal_exit, p13_level, stop_fill,
+    Bar, arm_a_level, close_update, mr_signal_exit, p13_level, p13_reason, stop_fill,
 )
 from tests.fixtures.paper_trial.e1_sim_p13_oracle import simulate_lot
 
@@ -59,6 +59,14 @@ class TestLevels(unittest.TestCase):
         """ref 100 hw 100: max(92, 88) = 92; hw 115: max(92, 101.2) = 101.2."""
         self.assertEqual(p13_level(pos()), D(92))
         self.assertEqual(p13_level(pos(hw=115)), D("101.2"))
+
+    def test_p13_reason(self):
+        """ref 100: hw 100 -> hard 92 >= trail 88 -> "hard"; hw 115 -> 92 < 101.2 ->
+        "trail"; ref 88 hw 92: hard 88 x 0.92 = 80.96 == trail 92 x 0.88 = 80.96
+        -> "hard" (ties go to hard, as in the oracle)."""
+        self.assertEqual(p13_reason(pos()), "hard")
+        self.assertEqual(p13_reason(pos(hw=115)), "trail")
+        self.assertEqual(p13_reason(pos(ref=88, hw=92)), "hard")
 
     def test_arm_a_trailing_threshold(self):
         """ref 100, 10 sh: peak 99 < 100 -> hard 92; peak 100 -> 100 + 0.9 x 10 = 109;
@@ -127,13 +135,16 @@ PATHS = {
     # 10:1 on day1: ref 10, level 9.2; open 9.1 -> @ 9.1 on the split session; 1,000 sh
     "split_10_1_gap": (100, [("9.1", "9.5", "9.0", "9.3")], {1: D(10)}),
 }
+# (exit day, price, shares, reason); reason "hard" iff ref x 0.92 >= hw x 0.88 (ties hard):
+# hard x7, trail x4, endpoint x1.
 EXPECTED = {
-    "gap_hard": (1, "91", 100), "touch_hard": (1, "92", 100),
-    "open_equals_level": (1, "92", 100), "low_equals_level": (1, "92", 100),
-    "trail_touch": (4, "101.2", 100), "trail_gap": (2, "104", 100),
-    "no_exit_4dp": (3, "103.1415", 100), "hw_after_checks": (3, "114.4", 100),
-    "split_2_1": (2, "46", 200), "split_after_trail": (3, "52.8", 200),
-    "reverse_split_1_4": (1, "368", 25), "split_10_1_gap": (1, "9.1", 1000),
+    "gap_hard": (1, "91", 100, "hard"), "touch_hard": (1, "92", 100, "hard"),
+    "open_equals_level": (1, "92", 100, "hard"), "low_equals_level": (1, "92", 100, "hard"),
+    "trail_touch": (4, "101.2", 100, "trail"), "trail_gap": (2, "104", 100, "trail"),
+    "no_exit_4dp": (3, "103.1415", 100, "endpoint"),
+    "hw_after_checks": (3, "114.4", 100, "trail"),
+    "split_2_1": (2, "46", 200, "hard"), "split_after_trail": (3, "52.8", 200, "trail"),
+    "reverse_split_1_4": (1, "368", 25, "hard"), "split_10_1_gap": (1, "9.1", 1000, "hard"),
 }
 QTY = 100
 
@@ -150,9 +161,9 @@ def run_ours(entry_px, rows, splits):
         p = book.positions["X"]
         px = stop_fill(p13_level(p), b)
         if px is not None:
-            return b.session, px, p.shares, False
+            return b.session, px, p.shares, p13_reason(p)
         close_update(p, b.session, b.close)
-    return b.session, b.close, book.positions["X"].shares, True
+    return b.session, b.close, book.positions["X"].shares, "endpoint"
 
 
 def run_oracle(entry_px, rows, splits):
@@ -166,19 +177,20 @@ def run_oracle(entry_px, rows, splits):
 
 class TestP13Oracle(unittest.TestCase):
     def test_p13_matches_e1_oracle(self):
-        """Our exit session, exact price and shares equal the verbatim research oracle
+        """Our exit session, exact price, shares and reason equal the verbatim research oracle
         (exact Fraction) and the hand-computed expectation, on all 12 paths."""
         self.assertEqual(len(PATHS), 12)
         for name, (px0, rows, splits) in PATHS.items():
             with self.subTest(path=name):
-                session, px, shares, endpoint = run_ours(px0, rows, splits)
+                session, px, shares, reason = run_ours(px0, rows, splits)
                 ref = run_oracle(px0, rows, splits)
                 self.assertEqual(session.isoformat(), ref["exit_date"])
                 self.assertEqual(Fraction(str(px)), ref["exit_px_x"])
                 self.assertEqual(Fraction(shares), ref["shares_x"])
-                self.assertEqual(endpoint, ref["reason"] == "endpoint")
-                n, want_px, want_sh = EXPECTED[name]
-                self.assertEqual((session, px, shares), (day(n), D(want_px), want_sh))
+                self.assertEqual(reason, ref["reason"])
+                n, want_px, want_sh, want_reason = EXPECTED[name]
+                self.assertEqual((session, px, shares, reason),
+                                 (day(n), D(want_px), want_sh, want_reason))
 
 
 if __name__ == "__main__":

@@ -20,16 +20,22 @@ except a reverse-split residual, which is sold at once as cash in lieu.
 * ``dividend_ex``: entitlement = shares held now (the prior close, since
   corporate actions run first); amount is a receivable (in B, not in entry
   cash) until ``dividend_cash`` on or after the caller-supplied due session.
-* ``valuation`` (constraints.md "Valuation"): holdings = sum(shares x close);
+* Valuation (constraints.md "Valuation"): holdings = sum(shares x close);
   C = sum(shares x close x cost); L, R = compute_tax(marks_net = close x
   (1 - cost), tax_paid); B = cash + receivables + holdings - C - L; entry cash
   = cash - R; NAV = B / units; DD_B = 1 - NAV / max NAV (max starts at the
-  t0- NAV 100); DD_A = 1 - B / max B (max starts at B_0- = 100,000);
-  stopped once DD_B > DD_LIMIT (it never clears).
+  t0- NAV 100); DD_A = 1 - B / max B (max starts at B_0- = 100,000).
+  ``mark(session, closes)`` is pure: drawdowns are measured against
+  max(committed high, this value) and ``stopped`` is the committed flag; use
+  it for sizing or inspection. ``close(session, closes)`` is the one commit
+  per session (strictly increasing sessions, else ValueError): it updates
+  max NAV and max B and sets ``stopped`` once DD_B > DD_LIMIT (never cleared).
+* ``pay_tax(session, amount)``: cash -= amount, tax_paid += amount (amount a
+  finite Decimal >= 0), so L drops by the amount and B is unchanged.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 
@@ -87,6 +93,7 @@ class Book:
         self.max_nav = START_CASH / UNITS0
         self.max_b = START_CASH
         self.stopped = False
+        self.last_close: date | None = None
         self.positions: dict[str, Position] = {}
         self.trades: list[Trade] = []
         self.divs: list[Div] = []
@@ -204,7 +211,30 @@ class Book:
         self.cash += due
         return due
 
-    def valuation(self, session: date, closes: dict[str, Decimal]) -> Valuation:
+    def pay_tax(self, session: date, amount: Decimal) -> None:
+        """Pay ``amount`` of tax from cash (``session`` names the payment date)."""
+        if not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
+            raise ValueError(f"tax payment must be a finite Decimal >= 0: {amount!r}")
+        self.cash -= amount
+        self.tax_paid += amount
+
+    def mark(self, session: date, closes: dict[str, Decimal]) -> Valuation:
+        """Value the book at ``closes`` without changing any state."""
+        return self._value(session, closes, self.stopped)
+
+    def close(self, session: date, closes: dict[str, Decimal]) -> Valuation:
+        """Value at the session's closes and commit highs and the stop flag (once)."""
+        if self.last_close is not None and session <= self.last_close:
+            raise ValueError(f"session {session} already closed (last {self.last_close})")
+        v = self._value(session, closes, self.stopped)
+        self.max_nav = max(self.max_nav, v.nav)
+        self.max_b = max(self.max_b, v.B)
+        self.last_close = session
+        if v.dd_b > DD_LIMIT:
+            self.stopped = True
+        return replace(v, stopped=self.stopped)
+
+    def _value(self, session: date, closes: dict[str, Decimal], stopped: bool) -> Valuation:
         missing = [s for s in self.positions if s not in closes]
         if missing:
             raise ValueError(f"no close for held symbols: {missing}")
@@ -216,14 +246,10 @@ class Book:
         rec = sum((a for _, _, a in self.receivables), _ZERO)
         b = self.cash + rec + holdings - costs - tax.L
         nav = b / self.units
-        self.max_nav = max(self.max_nav, nav)
-        self.max_b = max(self.max_b, b)
-        dd_b = 1 - nav / self.max_nav
-        if dd_b > DD_LIMIT:
-            self.stopped = True
         return Valuation(
             self.cash, rec, holdings, costs, tax.L, tax.R, b, self.cash - tax.R,
-            self.units, nav, 1 - b / self.max_b, dd_b, self.stopped,
+            self.units, nav, 1 - b / max(self.max_b, b), 1 - nav / max(self.max_nav, nav),
+            stopped,
         )
 
     def to_dict(self) -> dict:
@@ -232,6 +258,7 @@ class Book:
             "units": str(self.units), "withdrawn": self.withdrawn,
             "tax_paid": str(self.tax_paid), "max_nav": str(self.max_nav),
             "max_b": str(self.max_b), "stopped": self.stopped,
+            "last_close": None if self.last_close is None else self.last_close.isoformat(),
             "positions": [
                 {"symbol": p.symbol, "shares": p.shares, "ref": str(p.ref), "hw": str(p.hw),
                  "peak_pnl": str(p.peak_pnl), "entry_session": p.entry_session.isoformat()}
@@ -261,6 +288,7 @@ class Book:
         b.tax_paid = Decimal(d["tax_paid"])
         b.max_nav, b.max_b = Decimal(d["max_nav"]), Decimal(d["max_b"])
         day = date.fromisoformat
+        b.last_close = None if d["last_close"] is None else day(d["last_close"])
         b.positions = {
             p["symbol"]: Position(p["symbol"], int(p["shares"]), Decimal(p["ref"]),
                                   Decimal(p["hw"]), Decimal(p["peak_pnl"]),

@@ -5,7 +5,9 @@ the MR signal exit. Pure functions; imports only the stdlib and paper_trial.*.
   open <= level -> exit at the open; elif low <= level -> exit at the level;
   equality is a hit. Matches research/s1/e1_sim.py@562c0c33 (its fill is
   max(level, low), which equals the level whenever low <= level).
-* P13 (Arm B): level = max(ref x (1 - HARD), hw x (1 - P13_TRAIL)).
+* P13 (Arm B): level = max(ref x (1 - HARD), hw x (1 - P13_TRAIL)); reason
+  "hard" iff the hard level >= the trailing level (ties hard, as in the oracle),
+  else "trail".
 * Arm A proxy: level = ref x (1 - HARD), raised to
   ref + (1 - TRAIL_GIVEBACK) x peak_pnl / shares once peak_pnl >= TRAIL_MIN_PNL.
 * ``close_update``: after a session's checks, hw = max(hw, close) and
@@ -53,6 +55,11 @@ def stop_fill(level: Decimal, bar: Bar) -> Decimal | None:
 
 def p13_level(pos: Position) -> Decimal:
     return max(pos.ref * (1 - HARD), pos.hw * (1 - P13_TRAIL))
+
+
+def p13_reason(pos: Position) -> str:
+    """Which P13 level is active: "hard" (ties) or "trail"."""
+    return "hard" if pos.ref * (1 - HARD) >= pos.hw * (1 - P13_TRAIL) else "trail"
 
 
 def arm_a_level(pos: Position) -> Decimal:

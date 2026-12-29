@@ -42,7 +42,7 @@ class TestWithdrawalAndHighWater(unittest.TestCase):
     def test_withdrawal_units(self):
         """100,000 - 10,000 = cash 90,000; units 1,000 -> 900; NAV = 90,000/900 = 100;
         DD_A = 1 - 90,000/100,000 = 0.1; DD_B = 1 - 100/100 = 0."""
-        v = new_book().valuation(day(0), {})
+        v = new_book().close(day(0), {})
         self.assertEqual(v.cash, D(90000))
         self.assertEqual(v.units, D(900))
         self.assertEqual(v.B, D(90000))
@@ -65,13 +65,13 @@ class TestWithdrawalAndHighWater(unittest.TestCase):
         NAV 100 -> 105.55... -> 100. Last DD_A = 1 - 90,000/100,000 = 0.1 (max B is
         B_0- = 100,000); last DD_B = 1 - 100/(95,000/900) = 1 - 90/95."""
         b = new_book()
-        b.valuation(day(0), {})
+        b.close(day(0), {})
         b.cash = D(95000)
-        v1 = b.valuation(day(1), {})
+        v1 = b.close(day(1), {})
         self.assertEqual(v1.dd_b, D(0))
         self.assertEqual(v1.dd_a, D("0.05"))
         b.cash = D(90000)
-        v2 = b.valuation(day(2), {})
+        v2 = b.close(day(2), {})
         self.assertEqual(v2.dd_a, D("0.1"))
         self.assertAlmostEqual(float(v2.dd_b), 1 - 90 / 95, delta=1e-9)
 
@@ -116,13 +116,13 @@ class TestFills(unittest.TestCase):
         = 989, L = 0.37 x 989 = 365.93; B = 84,995 + 6,000 - 6 - 365.93 = 90,623.07."""
         b = new_book()
         b.fill(day(1), "X", "buy", 100, D(50))
-        v = b.valuation(day(1), {"X": D(50)})
+        v = b.close(day(1), {"X": D(50)})
         self.assertEqual(v.cash, D(84995))
         self.assertEqual(v.holdings, D(5000))
         self.assertEqual(v.C, D("5.00"))
         self.assertEqual(v.L, D(0))
         self.assertEqual(v.B, D(89990))
-        v = b.valuation(day(2), {"X": D(60)})
+        v = b.close(day(2), {"X": D(60)})
         self.assertEqual(v.C, D("6.00"))
         self.assertEqual(v.L, D("365.93"))
         self.assertEqual(v.B, D("90623.07"))
@@ -204,7 +204,7 @@ class TestDividends(unittest.TestCase):
         b = new_book()
         b.fill(day(1), "X", "buy", 100, D(50))
         b.dividend_ex(day(2), "X", D("0.50"), day(32))
-        v = b.valuation(day(2), {"X": D(50)})
+        v = b.close(day(2), {"X": D(50)})
         self.assertEqual(v.receivables, D(50))
         self.assertEqual(v.R, D("18.5"))
         self.assertEqual(v.L, D("14.8"))
@@ -212,7 +212,7 @@ class TestDividends(unittest.TestCase):
         self.assertEqual(v.entry_cash, D("84976.5"))
         self.assertEqual(b.dividend_cash(day(31)), D(0))
         self.assertEqual(b.dividend_cash(day(32)), D(50))
-        v = b.valuation(day(32), {"X": D(50)})
+        v = b.close(day(32), {"X": D(50)})
         self.assertEqual((v.cash, v.receivables), (D(85045), D(0)))
         self.assertEqual(v.B, D("90025.2"))
         self.assertEqual(v.entry_cash, D("85026.5"))
@@ -229,12 +229,12 @@ class TestStopFlag(unittest.TestCase):
         stopped, and it stays stopped after recovery. 72,000: DD_B = 0.20, not > 0.20."""
         b = new_book()
         b.cash = D(71100)
-        self.assertTrue(b.valuation(day(1), {}).stopped)
+        self.assertTrue(b.close(day(1), {}).stopped)
         b.cash = D(90000)
-        self.assertTrue(b.valuation(day(2), {}).stopped)
+        self.assertTrue(b.close(day(2), {}).stopped)
         edge = new_book()
         edge.cash = D(72000)
-        v = edge.valuation(day(1), {})
+        v = edge.close(day(1), {})
         self.assertEqual(v.dd_b, D("0.2"))
         self.assertFalse(v.stopped)
 
@@ -247,12 +247,84 @@ class TestPersistence(unittest.TestCase):
         b.split(day(2), "X", D("0.25"), D(41))
         b.dividend_ex(day(3), "Y", D("0.25"), day(33))
         b.positions["Y"].peak_pnl = D("12.5")
+        closes = {"X": D(41), "Y": D(21)}
+        b.close(day(3), closes)
+        b.pay_tax(day(3), D("1.5"))
         d = b.to_dict()
         again = Book.from_dict(json.loads(json.dumps(d)))
         self.assertEqual(again.to_dict(), d)
-        closes = {"X": D(41), "Y": D(21)}
-        self.assertEqual(again.valuation(day(3), closes), b.valuation(day(3), closes))
+        self.assertEqual(again.mark(day(4), closes), b.mark(day(4), closes))
         self.assertIsInstance(again.positions["Y"], Position)
+        self.assertEqual((again.last_close, again.tax_paid), (day(3), D("1.5")))
+        with self.assertRaises(ValueError):
+            again.close(day(3), closes)
+
+
+class TestMarkAndClose(unittest.TestCase):
+    def test_mark_is_pure_close_commits(self):
+        """Buy 1,000 X @50: cash 90,000 - 1,000 x 50.05 = 39,950. Crash close 1:
+        holdings 1,000, C 1, hypo negative -> L 0; B = 39,950 + 1,000 - 1 = 40,949;
+        NAV 45.4989; DD_B = 1 - 40,949/90,000 = 0.545 > 0.20. mark() reports it but leaves
+        stopped False and the highs at 100 / 100,000. mark() at close 100: L = 0.37 x
+        1,000 x (99.9 - 50.05) = 18,444.5; B = 39,950 + 100,000 - 100 - 18,444.5 =
+        121,405.5 > 100,000 -> reported DD_A 0, yet max_b stays 100,000. close() at the
+        crash commits: stopped True; a second close() for the same session raises."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 1000, D(50))
+        crash = {"X": D(1)}
+        v = b.mark(day(1), crash)
+        self.assertEqual(v.B, D(40949))
+        self.assertAlmostEqual(float(v.dd_b), 1 - 40949 / 90000, delta=1e-12)
+        self.assertFalse(v.stopped)
+        self.assertFalse(b.stopped)
+        up = b.mark(day(1), {"X": D(100)})
+        self.assertEqual(up.B, D("121405.5"))
+        self.assertEqual(up.dd_a, D(0))
+        self.assertEqual((b.max_nav, b.max_b, b.last_close), (D(100), D(100000), None))
+        c = b.close(day(1), crash)
+        self.assertTrue(c.stopped)
+        self.assertTrue(b.stopped)
+        self.assertEqual(b.last_close, day(1))
+        with self.assertRaises(ValueError):
+            b.close(day(1), crash)
+        with self.assertRaises(ValueError):
+            b.close(day(0), crash)
+
+    def test_close_commits_highs(self):
+        """Cash set (test-only) to 95,000: close commits max_b 100,000 (unchanged, B_0-)
+        and max_nav 95,000/900 = 105.5...; mark() would not."""
+        b = new_book()
+        b.cash = D(95000)
+        b.mark(day(1), {})
+        self.assertEqual(b.max_nav, D(100))
+        b.close(day(1), {})
+        self.assertEqual(b.max_nav, D(95000) / D(900))
+        self.assertEqual(b.max_b, D(100000))
+
+
+class TestPayTax(unittest.TestCase):
+    def test_pay_tax_moves_cash_to_tax_paid(self):
+        """Buy 100 X @50 (cash 84,995); close 60: L = 365.93, B = 90,623.07 (see
+        test_costs_once). pay_tax(365.93): cash 84,629.07, tax_paid 365.93; mark at 60:
+        L = max(0, 365.93 - 365.93) = 0, B = 84,629.07 + 6,000 - 6 - 0 = 90,623.07."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 100, D(50))
+        v = b.close(day(2), {"X": D(60)})
+        b.pay_tax(day(2), v.L)
+        self.assertEqual((b.cash, b.tax_paid), (D("84629.07"), D("365.93")))
+        after = b.mark(day(2), {"X": D(60)})
+        self.assertEqual(after.L, D(0))
+        self.assertEqual(after.B, v.B)
+        self.assertEqual(after.B, D("90623.07"))
+
+    def test_pay_tax_rejects_bad_amounts(self):
+        b = new_book()
+        for bad in (D("-0.01"), 1.5, D("NaN")):
+            with self.subTest(amount=bad), self.assertRaises(ValueError):
+                b.pay_tax(day(1), bad)
+        self.assertEqual((b.cash, b.tax_paid), (D(90000), D(0)))
+        b.pay_tax(day(1), D(0))
+        self.assertEqual(b.tax_paid, D(0))
 
 
 if __name__ == "__main__":
