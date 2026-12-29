@@ -24,6 +24,7 @@ backend/learning.json
 backend/data/scan_cache.json
 backend/data/agent_picks.json
 backend/data/trade_history/
+backend/data/paper_trial/
 
 # Trained model checkpoints + per-retrain history (machine-local state)
 backend/data/models/
