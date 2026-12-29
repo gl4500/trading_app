@@ -9,6 +9,12 @@ Observed yfinance conventions (fixtures yf_nvda_split.json / yf_spy_div.json, ca
     `normalized_closes` rebuilds a consistent history from stored closes and recorded splits.
   * Dividends: `Dividends` on the ex-date (SPY 1.595 on 2024-03-15); Open/High/Low/Close are the
     real unadjusted prints; only `Adj Close` carries dividend adjustment (we never use it).
+Vendor-timing ASSUMPTION (rulings R11/R12; the fixture shows only post-hoc rescaling, not same-day
+behaviour): a bar retrieved on exchange date U is in units that already include every split with
+session <= U (the runner fetches after the close). Each snapshot therefore records
+`units_as_of` = the America/New_York date of its retrieval time, and a stored close is divided
+only by splits whose session is later than units_as_of. The assumption is checked, not trusted:
+`check_units` compares a refetched stored session with the stored close (fail-closed -> incident).
 Parsing: prices are rounded to 4 dp, split ratio and dividend to 6 dp, from the float repr
 (removes float32 noise). A split of 0 (none) is stored as 1. A bar with a NaN OHLC is omitted
 (missing data, handled fail-closed by the caller).
@@ -23,13 +29,17 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Mapping, Protocol
+from zoneinfo import ZoneInfo
 
 from paper_trial.paths import safe_path
 from paper_trial.store import read, write_atomic
 
 _PRICE_Q = Decimal("0.0001")
 _RATIO_Q = Decimal("0.000001")
+_NY = ZoneInfo("America/New_York")
+_UNITS_TOL = Decimal("0.005")
+_SPLIT_TOL = Decimal("0.25")
 _FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 
 
@@ -42,7 +52,13 @@ class DailyFeed(Protocol):
 
 
 def _dec(text: str, q: Decimal) -> Decimal:
-    return Decimal(text).quantize(q)
+    v = Decimal(text)
+    return Decimal(0) if v.is_nan() else v.quantize(q)
+
+
+def units_as_of(retrieved_utc: str) -> date:
+    """Exchange (America/New_York) date of a UTC retrieval timestamp."""
+    return datetime.fromisoformat(retrieved_utc).astimezone(_NY).date()
 
 
 def parse_rows(rows: list[dict]) -> dict[str, dict]:
@@ -101,6 +117,7 @@ def snapshot_for_session(raw: dict, d: date) -> dict:
     key = d.isoformat()
     bars = {s: dict(b[key]) for s, b in raw["bars"].items() if key in b}
     return {"session": key,
+            "units_as_of": units_as_of(raw["retrieved_utc"]).isoformat(),
             "meta": {"request": raw["request"], "retrieved_utc": raw["retrieved_utc"],
                      "yfinance_version": raw["yfinance_version"]},
             "bars": bars}
@@ -131,16 +148,48 @@ def stored_sessions(root: Path) -> list[date]:
     return sorted(date.fromisoformat(p.stem) for p in folder.iterdir() if _FILE_RE.match(p.name))
 
 
+def _units_date(snap: dict) -> date:
+    return date.fromisoformat(snap["units_as_of"])
+
+
 def normalized_closes(snapshots: dict[date, dict], symbol: str, upto: date, n: int) -> list[Decimal]:
-    """Last n stored closes of symbol up to and including upto, each divided by the product of the
-    split ratios recorded after it (up to and including upto). Only stored snapshots are read."""
-    seen = [(d, snapshots[d]["bars"][symbol]) for d in sorted(snapshots)
-            if d <= upto and symbol in snapshots[d]["bars"]]
+    """Last n stored closes of symbol up to and including upto, in the units of `upto`: each close is
+    divided by the splits recorded on sessions later than both its own session and its snapshot's
+    units_as_of (earlier splits are already applied by the vendor at retrieval). Stored data only."""
+    seen = [d for d in sorted(snapshots) if d <= upto and symbol in snapshots[d]["bars"]]
     out: list[Decimal] = []
+    for d in seen[-n:]:
+        floor = max(d, _units_date(snapshots[d]))
+        factor = Decimal(1)
+        for t in seen:
+            if floor < t <= upto:
+                factor *= snapshots[t]["bars"][symbol]["split"]
+        out.append(snapshots[d]["bars"][symbol]["close"] / factor)
+    return out
+
+
+def check_units(session: date, stored_close: Decimal, stored_units_as_of: date, refetched_close: Decimal,
+                refetch_date: date, splits: Mapping[date, Decimal]) -> bool:
+    """True if a refetched close of an already-stored session equals stored_close divided by the
+    ratios of splits with max(session, stored_units_as_of) < split session <= refetch_date, within 0.5%.
+    False means the vendor-timing assumption failed (the engine records a validity incident)."""
     factor = Decimal(1)
-    for _, bar in reversed(seen):
-        out.append(bar["close"] / factor)
-        factor *= bar["split"]
-        if len(out) == n:
-            break
-    return out[::-1]
+    for t, ratio in splits.items():
+        if max(session, stored_units_as_of) < t <= refetch_date:
+            factor *= ratio
+    expected = stored_close / factor
+    return abs(refetched_close - expected) <= _UNITS_TOL * expected
+
+
+def split_crosscheck(prior_close: Decimal, prior_units_as_of: date, split_session: date,
+                     ratio: Decimal, split_open: Decimal) -> bool:
+    """A recorded split is applied only if the prior session's close and the split-day open agree
+    within 25% once both are in the same units. The prior close is stored in pre-split units when its
+    snapshot was retrieved before the split session (divide by ratio to reach the open's units, equivalently
+    expressing the open in pre-split units); a snapshot retrieved on/after the split is already in the
+    open's units and is compared as is. In that second case the recorded ratio cannot be verified from
+    prices (the vendor already applied it, and normalization does not divide it again)."""
+    if split_open <= 0 or ratio <= 0:
+        return False
+    prior = prior_close if prior_units_as_of >= split_session else prior_close / ratio
+    return abs(prior / split_open - 1) <= _SPLIT_TOL

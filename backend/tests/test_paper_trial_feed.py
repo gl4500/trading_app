@@ -33,6 +33,11 @@ def _raw(symbol: str, fx: dict) -> dict:
             "bars": {symbol: feed.parse_rows(fx["rows"])}}
 
 
+def _snap(d: date, bar: dict, units: date | None = None, symbol: str = "X") -> dict:
+    return {"session": d.isoformat(), "units_as_of": (units or d).isoformat(), "meta": {},
+            "bars": {symbol: bar}}
+
+
 def _bar(c: str, split: str = "1", div: str = "0") -> dict:
     return {"open": D(c), "high": D(c), "low": D(c), "close": D(c), "split": D(split), "dividend": D(div)}
 
@@ -116,6 +121,14 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(snap["meta"]["yfinance_version"], raw["yfinance_version"])
         self.assertEqual(snap["meta"]["retrieved_utc"], raw["retrieved_utc"])
         self.assertEqual(snap["meta"]["request"]["end"], raw["request"]["end"])
+        # fixture retrieved 2026-12-29T04:37Z = 23:37 ET on 2026-12-28
+        self.assertEqual(snap["units_as_of"], "2026-12-28")
+
+    def test_units_as_of_is_exchange_date(self):
+        f = feed.units_as_of
+        self.assertEqual(f("2024-06-10T21:00:00+00:00"), date(2024, 6, 10))   # 17:00 ET
+        self.assertEqual(f("2024-06-11T01:00:00+00:00"), date(2024, 6, 10))   # 21:00 ET still the 10th
+        self.assertEqual(f("2024-06-11T05:00:00+00:00"), date(2024, 6, 11))   # 01:00 ET
 
     def test_save_load_and_never_rewritten(self):
         raw = _raw("SPY", _fixture("yf_spy_div.json"))
@@ -137,7 +150,7 @@ class NormalizedClosesTests(unittest.TestCase):
         # as observed on the day: pre-split closes in old units, split session in new units
         days = [date(2024, 6, 5), date(2024, 6, 6), date(2024, 6, 7), date(2024, 6, 10), date(2024, 6, 11)]
         bars = [_bar("1200"), _bar("1210"), _bar("1220"), _bar("122", split="10"), _bar("123")]
-        return {d: {"session": d.isoformat(), "meta": {}, "bars": {"X": b}} for d, b in zip(days, bars)}
+        return {d: _snap(d, b) for d, b in zip(days, bars)}  # each retrieved on its own session
 
     def test_divides_by_splits_recorded_after_each_close(self):
         s = self._snaps()
@@ -156,7 +169,7 @@ class NormalizedClosesTests(unittest.TestCase):
         before = feed.normalized_closes(s, "X", date(2024, 6, 7), 3)
         # A later fetch where the vendor has rescaled history: snapshot_for_session keeps only the
         # requested session's bar, so the rescaled earlier rows never enter a stored snapshot.
-        later_raw = {"request": {}, "retrieved_utc": "t", "yfinance_version": "v",
+        later_raw = {"request": {}, "retrieved_utc": "2024-06-12T21:00:00+00:00", "yfinance_version": "v",
                      "bars": {"X": {"2024-06-07": _bar("122"), "2024-06-12": _bar("124")}}}
         later = feed.snapshot_for_session(later_raw, date(2024, 6, 12))
         self.assertEqual(later["bars"]["X"]["close"], D("124"))
@@ -164,6 +177,80 @@ class NormalizedClosesTests(unittest.TestCase):
         self.assertEqual(feed.normalized_closes(s2, "X", date(2024, 6, 7), 3), before)
         self.assertEqual(feed.normalized_closes(s2, "X", date(2024, 6, 12), 4),
                          [D("121"), D("122"), D("122"), D("123")][1:] + [D("124")])
+
+
+def _fixture_series() -> dict[str, Decimal]:
+    return {k: b["close"] for k, b in feed.parse_rows(_fixture("yf_nvda_split.json")["rows"]).items()}
+
+
+class PostSplitFetchTests(unittest.TestCase):
+    """R12: a stored close is divided only by splits later than its snapshot's units_as_of."""
+
+    def test_one_post_split_fetch_is_continuous(self):
+        raw = _raw("NVDA", _fixture("yf_nvda_split.json"))
+        snaps = {date.fromisoformat(k): feed.snapshot_for_session(raw, date.fromisoformat(k))
+                 for k in raw["bars"]["NVDA"]}
+        out = feed.normalized_closes(snaps, "NVDA", date(2024, 6, 21), 40)
+        self.assertEqual(len(out), 23)
+        self.assertEqual(out, [_fixture_series()[k] for k in sorted(_fixture_series())])
+        for a, b in zip(out, out[1:]):
+            self.assertLess(abs(a / b - 1), D("0.15"), (a, b))
+
+    def test_mixed_per_day_old_units_and_post_split_fetched(self):
+        series = _fixture_series()
+        raw = _raw("NVDA", _fixture("yf_nvda_split.json"))
+        snaps = {}
+        for k in sorted(series):
+            d = date.fromisoformat(k)
+            if k <= "2024-06-04":     # post-split fetch (one catch-up call): already rescaled
+                snaps[d] = feed.snapshot_for_session(raw, d)
+            elif k < "2024-06-10":    # fetched per day before the split: old units (x10)
+                b = {**raw["bars"]["NVDA"][k], "close": series[k] * 10}
+                snaps[d] = _snap(d, b, symbol="NVDA")
+            else:                     # split day onward, fetched per day: new units
+                snaps[d] = _snap(d, raw["bars"]["NVDA"][k], symbol="NVDA")
+        out = feed.normalized_closes(snaps, "NVDA", date(2024, 6, 21), 40)
+        self.assertEqual(out, [series[k] for k in sorted(series)])
+
+    def test_check_units(self):
+        d, u = date(2024, 6, 7), date(2024, 6, 7)
+        splits = {date(2024, 6, 10): D(10)}
+        # stored in old units, refetched after the split: expected stored / 10
+        self.assertTrue(feed.check_units(d, D("1220"), u, D("122.1"), date(2024, 6, 12), splits))
+        self.assertFalse(feed.check_units(d, D("1220"), u, D("1220"), date(2024, 6, 12), splits))
+        # refetched before the split took effect: no division
+        self.assertTrue(feed.check_units(d, D("1220"), u, D("1220"), date(2024, 6, 7), splits))
+        self.assertFalse(feed.check_units(d, D("1220"), u, D("122"), date(2024, 6, 7), splits))
+        # stored after the split (units_as_of on/after it): split no longer applies
+        self.assertTrue(feed.check_units(d, D("122"), date(2024, 6, 11), D("122"), date(2024, 6, 12), splits))
+        # a second split between retrievals compounds
+        two = {date(2024, 6, 10): D(10), date(2024, 6, 11): D(2)}
+        self.assertTrue(feed.check_units(d, D("1220"), u, D("61"), date(2024, 6, 12), two))
+        # tolerance is 0.5%
+        self.assertTrue(feed.check_units(d, D("100"), u, D("100.4"), date(2024, 6, 8), {}))
+        self.assertFalse(feed.check_units(d, D("100"), u, D("100.6"), date(2024, 6, 8), {}))
+
+    def test_split_crosscheck_nvda(self):
+        series, raw = _fixture_series(), _raw("NVDA", _fixture("yf_nvda_split.json"))
+        op = raw["bars"]["NVDA"]["2024-06-10"]["open"]
+        sday = date(2024, 6, 10)
+        # per-day prior snapshot, old units (units_as_of before the split)
+        self.assertTrue(feed.split_crosscheck(series["2024-06-07"] * 10, date(2024, 6, 7), sday, D(10), op))
+        # prior fetched post-split (already rescaled; units_as_of on/after the split)
+        self.assertTrue(feed.split_crosscheck(series["2024-06-07"], date(2026, 12, 28), sday, D(10), op))
+        # a recorded ratio of 2 against a real 10x move fails
+        self.assertFalse(feed.split_crosscheck(series["2024-06-07"] * 10, date(2024, 6, 7), sday, D(2), op))
+        # post-split-fetched prior: already in the open's units, ratio not re-applied; a unit mismatch
+        # (prior still in old units but labelled as retrieved after the split) is caught
+        self.assertTrue(feed.split_crosscheck(series["2024-06-07"], date(2026, 12, 28), sday, D(2), op))
+        self.assertFalse(feed.split_crosscheck(series["2024-06-07"] * 10, date(2026, 12, 28), sday, D(10), op))
+
+    def test_nan_split_is_no_split(self):
+        rows = [{"date": "2024-01-03", "Open": "1.0", "High": "1.0", "Low": "1.0", "Close": "1.0",
+                 "Dividends": "nan", "Stock Splits": "nan"}]
+        bar = feed.parse_rows(rows)["2024-01-03"]
+        self.assertEqual(bar["split"], D(1))
+        self.assertEqual(bar["dividend"], D(0))
 
 
 if __name__ == "__main__":
