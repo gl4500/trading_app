@@ -145,6 +145,16 @@ class TestStore(StoreBase):
         self.assertEqual(raw, b'{"a":[1,2],"b":{"$dec":"1.5"}}\n')
         self.assertEqual(store.read(p), {"a": [1, 2], "b": D("1.5")})
 
+    def test_canonical_bytes_equal_written_file(self):
+        """R20: canonical_bytes(obj) is exactly what write_atomic writes (also after a read round trip)."""
+        obj = {"z": [D("0.10"), None, True], "a": {"k": "v", "n": 3}}
+        p = self.root / "y.json"
+        store.write_atomic(p, obj)
+        self.assertEqual(store.canonical_bytes(obj), p.read_bytes())
+        self.assertEqual(store.canonical_bytes(store.read(p)), p.read_bytes())
+        self.assertEqual(store.canonical_bytes({"b": D("1.5"), "a": [1, 2]}),
+                         b'{"a":[1,2],"b":{"$dec":"1.5"}}\n')
+
 
 class TestLock(StoreBase):
     def test_lock_exclusive(self):

@@ -388,9 +388,48 @@ class OpenStageTests(unittest.TestCase):
         self.assertEqual(p["books"][key]["valuation"]["holdings"], 10 * w["BBB"][self.P]["close"])
         self.assertEqual([(i["symbol"], i["books"]) for i in incidents(p, "order_unfilled")], [("AAA", [key])])
         self.assertEqual([(i["symbol"], i["books"]) for i in incidents(p, "stale_mark")], [("BBB", [key])])
-        self.assertEqual(sorted(i["symbol"] for i in incidents(p, "missing_bar")), ["AAA", "BBB"])
+        # R18: the data incident affects only the book holding (BBB) or ordering (AAA) the symbol
+        self.assertEqual([(i["symbol"], i["books"]) for i in incidents(p, "missing_bar")],
+                         [("AAA", [key]), ("BBB", [key])])
         for i in p["incidents"]:
             self.assertEqual(i["session"], self.d.isoformat())
+            self.assertEqual(i["books"], [key])
+        self.assertEqual(p["notes"], [])
+
+    def test_gap_in_unheld_symbol_is_note_only(self):
+        """R18: CCC has no bar on d1 and nobody holds or orders it: a non-invalidating data_gap note,
+        no incident, no book marked. On d2 CCC crashes to 150 (would be a z <= -1.5 signal) but its
+        25-session window still has the d1 hole: no CCC entry in any A/B book, another data_gap note
+        (cause history_gap). AAA's normal signal on d2 still queues entries (positive control)."""
+        d1, d2 = fwd(self.P, 1), fwd(self.P, 2)
+        w = world(back(self.P, 30), self.P + timedelta(days=20),
+                  {("CCC", d1): None, ("CCC", d2): bar("150"), ("AAA", d2): bar("90")})
+        sn = snaps_of(w, d2)
+        p1 = engine.process_session(state_at(self.P), d1, sn)
+        self.assertEqual(p1["incidents"], [])
+        self.assertEqual(p1["notes"], [{"session": d1.isoformat(), "symbol": "CCC", "kind": "data_gap",
+                                        "cause": "missing_bar"}])
+        p2 = engine.process_session(p1, d2, sn)
+        self.assertEqual(p2["incidents"], [])
+        self.assertEqual([(n["symbol"], n["cause"]) for n in p2["notes"]], [("CCC", "history_gap")])
+        for key in AB_KEYS:
+            self.assertEqual([o["symbol"] for o in p2["books"][key]["orders"]], ["AAA"])
+
+    def test_entry_sizing_ignores_receivables(self):
+        """R16: A:base_base holds 100 CCC (bought at 200.2: cash 69980) with a 2000 dividend receivable.
+        d: AAA close 90 (z <= -3: scale 1), CCC close 200. total = cash + holdings = 69980 + 20000 =
+        89980 (receivable excluded) -> target 13497; entry cash = 69980 - R (0.37 x 2000 = 740,
+        non-qualified) = 69240, cap 65778 -> floor(13497 / 90) = 149 (with the receivable: 153)."""
+        key = "A_mr_proxy:base_base"
+        b = new_book(key, [(back(self.P, 5), "CCC", 100, "200")])
+        b.dividend_ex(back(self.P, 2), "CCC", D(20), fwd(self.P, 20))
+        st = state_at(self.P)
+        st["books"][key]["state"] = b.to_dict()
+        p = self.run_one(st, {("AAA", self.d): bar("90"), ("CCC", self.d): bar("200")})
+        v = p["books"][key]["valuation"]
+        self.assertEqual((v["cash"], v["receivables"], v["holdings"], v["R"]),
+                         (D(69980), D(2000), D(20000), D(740)))
+        self.assertEqual([(o["symbol"], o["shares"]) for o in p["books"][key]["orders"]], [("AAA", 149)])
 
     def test_stopped_book_liquidates_then_idles(self):
         """C:base_base holds 224 SPY (cash 310.4). d1 close 300: B = 310.4 + 67200 - 67.2 - 0 = 67443.2,
@@ -637,16 +676,20 @@ class RunUntilTests(unittest.TestCase):
 
     def test_overlap_units_mismatch_incident(self):
         """The first fetch refetches the last warm-up session; the vendor now reports AAA's close there
-        as 120 instead of 101 (> 0.5% off): S0 records a units_mismatch incident for AAA dated at that
-        overlap session, affecting the A and B books; processing continues from stored data."""
+        as 120 instead of 101 and SPY's as 480 instead of 400 (> 0.5% off). SPY has a pending order in
+        every C book at t0: units_mismatch incident (dated at the overlap session) on the C books.
+        AAA is neither held nor ordered: a data_gap note only (R18). Processing continues."""
         root = self.track(setup_root(WEEK))
         w = copy.deepcopy(WEEK)
         w["AAA"][WARM[-1]] = bar("120")
+        w["SPY"][WARM[-1]] = bar("480")
         engine.run_until(root, FakeFeed(w), S[0])
         p = store_mod.SessionStore(root).load(S[0])
         inc = incidents(p, "units_mismatch")
         self.assertEqual([(i["symbol"], i["session"], i["books"]) for i in inc],
-                         [("AAA", WARM[-1].isoformat(), AB_KEYS)])
+                         [("SPY", WARM[-1].isoformat(), C_KEYS)])
+        self.assertEqual(p["notes"], [{"session": WARM[-1].isoformat(), "symbol": "AAA", "kind": "data_gap",
+                                       "cause": "units_mismatch"}])
         self.assertEqual(p["books"]["A_mr_proxy:base_base"]["orders"],
                          [entry("AAA", 150, repr(-4.1560470729681676))])
 

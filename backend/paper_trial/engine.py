@@ -13,7 +13,8 @@ Session payload (``process_session``; ``SessionStore.commit`` adds "prev_sha256"
   the init keys with "session": "YYYY-MM-DD", plus
   "snapshots": {"YYYY-MM-DD": sha256 of the stored snapshot file bytes} for every snapshot the
                session could read (z-score window through the latest units_as_of, stale marks),
-  "incidents": [{"session", "symbol", "kind", "books": [book keys]}, ...], and per book
+  "incidents": [{"session", "symbol", "kind", "books": [book keys]}, ...],
+  "notes": [{"session", "symbol", "kind": "data_gap", "cause"}, ...], and per book
   {"state", "orders" (queued for the next open), "events", "valuation" (Book.Valuation fields at
    this close), "final" (T only, else None: B_T, tax_paid, cash_after, receivables, reconciled,
    final = cash_after + receivables + WITHDRAWAL)}.
@@ -26,9 +27,15 @@ Incident kinds: missing_bar (no stored bar for d), units_gap (a session between 
   snapshot's units_as_of lacks the symbol's bar: R15 conversion unsafe), split_check_failed (split
   not applied), history_gap (bar present but the 25-session z window has a hole: no signal),
   units_mismatch (overlap refetch disagrees with a stored close, R12/R14), order_unfilled,
-  stale_mark (held symbol marked at its last stored close), final_unfilled. Symbol-level data
-  incidents list every book of the arms that trade the symbol (A/B: universe, C: SPY); the
-  symbol is not traded that session (fail-closed) but processing continues (R14).
+  stale_mark (held symbol marked at its last stored close), final_unfilled. The symbol is not
+  traded (and gets no signal) that session (fail-closed) but processing continues (R14).
+  Ruling R18: a symbol-level data incident (missing_bar, units_gap, split_check_failed,
+  history_gap, units_mismatch) lists, and so invalidates, only the books that hold the symbol or
+  have a pending order in it entering the session. If no book does, it is recorded instead in
+  "notes" as {"session", "symbol", "kind": "data_gap", "cause": <kind>} (non-invalidating); the
+  symbol stays ineligible for entries in every A/B book alike until its 25-session window is
+  gap-free again (history_gap).
+Entry sizing (R16): total value = cash + marked holdings; dividend receivables are excluded.
 
 Causal order per book and session (constraints "Causal order"), in ``_run_book``:
   (1) ``_corporate``: dividend cash due, splits (Book.split + pending orders' shares x ratio,
@@ -40,6 +47,11 @@ Causal order per book and session (constraints "Causal order"), in ``_run_book``
       exits + entries; B -> entries; C -> buy SPY with received dividend cash; none at T-1) or, on T,
       ``_close_stage``: MOC sale of everything (kind "final"), pay exactly L, queue nothing.
 Prices for session d come only from feed.bar_for_session / feed.normalized_closes (R15).
+
+Crash safety (R20): a crash at any point after a fetch's snapshots are all stored replays to
+byte-identical session files. A crash BETWEEN two snapshot writes of one fetch recovers
+deterministically from what was stored, but not byte-identically to an uninterrupted run: the
+rerun fetches the rest again with a later retrieval time and another overlap session.
 """
 from __future__ import annotations
 
@@ -54,7 +66,7 @@ from paper_trial import exits, feed, signals
 from paper_trial.book import Book, Position
 from paper_trial.params import ARMS, CASES, DIV_CASH_LAG, HARD, MR_BUY_Z, MR_MIN_ROWS, WITHDRAWAL
 from paper_trial.paths import check_root, safe_path
-from paper_trial.store import Lock, SessionStore, _dumps, read, write_atomic
+from paper_trial.store import Lock, SessionStore, canonical_bytes, read, write_atomic
 
 FORMAT = 1
 SPY = "SPY"
@@ -172,9 +184,23 @@ def _market(snaps: dict, sym: str, d: date, used: set) -> tuple[_Mkt, list[str]]
     return _Mkt(b, raw["split"], raw["dividend"], z, None), kinds
 
 
-def _arm_keys(sym: str) -> list[str]:
-    arms = (_C,) if sym == SPY else (_A, _B)
-    return [k for k in BOOK_KEYS if k.split(":")[0] in arms]
+def _exposed(state: dict, sym: str) -> list[str]:
+    """Books holding sym or with a pending order in it entering the session (R18)."""
+    out = []
+    for key in BOOK_KEYS:
+        e = state["books"][key]
+        if any(p["symbol"] == sym for p in e["state"]["positions"]) or \
+                any(o["symbol"] == sym for o in e["orders"]):
+            out.append(key)
+    return out
+
+
+def _data_issue(state: dict, session: str, sym: str, kind: str, incidents: list, notes: list) -> None:
+    books = _exposed(state, sym)
+    if books:
+        incidents.append({"session": session, "symbol": sym, "kind": kind, "books": books})
+    else:
+        notes.append({"session": session, "symbol": sym, "kind": "data_gap", "cause": kind})
 
 
 def _incident(d: date, sym: str, kind: str, books: list[str]) -> dict:
@@ -184,7 +210,7 @@ def _incident(d: date, sym: str, kind: str, books: list[str]) -> dict:
 def _consumed(snaps: dict, d: date, used: set) -> dict:
     lo, hi = _window(d)[0], _units_hi(snaps, d)
     keep = {x for x in snaps if lo <= x <= hi} | used
-    return {x.isoformat(): hashlib.sha256(_dumps(snaps[x])).hexdigest() for x in sorted(keep)}
+    return {x.isoformat(): hashlib.sha256(canonical_bytes(snaps[x])).hexdigest() for x in sorted(keep)}
 
 
 # ---------------------------------------------------------------- per-book stages
@@ -325,7 +351,7 @@ def _next_orders(cx: _Ctx, v, universe: list[str], last_entry_day: bool) -> list
         return out
     if book.arm == _C:
         return out + ([_order("entry", SPY, None, None)] if cx.received > 0 else [])
-    total = v.cash + v.receivables + v.holdings
+    total = v.cash + v.holdings  # R16: receivables excluded
     for sym in universe:
         m = cx.market[sym]
         if sym in book.positions or m.bar is None or m.z is None or m.z > float(MR_BUY_Z):
@@ -380,15 +406,16 @@ def process_session(state: dict, d: date, snaps: dict) -> dict:
         raise ValueError(f"no stored snapshot for {d}")
     universe = list(state["universe"])
     incidents: list[dict] = []
+    notes: list[dict] = []
     check = snaps[d].get("overlap_check")
     for sym in (check or {}).get("mismatch", []):
-        incidents.append({"session": check["session"], "symbol": sym, "kind": "units_mismatch",
-                          "books": _arm_keys(sym)})
+        _data_issue(state, check["session"], sym, "units_mismatch", incidents, notes)
     used: set = set()
     market = {}
     for sym in universe + [SPY]:
         market[sym], kinds = _market(snaps, sym, d, used)
-        incidents.extend(_incident(d, sym, k, _arm_keys(sym)) for k in kinds)
+        for k in kinds:
+            _data_issue(state, d.isoformat(), sym, k, incidents, notes)
     last_entry_day = d >= cal.previous_sessions(T, 1)[0]
     books = {}
     for key in BOOK_KEYS:
@@ -396,7 +423,7 @@ def process_session(state: dict, d: date, snaps: dict) -> dict:
         books[key] = _run_book(cx, universe, d == T, last_entry_day)
     return {"format": FORMAT, "trial_id": state["trial_id"], "t0": state["t0"], "T": state["T"],
             "universe": universe, "session": d.isoformat(), "snapshots": _consumed(snaps, d, used),
-            "incidents": incidents, "books": books}
+            "incidents": incidents, "notes": notes, "books": books}
 
 
 # ---------------------------------------------------------------- runner

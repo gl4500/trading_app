@@ -46,7 +46,9 @@ def _hook(d: dict):
     return d
 
 
-def _dumps(obj: dict) -> bytes:
+def canonical_bytes(obj: dict) -> bytes:
+    """The exact bytes write_atomic writes for obj (sorted keys, compact separators, ASCII, tagged
+    Decimals, trailing newline); hash these to get the sha256 of a stored file."""
     return (json.dumps(obj, sort_keys=True, separators=(",", ":"),
                        ensure_ascii=True, default=_default) + "\n").encode("utf-8")
 
@@ -55,7 +57,7 @@ def write_atomic(path: Path, obj: dict) -> None:
     """Write obj to `.<stem>.tmp` beside path, fsync, then os.replace onto path."""
     path = Path(path)
     tmp = path.with_name("." + path.stem + ".tmp")
-    data = _dumps(obj)
+    data = canonical_bytes(obj)
     with open(tmp, "wb") as fh:
         fh.write(data)
         fh.flush()
