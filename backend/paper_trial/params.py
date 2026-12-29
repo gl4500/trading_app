@@ -37,3 +37,5 @@ P13_TRAIL = D("0.12")
 TRAIL_GIVEBACK = D("0.10")
 TRAIL_MIN_PNL = D(100)
 DIV_CASH_LAG = D(30)
+MR_Z_FULL = D(3)           # |z| at which entry sizing reaches the full MR_POS fraction
+ENTRY_CASH_CAP = D("0.95")  # one entry may use at most this fraction of entry cash

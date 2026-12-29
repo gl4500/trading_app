@@ -69,3 +69,6 @@ table in the same change that adds or retires a test module.
 | `paper_trial/tax.py` (FIFO lots, wash sales, dividend rate, L and R) | `test_paper_trial_tax.py` | ✅ covered |
 | `paper_trial/book.py` (fills, splits incl. cash in lieu, dividends, pure mark() vs once-per-session close() valuation C/L/R/B/NAV/DD, stop flag, pay_tax, persistence) | `test_paper_trial_book.py` | ✅ covered |
 | `paper_trial/exits.py` (stop fill rule, P13 level and exit reason vs verbatim e1_sim oracle in `tests/fixtures/paper_trial/e1_sim_p13_oracle.py`, Arm A levels, MR signal exit) | `test_paper_trial_exits.py` | ✅ covered |
+| `paper_trial/calendar.py` (NYSE holidays vs live `_nyse_holidays` 2026-2030, sessions, trial end) | `test_paper_trial_signals.py` | ✅ covered |
+| `paper_trial/signals.py` (20-close z-score and z_trend vs `MeanReversionAgent._calculate_zscore`, entry sizing) | `test_paper_trial_signals.py` | ✅ covered |
+| `paper_trial/feed.py` (yfinance parser to the observed convention, as-observed snapshots, split-normalized closes; real-source fixtures `yf_nvda_split.json`, `yf_spy_div.json`) | `test_paper_trial_feed.py` | ✅ covered |
