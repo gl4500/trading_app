@@ -534,24 +534,31 @@ def run_until(root: Path, feed_source, today: date) -> list[date]:
     Raises DataUnavailable (before processing anything) when a due session is unpublished."""
     root = check_root(root)
     with Lock(root):
-        sessions = SessionStore(root)
-        sessions.remove_orphans()
-        init = load_init(root)
-        t0, T = date.fromisoformat(init["t0"]), date.fromisoformat(init["T"])
-        done = sessions.processed()
-        if done != cal.sessions_between(t0, T)[:len(done)]:
-            raise RuntimeError("stored sessions are not a gap-free prefix of the trial")
-        todo = cal.sessions_between(t0, min(today, T))[len(done):]
-        if not todo:
-            return []
-        _fetch_missing(root, feed_source, list(init["universe"]) + [SPY], todo)
-        snaps = {x: feed.load_snapshot(root, x) for x in feed.stored_sessions(root)}
-        state = sessions.load(done[-1]) if done else init
-        out = []
-        for x in todo:
-            if x not in snaps:
-                break
-            sessions.commit(x, process_session(state, x, snaps))
-            state = sessions.load(x)
-            out.append(x)
-        return out
+        return run_locked(root, feed_source, today)
+
+
+def run_locked(root: Path, feed_source, today: date) -> list[date]:
+    """run_until's body for a caller that already holds the run lock (the CLI holds it across its
+    integrity checks and the run, so no other runner can interleave)."""
+    root = check_root(root)
+    sessions = SessionStore(root)
+    sessions.remove_orphans()
+    init = load_init(root)
+    t0, T = date.fromisoformat(init["t0"]), date.fromisoformat(init["T"])
+    done = sessions.processed()
+    if done != cal.sessions_between(t0, T)[:len(done)]:
+        raise RuntimeError("stored sessions are not a gap-free prefix of the trial")
+    todo = cal.sessions_between(t0, min(today, T))[len(done):]
+    if not todo:
+        return []
+    _fetch_missing(root, feed_source, list(init["universe"]) + [SPY], todo)
+    snaps = {x: feed.load_snapshot(root, x) for x in feed.stored_sessions(root)}
+    state = sessions.load(done[-1]) if done else init
+    out = []
+    for x in todo:
+        if x not in snaps:
+            break
+        sessions.commit(x, process_session(state, x, snaps))
+        state = sessions.load(x)
+        out.append(x)
+    return out

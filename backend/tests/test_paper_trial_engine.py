@@ -742,6 +742,19 @@ class RunUntilTests(unittest.TestCase):
             self.assertEqual(pa["books"], pb["books"])
             self.assertEqual(pa["incidents"], pb["incidents"])
 
+    def test_run_locked_under_callers_lock(self):
+        """Task 6: run_locked is run_until's body for a caller already holding the lock: it processes
+        the same sessions with byte-identical files and leaves the caller's lock in place."""
+        ref = self.track(setup_root(WEEK))
+        engine.run_until(ref, FakeFeed(WEEK), S[2])
+        root = self.track(setup_root(WEEK))
+        with store_mod.Lock(root):
+            self.assertEqual(engine.run_locked(root, FakeFeed(WEEK), S[2]), S[:3])
+            self.assertTrue((root / "lock").exists())
+            with self.assertRaises(store_mod.LockHeld):
+                engine.run_until(root, FakeFeed(WEEK), S[3])
+        self.assertEqual(session_files(root), session_files(ref))
+
     def test_later_snapshots_do_not_change_result(self):
         """Deciding S0 from snapshots through S0 equals deciding it with later snapshots stored too,
         including an AAA 2:1 split at S2 (after S0's units_as_of): the payload is identical."""
