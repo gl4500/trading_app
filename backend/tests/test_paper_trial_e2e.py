@@ -362,15 +362,11 @@ def at(d: date, hour: int = 20):
     return lambda: datetime(d.year, d.month, d.day, hour, 0, tzinfo=NY)
 
 
-LIVE_STATE = ("trading.db",)  # the live app's database files (trading.db, -wal, -shm, ...)
-
-
 def tree_stat(top: Path, skip: Path) -> dict:
-    """(size, mtime_ns) of every file the runner could plausibly write outside its root: everything
-    under backend/paper_trial/ and backend/tests/ (except __pycache__ folders and skip), plus the files
-    directly in the process cwd other than the live app's database and log files. The rest of backend/
-    (trading.db, logs/, data/ caches) is deliberately not compared: a live backend may write there
-    while this test runs in the main checkout."""
+    """(size, mtime_ns) of every file under backend/paper_trial/ and backend/tests/ (except __pycache__
+    folders and skip): the code and test trees the runner could plausibly write to outside its root.
+    The rest of backend/ (trading.db, logs/, data/ caches, learning.json, ...) is deliberately not
+    compared: a live backend may rewrite it while this test runs in the main checkout."""
     out = {}
     for sub in (top / "paper_trial", top / "tests"):
         for dirpath, dirnames, filenames in os.walk(sub):
@@ -379,11 +375,13 @@ def tree_stat(top: Path, skip: Path) -> dict:
                 p = Path(dirpath, n)
                 st = p.stat()
                 out[str(p)] = (st.st_size, st.st_mtime_ns)
-    for p in Path.cwd().iterdir():
-        if p.is_file() and not p.name.startswith(LIVE_STATE) and p.suffix != ".log":
-            st = p.stat()
-            out[str(p)] = (st.st_size, st.st_mtime_ns)
     return out
+
+
+def cwd_names() -> set[str]:
+    """Names directly in the process cwd: a stray file the runner writes there shows up as a new name
+    (modification times are not compared, since live state files may sit in the cwd)."""
+    return {p.name for p in Path.cwd().iterdir()}
 
 
 class ScriptDesign(unittest.TestCase):
@@ -419,6 +417,7 @@ class FullYear(unittest.TestCase):
 
     def test_full_year_scripted(self):
         before = tree_stat(BACKEND, self.base)
+        names_before = cwd_names()
         feed = ScriptFeed()
         committed: list[date] = []
         real_commit = store_mod.SessionStore.commit
@@ -477,6 +476,7 @@ class FullYear(unittest.TestCase):
 
         after = tree_stat(BACKEND, self.base)
         self.assertEqual(after, before)  # no runner-writable file outside the temp root changed
+        self.assertEqual(cwd_names() - names_before, set())  # no new entry directly in the cwd
         self.assertFalse((BACKEND / "data" / "paper_trial").exists())
 
 
