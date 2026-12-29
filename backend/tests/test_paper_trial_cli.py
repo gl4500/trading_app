@@ -140,7 +140,7 @@ class InitTests(_Roots):
         rec = store.read(self.root / "start_record.json")
         self.assertEqual(set(rec["code"]), {p.name for p in PKG.glob("*.py")})
         for name, sha in rec["code"].items():
-            self.assertEqual(sha, start_record.sha256_file(PKG / name))
+            self.assertEqual(sha, start_record.sha256_code(PKG / name))
         self.assertEqual(rec["universe"]["sha256"], start_record.sha256_file(self.universe))
         self.assertEqual(rec["universe"]["symbols"], SYMS)
         self.assertEqual(rec["init_sha256"], start_record.sha256_file(self.root / "init.json"))
@@ -780,6 +780,105 @@ class IntegrityMutationKills(_Roots):
         path.write_bytes(b'{"session": "%s"}\n' % S[1].isoformat().encode())
         v = verdict.verdict(self.root)
         self.assertTrue(any(p.startswith("payloads not computable") for p in v["integrity_problems"]), v)
+
+
+class TimedFeed(FakeFeed):
+    """FakeFeed retrieved at a scripted time (as production: the clock of the run), and with symbols
+    that return zero rows for the whole request (`empty`)."""
+
+    def __init__(self, retrieved: str, empty: tuple = ()) -> None:
+        super().__init__()
+        self.retrieved, self.empty = retrieved, set(empty)
+
+    def fetch(self, symbols, start, end):
+        raw = super().fetch(symbols, start, end)
+        raw["retrieved_utc"] = self.retrieved
+        for s in self.empty:
+            raw["bars"][s] = {}
+        return raw
+
+
+class FinalFixCliTests(_Roots):
+    """Final-review fix wave: C-1 (R33), I-1 (R34), I-2 (R35), cmd_status lock race."""
+
+    def session_incidents(self) -> list:
+        sto = store.SessionStore(self.root)
+        return [i for d in sto.processed() for i in sto.load(d)["incidents"]]
+
+    def test_next_morning_catch_up_waits_for_evening(self):
+        """The reviewer's C-1 scenario: init, run for 2027-01-04 at 19:00 ET (retrieved then); the next
+        run is 2027-01-06 09:00 ET (retrieval 14:00 UTC) and catches up 2027-01-05. Exit 4, message
+        "rerun after 18:00 ET", no snapshot or session file for 2027-01-05, no validity incident in any
+        session (the exit-4 incidents file is a data_unavailable record, not a session incident). The
+        same evening (19:00 ET) the run processes 01-05 and 01-06; a Saturday run then processes
+        01-07 and 01-08; no session carries an incident."""
+        self.init()
+        code, out = run_cli(["run", "--root", str(self.root)], TimedFeed("2027-01-05T00:00:00+00:00"),
+                            at(S[0], 19))
+        self.assertEqual(code, 0, out)
+        sessions_before = files_in(self.root, "sessions")
+        code, out = run_cli(["run", "--root", str(self.root)], TimedFeed("2027-01-06T14:00:00+00:00"),
+                            at(S[2], 9))
+        self.assertEqual(code, 4, out)
+        self.assertIn("rerun after 18:00 ET", out)
+        self.assertNotIn(f"{S[1].isoformat()}.json", files_in(self.root, "data"))
+        self.assertEqual(files_in(self.root, "sessions"), sessions_before)
+        self.assertEqual(self.session_incidents(), [])
+        self.assertEqual([json.loads(b)["kind"] for b in files_in(self.root, "incidents").values()],
+                         ["data_unavailable"])
+        code, out = run_cli(["run", "--root", str(self.root)], TimedFeed("2027-01-07T00:00:00+00:00"),
+                            at(S[2], 19))
+        self.assertEqual(code, 0, out)
+        code, out = run_cli(["run", "--root", str(self.root)], TimedFeed("2027-01-09T15:00:00+00:00"),
+                            at(date(2027, 1, 9), 10))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(store.SessionStore(self.root).processed(), S[:5])
+        self.assertEqual(self.session_incidents(), [])
+
+    def test_symbol_with_zero_rows_is_retryable_exit_4(self):
+        """I-1: BBB had a bar in the stored overlap session but returns zero rows -> exit 4, nothing
+        stored or committed; the next run with BBB back processes the session."""
+        self.init()
+        self.assertEqual(self.run_to(S[0])[0], 0)
+        data, sessions = files_in(self.root, "data"), files_in(self.root, "sessions")
+        code, out = self.run_to(S[1], TimedFeed(f"{S[1].isoformat()}T22:00:00+00:00", empty=("BBB",)))
+        self.assertEqual(code, 4, out)
+        self.assertIn("BBB", out)
+        self.assertEqual(files_in(self.root, "data"), data)
+        self.assertEqual(files_in(self.root, "sessions"), sessions)
+        self.assertEqual(self.run_to(S[1])[0], 0)
+        self.assertEqual(store.SessionStore(self.root).processed(), S[:2])
+
+    def test_code_hash_ignores_line_endings(self):
+        """I-2 / R35: a CRLF copy and an LF copy of the same source hash equal (code hashes are taken over
+        LF-normalised bytes); a content change still changes the hash."""
+        lf = self.base / "lf" / "mod.py"
+        crlf = self.base / "crlf" / "mod.py"
+        for p in (lf, crlf):
+            p.parent.mkdir()
+        lf.write_bytes(b"x = 1\ny = 2\n")
+        crlf.write_bytes(b"x = 1\r\ny = 2\r\n")
+        self.assertEqual(start_record.code_hashes(lf.parent), start_record.code_hashes(crlf.parent))
+        crlf.write_bytes(b"x = 1\r\ny = 3\r\n")
+        self.assertNotEqual(start_record.code_hashes(lf.parent), start_record.code_hashes(crlf.parent))
+
+    def test_status_survives_lock_vanishing(self):
+        """The lock exists when status checks but is released before it is read: status still exits 0
+        and reports no lock (like _lock_message, never a FileNotFoundError traceback)."""
+        self.init()
+        (self.root / "lock").write_text("pid 1", encoding="utf-8")
+        real = Path.read_text
+
+        def vanish(path, *a, **kw):
+            if path.name == "lock":
+                path.unlink(missing_ok=True)
+                raise FileNotFoundError(str(path))
+            return real(path, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", vanish):
+            code, out = run_cli(["status", "--root", str(self.root)])
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(json.loads(out)["lock"])
 
 
 if __name__ == "__main__":

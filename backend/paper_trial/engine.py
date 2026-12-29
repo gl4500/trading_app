@@ -474,10 +474,13 @@ def process_session(state: dict, d: date, snaps: dict) -> dict:
 # ---------------------------------------------------------------- runner
 
 class DataUnavailable(RuntimeError):
-    """A due session has no published bars yet; nothing was stored or committed (R22)."""
+    """A due session cannot be stored yet: no published bars (R22), a fetch retrieved on the date of
+    a later session that has no stored snapshot (R33), or a symbol returning zero rows that had an
+    overlap bar (R34). Nothing was
+    stored or committed; the run is retried later."""
 
-    def __init__(self, session: date) -> None:
-        super().__init__(f"no bars published for session {session.isoformat()}")
+    def __init__(self, session: date, detail: str | None = None) -> None:
+        super().__init__(detail or f"no bars published for session {session.isoformat()}")
         self.session = session
 
 
@@ -506,7 +509,11 @@ def _fetch_missing(root: Path, source, symbols: list[str], todo: list[date]) -> 
     """Fetch every unstored session of todo in one request that also covers the latest stored
     session before them (overlap); store every snapshot before any is processed. R22: if any
     needed session has no bar at all (vendor not yet published), nothing from the fetch is stored
-    and DataUnavailable is raised (retried on the next run)."""
+    and DataUnavailable is raised (retried on the next run). The same holds (R33) when the fetch was
+    retrieved on a date that leaves a later session without a stored snapshot (its prices are in
+    units that may include that session's split, which is not yet known: e.g. a catch-up at 09:00 ET
+    the next session morning; rerun after 18:00 ET), and (R34) when a symbol returns zero rows for
+    the whole request although it has a bar in the stored overlap session (a hidden vendor error)."""
     stored = feed.stored_sessions(root)
     need = [x for x in todo if x not in stored]
     if not need:
@@ -514,9 +521,22 @@ def _fetch_missing(root: Path, source, symbols: list[str], todo: list[date]) -> 
     before = [x for x in stored if x < need[0]]
     overlap = before[-1] if before else None
     raw = source.fetch(symbols, overlap or need[0], need[-1])
+    units = feed.units_as_of(raw["retrieved_utc"])
+    later = [x for x in cal.sessions_between(need[-1] + timedelta(days=1), units) if x not in stored]
+    if later:
+        raise DataUnavailable(need[-1], (
+            f"fetch for session {need[-1].isoformat()} was retrieved on {units.isoformat()}, the date of "
+            f"later session {later[0].isoformat()}, which has no stored snapshot (its split units are not "
+            "yet known); nothing stored: rerun after 18:00 ET"))
     check = None
     if overlap is not None:
-        check = _overlap_check(feed.load_snapshot(root, overlap), raw, overlap, symbols)
+        old = feed.load_snapshot(root, overlap)
+        empty = sorted(s for s in symbols if s in old["bars"] and not raw["bars"].get(s))
+        if empty:
+            raise DataUnavailable(need[0], (
+                f"vendor returned zero rows for {', '.join(empty)} (each has a bar in stored session "
+                f"{overlap.isoformat()}); retryable feed failure, nothing stored: rerun later"))
+        check = _overlap_check(old, raw, overlap, symbols)
     snaps = [feed.snapshot_for_session(raw, x) for x in need]
     for x, snap in zip(need, snaps):
         if not snap["bars"]:

@@ -5,7 +5,9 @@ before the warm-up's last session closed, invalid universe); 2 integrity refusal
 root; run when any integrity check fails, including malformed data of any exception type, or when
 processing fails after integrity passed; report when integrity problems were found); 3 run lock held
 (run, and report, which holds the lock while computing); 4 data unavailable (a due session, or a
-warm-up session at init, has no published bars; or the feed raised during run or init). Exits 2 and 4
+warm-up session at init, has no published bars; or the feed raised during run or init; or a fetch
+cannot be stored yet: retrieved on a later session's date, R33 "rerun after 18:00 ET", or a symbol
+returned zero rows although it has a bar in the stored overlap session, R34). Exits 2 and 4
 from run, and feed errors at init, write a new incidents/<utc>.json. `report` lists incidents/*.json
 (count, kinds, names) without changing validity (whether a past refusal invalidates: operator).
 
@@ -209,10 +211,18 @@ def cmd_run(args, feed, clock) -> int:
         lock.__exit__(None, None, None)
 
 
-def _lock_message(root: Path) -> str:
+def _lock_text(root: Path) -> str | None:
+    """The lock file's contents, or None if there is none (also when it is released between a
+    check and the read)."""
     try:
-        text = safe_path(root, "lock").read_text(encoding="utf-8", errors="replace")
+        return safe_path(root, "lock").read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
+        return None
+
+
+def _lock_message(root: Path) -> str:
+    text = _lock_text(root)
+    if text is None:
         return "lock was held when checked but vanished before it could be read; rerun"
     return f"lock held (another run, or a stale lock: `unlock` after checking): {text}"
 
@@ -225,14 +235,13 @@ def cmd_status(args, feed, clock) -> int:
         print(f"no trial at {root}", file=sys.stderr)
         return EXIT_USAGE
     done = verdict.processed_sessions(root)
-    lock = safe_path(root, "lock")
     inc = safe_path(root, "incidents")
     t0, T = date.fromisoformat(init["t0"]), date.fromisoformat(init["T"])
     rest = cal.sessions_between(t0, T)[len(done):]
     _print({"trial_id": init["trial_id"], "t0": init["t0"], "T": init["T"], "processed": len(done),
             "last_session": done[-1].isoformat() if done else None,
             "next_session": rest[0].isoformat() if rest else None,
-            "lock": lock.read_text(encoding="utf-8", errors="replace") if lock.exists() else None,
+            "lock": _lock_text(root),
             "incident_files": len(list(inc.glob("*.json"))) if inc.is_dir() else 0,
             "start_record": safe_path(root, start_record.REL).exists()})
     return EXIT_OK

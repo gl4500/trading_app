@@ -1252,5 +1252,85 @@ class RunUntilTests(unittest.TestCase):
                          [entry("AAA", 150, repr(-4.1560470729681676))])
 
 
+class TimedFeed(FakeFeed):
+    """FakeFeed with a scripted retrieval time (units_as_of = its New York date) and symbols that
+    return zero rows for the whole request (`empty`), as yfinance does when it hides an error."""
+
+    def __init__(self, w: dict, retrieved: str | None = None, empty: tuple = ()) -> None:
+        super().__init__(w)
+        self.retrieved, self.empty = retrieved, set(empty)
+
+    def fetch(self, symbols, start, end):
+        raw = super().fetch(symbols, start, end)
+        if self.retrieved is not None:
+            raw["retrieved_utc"] = self.retrieved
+        for s in self.empty:
+            raw["bars"][s] = {}
+        return raw
+
+
+class FinalFixEngineTests(unittest.TestCase):
+    """Final-review fix wave: C-1 (R33) and I-1 (R34)."""
+
+    def tearDown(self):
+        for r in getattr(self, "roots", []):
+            shutil.rmtree(r, ignore_errors=True)
+
+    def track(self, root):
+        self.roots = getattr(self, "roots", []) + [root]
+        return root
+
+    def test_next_morning_fetch_is_not_stored(self):
+        """C-1 / R33: S1 fetched at 09:00 ET on S2 (14:00 UTC): units_as_of = S2, a later session with
+        no stored snapshot, so the prices cannot be put into S1 units. Nothing is stored or committed;
+        DataUnavailable names S1 and says to rerun after 18:00 ET. A rerun retrieved at 19:00 ET on S1
+        (00:00 UTC on S2) processes S1 with the same incidents as an end-of-day run (none of kind
+        units_gap)."""
+        ref = self.track(setup_root(WEEK))
+        engine.run_until(ref, FakeFeed(WEEK), S[1])
+        root = self.track(setup_root(WEEK))
+        engine.run_until(root, FakeFeed(WEEK), S[0])
+        data, sess = data_files(root), session_files(root)
+        with self.assertRaises(engine.DataUnavailable) as cm:
+            engine.run_until(root, TimedFeed(WEEK, f"{S[2].isoformat()}T14:00:00+00:00"), S[1])
+        self.assertEqual(cm.exception.session, S[1])
+        self.assertIn("18:00 ET", str(cm.exception))
+        self.assertEqual(data_files(root), data)
+        self.assertEqual(session_files(root), sess)
+        self.assertFalse((root / "lock").exists())
+        self.assertEqual(engine.run_until(root, TimedFeed(WEEK, f"{S[2].isoformat()}T00:00:00+00:00"), S[1]),
+                         [S[1]])
+        p1 = store_mod.SessionStore(root).load(S[1])
+        self.assertEqual(incidents(p1, "units_gap"), [])
+        self.assertEqual(p1["incidents"], store_mod.SessionStore(ref).load(S[1])["incidents"])
+
+    def test_non_session_day_retrieval_is_stored(self):
+        """A fetch retrieved on a non-session day after the last due session (Saturday 2027-01-09,
+        10:00 ET) leaves no session in between: stored and processed normally (S1..S4)."""
+        root = self.track(setup_root(WEEK))
+        engine.run_until(root, FakeFeed(WEEK), S[0])
+        self.assertEqual(engine.run_until(root, TimedFeed(WEEK, "2027-01-09T15:00:00+00:00"), S[4]), S[1:5])
+        for d in S[1:5]:
+            self.assertEqual(incidents(store_mod.SessionStore(root).load(d), "units_gap"), [])
+
+    def test_symbol_with_zero_rows_that_had_an_overlap_bar_is_retryable(self):
+        """I-1 / R34: BBB has a bar in the stored overlap session (S0) but returns zero rows for the whole
+        refetch [S0, S1] (a hidden vendor error): DataUnavailable, nothing stored or committed. A rerun
+        with BBB back processes S1. A gap inside a non-empty response stays an R18 gap (no raise)."""
+        root = self.track(setup_root(WEEK))
+        engine.run_until(root, FakeFeed(WEEK), S[0])
+        data, sess = data_files(root), session_files(root)
+        with self.assertRaises(engine.DataUnavailable) as cm:
+            engine.run_until(root, TimedFeed(WEEK, empty=("BBB",)), S[1])
+        self.assertEqual(cm.exception.session, S[1])
+        self.assertIn("BBB", str(cm.exception))
+        self.assertEqual(data_files(root), data)
+        self.assertEqual(session_files(root), sess)
+        w = copy.deepcopy(WEEK)
+        del w["BBB"][S[1]]
+        self.assertEqual(engine.run_until(root, FakeFeed(w), S[1]), [S[1]])
+        self.assertNotIn("BBB", feed.load_snapshot(root, S[1])["bars"])
+
+
 if __name__ == "__main__":
     unittest.main()

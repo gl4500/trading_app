@@ -3,8 +3,9 @@
 
 Fields: format; created_utc; git {head: SHA or "unknown", paper_trial_clean: bool | None} (recorded
 only: a later commit elsewhere in the repo does not fail verification, the code hashes do);
-code {"<name>.py": sha256} for every backend/paper_trial/*.py; universe {source, sha256, symbols}
-(the file is copied byte for byte to <root>/universe.txt); init_sha256; data {session: sha256} of
+code {"<name>.py": sha256} for every backend/paper_trial/*.py, taken over LF-normalised bytes
+(CRLF replaced by LF, R35: the hash identifies the code, not the checkout's line endings);
+universe {source, sha256, symbols} (the file is copied byte for byte to <root>/universe.txt); init_sha256; data {session: sha256} of
 every snapshot stored at init (the warm-up set); params (every constant of params.py, as strings);
 design_sha256; p13_source_sha; python (platform.python_version()); libraries {name: version | None}
 via importlib.metadata; t0; T; labels; exceptions (documented MR-proxy differences from live);
@@ -75,8 +76,13 @@ def parse_universe(path: Path) -> list[str]:
     return out
 
 
+def sha256_code(path: Path) -> str:
+    """sha256 of a source file with CRLF replaced by LF (R35)."""
+    return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def code_hashes(pkg_dir: Path = PKG_DIR) -> dict[str, str]:
-    return {p.name: sha256_file(p) for p in sorted(pkg_dir.glob("*.py"))}
+    return {p.name: sha256_code(p) for p in sorted(pkg_dir.glob("*.py"))}
 
 
 def params_fingerprint() -> dict:
