@@ -196,25 +196,26 @@ class TestSplits(unittest.TestCase):
 class TestDividends(unittest.TestCase):
     def test_dividend_receivable_then_cash(self):
         """Buy 100 @50 (cash 84,995). Ex day(2) 0.50/sh -> receivable 50, due day(32).
-        Day 2, close 50: div tax non-qualified 0.37 x 50 = 18.5 = R; hypo -10 ->
-        L = 0.37 x -10 + 18.5 = 14.8; B = 84,995 + 50 + 5,000 - 5 - 14.8 = 90,025.2;
+        Day 2, close 50: div tax non-qualified 0.37 x 50 = 18.5 = R; hypo 100 x (49.95 - 50.05) = -10
+        -> L = max(0, 0.37 x -10) + 18.5 = 18.5 (ruling R37: the loss does not offset dividend tax);
+        B = 84,995 + 50 + 5,000 - 5 - 18.5 = 90,021.5;
         entry cash = 84,995 - 18.5 = 84,976.5. day(31): nothing due. day(32): +50 cash
-        (85,045), receivable 0; held 31 days < 61 -> still non-qualified, L 14.8;
-        B = 85,045 + 5,000 - 5 - 14.8 = 90,025.2; entry cash 85,045 - 18.5 = 85,026.5."""
+        (85,045), receivable 0; held 31 days < 61 -> still non-qualified, L 18.5;
+        B = 85,045 + 5,000 - 5 - 18.5 = 90,021.5; entry cash 85,045 - 18.5 = 85,026.5."""
         b = new_book()
         b.fill(day(1), "X", "buy", 100, D(50))
         b.dividend_ex(day(2), "X", D("0.50"), day(32))
         v = b.close(day(2), {"X": D(50)})
         self.assertEqual(v.receivables, D(50))
         self.assertEqual(v.R, D("18.5"))
-        self.assertEqual(v.L, D("14.8"))
-        self.assertEqual(v.B, D("90025.2"))
+        self.assertEqual(v.L, D("18.5"))
+        self.assertEqual(v.B, D("90021.5"))
         self.assertEqual(v.entry_cash, D("84976.5"))
         self.assertEqual(b.dividend_cash(day(31)), D(0))
         self.assertEqual(b.dividend_cash(day(32)), D(50))
         v = b.close(day(32), {"X": D(50)})
         self.assertEqual((v.cash, v.receivables), (D(85045), D(0)))
-        self.assertEqual(v.B, D("90025.2"))
+        self.assertEqual(v.B, D("90021.5"))
         self.assertEqual(v.entry_cash, D("85026.5"))
 
     def test_dividend_on_unheld_symbol_is_noop(self):

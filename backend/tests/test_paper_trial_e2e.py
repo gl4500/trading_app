@@ -290,8 +290,8 @@ def ledger_ab(arm: str, case: str) -> dict:
 
 def ledger_c(case: str) -> dict:
     """Arm C: SPY with all entry cash at t0's open; dividends receivable for 30 sessions, then
-    reinvested at the next open; MOC sale at T; tax = ST on the (negative) realized result plus the
-    dividend tax by the qualification rule, floored at 0."""
+    reinvested at the next open; MOC sale at T; tax = ST on the (negative) realized result floored at
+    0, plus the dividend tax by the qualification rule (ruling R37: a loss never offsets it)."""
     c, st, qual, nonq = CASE[case]
     buy_px, sell_px = SPY_PX * (1 + c), SPY_PX * (1 - c)
     cash, lots, divs, receivable = D(90000), [], [], {}
@@ -332,7 +332,7 @@ def ledger_c(case: str) -> dict:
             continue
         shares = sum((n for _, n in lots), ZERO)
         realized = shares * sell_px - sum((n * buy_px for _, n in lots), ZERO)
-        tax = max(ZERO, st * realized + div_tax(d, d))
+        tax = max(ZERO, st * realized) + div_tax(d, d)  # R37: a capital loss never offsets dividend tax
         cash += shares * sell_px
         return {"final": cash - tax + sum(receivable.values(), ZERO) + D(10000), "shares": shares}
     raise AssertionError("unreachable")

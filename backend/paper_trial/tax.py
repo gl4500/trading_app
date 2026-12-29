@@ -32,12 +32,13 @@ Definitions (all rates from the ``Case``; every gain is short-term):
   still held with fewer than 61 days so far is non-qualified (conservative:
   it can only switch once the days are reached); days already reached are
   final, since days only accumulate. Holding periods ignore wash tacking.
-* ``R`` = max(0, st_rate x realized_net + div_tax). It is always the gross
+* ``R`` = max(0, st_rate x realized_net) + div_tax. It is always the gross
   reserve and ignores ``tax_paid`` entirely.
-* ``L`` = max(0, max(0, st_rate x (realized_net + hypo) + div_tax)
+* ``L`` = max(0, max(0, st_rate x (realized_net + hypo)) + div_tax
   - tax_paid), where hypo = sum over open lots of
   shares x (marks_net[symbol] - basis_per_share). Losses offset gains across
-  tickers; no benefit below zero.
+  tickers; no benefit below zero: the capital part floors at zero before the
+  dividend tax is added, so a net loss never offsets dividend tax (ruling R37).
 """
 from __future__ import annotations
 
@@ -310,7 +311,9 @@ def compute_tax(
             hypo += lot.shares * (marks_net[sym] - lot.basis)
             key = (sym, lot.acquired, lot.basis)
             merged[key] = merged.get(key, _ZERO) + lot.shares
-    reserve = max(_ZERO, case.st_rate * realized + div_tax)
-    total = max(_ZERO, case.st_rate * (realized + hypo) + div_tax)
+    # Ruling R37 (design v3 3.3): a net short-term loss gives no tax benefit, so the capital part
+    # floors at zero before the dividend tax is added; a loss never offsets dividend tax.
+    reserve = max(_ZERO, case.st_rate * realized) + div_tax
+    total = max(_ZERO, case.st_rate * (realized + hypo)) + div_tax
     out = tuple(Lot(s, n, b, a) for (s, a, b), n in sorted(merged.items()))
     return TaxResult(realized, div_tax, reserve, max(_ZERO, total - tax_paid), out)

@@ -440,5 +440,63 @@ class TestMutationKills(unittest.TestCase):
         self.assertEqual(r.div_tax, D(0))
 
 
+class TestLossDoesNotOffsetDividendTax(unittest.TestCase):
+    """Ruling R37 (Codex PR137 R1, design v3 3.3): a net short-term loss gives no tax benefit, so the
+    capital part floors at zero BEFORE the dividend tax is added:
+      R = max(0, st x realized) + div_tax;  L = max(0, max(0, st x (realized + hypo)) + div_tax - paid).
+    Fixture: X 10 sh bought day 0 at 100 (mark 100, hypo 0), dividend 100 on 10 sh, ex day 70, as of
+    day 200: window day 10..130 = 121 days >= 61 -> qualified. Y: 10 sh at 200.
+    Expected values below are hand-computed from the rates, never copied from compute_tax output."""
+
+    RATES = {"base_base": (D("0.20"), D("0.37")), "base_adverse": (D("0.25"), D("0.42"))}
+
+    def calc(self, case, trades, divs, marks, as_of=day(200), paid="0"):
+        return compute_tax(list(trades), list(divs), CASES[case], marks, as_of, D(paid))
+
+    def test_realized_loss_plus_qualified_dividend(self):
+        """Codex example: realized -1,000 (Y 10 sh 200 -> 100) + 100 qualified dividends.
+        Base: 0.20 x 100 = 20 (old formula: max(0, -370 + 20) = 0). Adverse: 0.25 x 100 = 25."""
+        trades = [buy(0, "X", 10, 100), buy(1, "Y", 10, 200), sell(2, "Y", 10, 100)]
+        divs = [Div(day(70), "X", D(100), 10)]
+        for case, want in (("base_base", D(20)), ("base_adverse", D(25))):
+            with self.subTest(case=case):
+                r = self.calc(case, trades, divs, {"X": D(100)})
+                self.assertEqual(r.realized_net, D(-1000))
+                self.assertEqual(r.div_tax, want)
+                self.assertEqual(r.R, want)
+                self.assertEqual(r.L, want)
+                self.assertEqual(self.calc(case, trades, divs, {"X": D(100)}, paid="5").L, want - 5)
+
+    def test_hypothetical_loss_plus_qualified_dividend(self):
+        """Realized 0; Y 10 sh bought 200 still open, marked 100 -> hypo -1,000. R = 0 + div_tax;
+        L = max(0, st x -1,000) + div_tax = div_tax (old formula: L = max(0, -370 + 20) = 0)."""
+        trades = [buy(0, "X", 10, 100), buy(1, "Y", 10, 200)]
+        divs = [Div(day(70), "X", D(100), 10)]
+        for case, want in (("base_base", D(20)), ("base_adverse", D(25))):
+            with self.subTest(case=case):
+                r = self.calc(case, trades, divs, {"X": D(100), "Y": D(100)})
+                self.assertEqual(r.realized_net, D(0))
+                self.assertEqual((r.R, r.L), (want, want))
+
+    def test_loss_plus_nonqualified_dividend(self):
+        """X bought day 69, ex day 70, as of day 100: 31 days < 61 -> non-qualified.
+        Base 0.37 x 100 = 37; adverse 0.42 x 100 = 42; with realized -1,000 and with hypo -1,000."""
+        divs = [Div(day(70), "X", D(100), 10)]
+        realized = [buy(1, "Y", 10, 200), sell(2, "Y", 10, 100), buy(69, "X", 10, 100)]
+        hypo = [buy(1, "Y", 10, 200), buy(69, "X", 10, 100)]
+        for case, want in (("base_base", D(37)), ("base_adverse", D(42))):
+            for name, trades in (("realized", realized), ("hypo", hypo)):
+                with self.subTest(case=case, loss=name):
+                    r = self.calc(case, trades, divs, {"X": D(100), "Y": D(100)}, as_of=day(100))
+                    self.assertEqual(r.div_tax, want)
+                    self.assertEqual((r.R, r.L), (want, want))
+
+    def test_gain_still_adds_to_dividend_tax(self):
+        """Control: realized +1,000 (Y 10 sh 100 -> 200) + 100 qualified: base 370 + 20 = 390."""
+        trades = [buy(0, "X", 10, 100), buy(1, "Y", 10, 100), sell(2, "Y", 10, 200)]
+        r = self.calc("base_base", trades, [Div(day(70), "X", D(100), 10)], {"X": D(100)})
+        self.assertEqual((r.R, r.L), (D(390), D(390)))
+
+
 if __name__ == "__main__":
     unittest.main()

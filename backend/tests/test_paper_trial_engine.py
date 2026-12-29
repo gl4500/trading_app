@@ -572,8 +572,9 @@ class TerminalTests(unittest.TestCase):
         """T = 2027-03-31; state at T-3. C:base_base holds 100 SPY bought at T-10 (400.4; cash 49960);
         SPY ex-dividend 2 at T-2 -> receivable 200 due 30 sessions later (after T). At T: sold at
         399.6 (realized -80); the dividend shares were held < 61 days -> non-qualified 0.37 x 200 = 74;
-        tax = 0.37 x -80 + 74 = 44.4. cash_after = 49960 + 39960 - 44.4 = 89875.6; + 200 = 90075.6
-        = B_T (49960 + 200 + 40000 - 40 - 44.4); FINAL = 100075.6.
+        tax = max(0, 0.37 x -80) + 74 = 74 (ruling R37: the loss does not offset dividend tax).
+        cash_after = 49960 + 39960 - 74 = 89846; + 200 = 90046 = B_T (49960 + 200 + 40000 - 40 - 74);
+        FINAL = 100046.
         C:base_adverse is stopped, holds nothing, and carries an earlier receivable of 100 (ex T-25,
         bought T-85 sessions, sold at T-3 at 401: realized 100 x (400.599 - 400.4) = 19.9; held > 61
         days in the window -> qualified 0.25 x 100 = 25): tax 0.42 x 19.9 + 25 = 33.358 paid at T;
@@ -595,7 +596,7 @@ class TerminalTests(unittest.TestCase):
             p = engine.process_session(p, d, sn)
         f = p["books"]["C_spy:base_base"]["final"]
         self.assertEqual((f["tax_paid"], f["cash_after"], f["receivables"], f["B_T"], f["final"]),
-                         (D("44.4"), D("89875.6"), D(200), D("90075.6"), D("100075.6")))
+                         (D(74), D(89846), D(200), D(90046), D(100046)))
         self.assertTrue(f["reconciled"])
         g = p["books"]["C_spy:base_adverse"]["final"]
         self.assertEqual((g["tax_paid"], g["cash_after"], g["receivables"], g["B_T"], g["final"]),
