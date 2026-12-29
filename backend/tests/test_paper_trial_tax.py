@@ -60,8 +60,8 @@ class TestLiability(unittest.TestCase):
         self.assertEqual(r.R, D(0))
 
     def test_net_loss_no_benefit(self):
-        """Loss 50*(100-200)... buy 50@200 sell 50@100 = -5,000: tax would be
-        -1,850, floored: R = 0 and L = 0."""
+        """Buy 50@200, sell 50@100: realized 50*(100-200) = -5,000; tax would
+        be 0.37*-5,000 = -1,850, floored: R = 0 and L = 0."""
         r = run([buy(0, "Y", 50, 200), sell(1, "Y", 50, 100)])
         self.assertEqual(r.realized_net, D(-5000))
         self.assertEqual(r.R, D(0))
@@ -183,6 +183,60 @@ class TestWash(unittest.TestCase):
         )
         self.assertEqual(r.realized_net, D(-100))
         self.assertEqual(r.lots[0].basis_per_share, D(105))
+
+
+class TestWashSamePurchase(unittest.TestCase):
+    def test_own_remainder_is_not_replacement(self):
+        """Buy 20@100 d0, sell 10@90 d2: loss 10*(100-90) = 100. The 10 unsold
+        shares come from the same purchase and are no replacement: realized
+        -100, remaining 10 shares at basis 100."""
+        r = run([buy(0, "X", 20, 100), sell(2, "X", 10, 90)])
+        self.assertEqual(r.realized_net, D(-100))
+        self.assertEqual(r.lots[0].shares, 10)
+        self.assertEqual(r.lots[0].basis_per_share, D(100))
+
+    def test_later_purchase_still_replacement(self):
+        """Buy 10@100 d0, buy 10@95 d5 (a different purchase), sell 10@90 d10:
+        loss 100 disallowed into the d5 lot (basis 105); realized 0."""
+        r = run([buy(0, "X", 10, 100), buy(5, "X", 10, 95), sell(10, "X", 10, 90)])
+        self.assertEqual(r.realized_net, D(0))
+        self.assertEqual(r.lots[0].basis_per_share, D(105))
+
+
+class TestInputValidation(unittest.TestCase):
+    def _div_run(self, div):
+        return run([buy(0, "SPY", 10, 100)], divs=[div], as_of=day(30))
+
+    def test_div_zero_shares_rejected(self):
+        with self.assertRaises(ValueError):
+            self._div_run(Div(day(10), "SPY", D(50), 0))
+
+    def test_div_negative_amount_rejected(self):
+        with self.assertRaises(ValueError):
+            self._div_run(Div(day(10), "SPY", D(-1), 10))
+
+    def test_float_shares_rejected(self):
+        with self.assertRaises(ValueError):
+            run([Trade(day(0), "X", "buy", 1.5, D(100), "real")])
+
+    def test_zero_decimal_shares_rejected(self):
+        with self.assertRaises(ValueError):
+            run([Trade(day(0), "X", "buy", D(0), D(100), "real")])
+
+    def test_fractional_residual_sale(self):
+        """Buy 15@40 (basis 600) then, split-adjusted 1:4 as the engine passes
+        it: buy 3.75@160, sell 0.75@150 (cash in lieu). Realized
+        0.75*(150-160) = -7.50 (the remainder is the same purchase, so no
+        wash); remaining 3 shares x 160 = basis 480."""
+        r = run(
+            [
+                Trade(day(0), "X", "buy", D("3.75"), D(160), "real"),
+                Trade(day(5), "X", "sell", D("0.75"), D(150), "real"),
+            ]
+        )
+        self.assertEqual(r.realized_net, D("-7.50"))
+        self.assertEqual(r.lots[0].shares, D(3))
+        self.assertEqual(r.lots[0].shares * r.lots[0].basis_per_share, D(480))
 
 
 class TestDividends(unittest.TestCase):
