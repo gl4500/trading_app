@@ -67,3 +67,5 @@ table in the same change that adds or retires a test module.
 | `data/news_service.py` (retry, circuit breaker, timeout) | `test_news_service.py` | ✅ covered |
 | `paper_trial/params.py`, `paper_trial/paths.py`, `paper_trial/store.py` (atomic session store, hash chain, lock) | `test_paper_trial_store.py` | ✅ covered |
 | `paper_trial/tax.py` (FIFO lots, wash sales, dividend rate, L and R) | `test_paper_trial_tax.py` | ✅ covered |
+| `paper_trial/book.py` (fills, splits incl. cash in lieu, dividends, valuation C/L/R/B/NAV/DD, stop flag, persistence) | `test_paper_trial_book.py` | ✅ covered |
+| `paper_trial/exits.py` (stop fill rule, P13 level vs verbatim e1_sim oracle in `tests/fixtures/paper_trial/e1_sim_p13_oracle.py`, Arm A levels, MR signal exit) | `test_paper_trial_exits.py` | ✅ covered |

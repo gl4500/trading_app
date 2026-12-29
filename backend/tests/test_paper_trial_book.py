@@ -1,0 +1,259 @@
+"""Tests for paper_trial.book: per-book state, fills, corporate actions, valuation.
+
+All books use CASES["base_base"]: cost 10 bp per side, ST 0.37, qualified 0.20,
+non-qualified 0.37. Sessions are plain dates (the Book is calendar-free).
+Valuation formulas under test (constraints.md "Valuation"):
+  C = sum(shares x close x cost); L, R from compute_tax with marks close x (1 - cost);
+  B = cash + receivables + holdings - C - L; entry cash = cash - R; NAV = B / units;
+  DD_B = 1 - NAV / max NAV since t0 (starts at 100); DD_A = 1 - B / max B (starts 100,000).
+"""
+import tests._isolation  # noqa: F401 - must precede any backend import
+
+import json
+import unittest
+from datetime import date, timedelta
+from decimal import Decimal
+
+from paper_trial.book import Book, Position
+from paper_trial.exits import arm_a_level
+from paper_trial.params import CASES
+from paper_trial.tax import Trade, compute_tax
+
+D = Decimal
+D0 = date(2026, 1, 5)
+CASE = CASES["base_base"]
+
+
+def day(n: int) -> date:
+    return D0 + timedelta(days=n)
+
+
+def new_book(arm: str = "A_mr_proxy") -> Book:
+    b = Book(arm, "base_base")
+    b.withdraw()
+    return b
+
+
+def lots_of(book: Book, as_of: date, marks: dict):
+    return compute_tax(book.trades, book.divs, CASE, marks, as_of, D(0))
+
+
+class TestWithdrawalAndHighWater(unittest.TestCase):
+    def test_withdrawal_units(self):
+        """100,000 - 10,000 = cash 90,000; units 1,000 -> 900; NAV = 90,000/900 = 100;
+        DD_A = 1 - 90,000/100,000 = 0.1; DD_B = 1 - 100/100 = 0."""
+        v = new_book().valuation(day(0), {})
+        self.assertEqual(v.cash, D(90000))
+        self.assertEqual(v.units, D(900))
+        self.assertEqual(v.B, D(90000))
+        self.assertEqual(v.entry_cash, D(90000))
+        self.assertEqual(v.nav, D(100))
+        self.assertEqual(v.dd_a, D("0.1"))
+        self.assertEqual(v.dd_b, D(0))
+        self.assertFalse(v.stopped)
+
+    def test_withdraw_only_once_and_before_any_order(self):
+        b = new_book()
+        with self.assertRaises(ValueError):
+            b.withdraw()
+        fresh = Book("A_mr_proxy", "base_base")
+        with self.assertRaises(ValueError):
+            fresh.fill(day(0), "X", "buy", 1, D(10))
+
+    def test_high_water_example(self):
+        """Cash is set directly (test-only) to move B 90,000 -> 95,000 -> 90,000.
+        NAV 100 -> 105.55... -> 100. Last DD_A = 1 - 90,000/100,000 = 0.1 (max B is
+        B_0- = 100,000); last DD_B = 1 - 100/(95,000/900) = 1 - 90/95."""
+        b = new_book()
+        b.valuation(day(0), {})
+        b.cash = D(95000)
+        v1 = b.valuation(day(1), {})
+        self.assertEqual(v1.dd_b, D(0))
+        self.assertEqual(v1.dd_a, D("0.05"))
+        b.cash = D(90000)
+        v2 = b.valuation(day(2), {})
+        self.assertEqual(v2.dd_a, D("0.1"))
+        self.assertAlmostEqual(float(v2.dd_b), 1 - 90 / 95, delta=1e-9)
+
+
+class TestFills(unittest.TestCase):
+    def test_buy_shrinks_and_rejects(self):
+        """Buy 1,000 X @100: 100.1/share incl cost; floor(90,000/100.1) = 899
+        (899 x 100.1 = 89,989.9); cash 10.1. Then Y @50 (50.05 > 10.1) -> 0, no position."""
+        b = new_book()
+        self.assertEqual(b.fill(day(1), "X", "buy", 1000, D(100)), 899)
+        self.assertEqual(b.cash, D("10.1"))
+        p = b.positions["X"]
+        self.assertEqual((p.shares, p.ref, p.hw, p.peak_pnl), (899, D(100), D(100), D(0)))
+        self.assertEqual(p.entry_session, day(1))
+        self.assertEqual(b.fill(day(1), "Y", "buy", 1, D(50)), 0)
+        self.assertNotIn("Y", b.positions)
+        self.assertEqual(b.cash, D("10.1"))
+        self.assertEqual(len(b.trades), 1)
+
+    def test_buy_shrinks_to_entry_cash_after_reserve(self):
+        """Buy 100 X @100 (cost 10,010; cash 79,990); sell 100 @200 (199.8 each, +19,980;
+        cash 99,970). Realized 100 x (199.8 - 100.1) = 9,970; R = 0.37 x 9,970 = 3,688.9;
+        entry cash 96,281.1; buy Y @100: floor(96,281.1/100.1) = 961
+        (961 x 100.1 = 96,196.1; 962 x 100.1 = 96,296.2 > 96,281.1)."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 100, D(100))
+        self.assertEqual(b.fill(day(2), "X", "sell", 100, D(200)), 100)
+        self.assertEqual(b.cash, D(99970))
+        self.assertNotIn("X", b.positions)
+        self.assertEqual(b.fill(day(3), "Y", "buy", 1000, D(100)), 961)
+
+    def test_sell_more_than_held_raises(self):
+        b = new_book()
+        b.fill(day(1), "X", "buy", 10, D(100))
+        with self.assertRaises(ValueError):
+            b.fill(day(2), "X", "sell", 11, D(100))
+
+    def test_costs_once(self):
+        """Buy 100 X @50: cash 90,000 - 100 x 50.05 = 84,995. Close 50: holdings 5,000,
+        C = 100 x 50 x 0.001 = 5.00; hypo = 100 x (49.95 - 50.05) = -10 -> L 0;
+        B = 84,995 + 5,000 - 5 - 0 = 89,990. Close 60: C 6.00, hypo = 100 x (59.94 - 50.05)
+        = 989, L = 0.37 x 989 = 365.93; B = 84,995 + 6,000 - 6 - 365.93 = 90,623.07."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 100, D(50))
+        v = b.valuation(day(1), {"X": D(50)})
+        self.assertEqual(v.cash, D(84995))
+        self.assertEqual(v.holdings, D(5000))
+        self.assertEqual(v.C, D("5.00"))
+        self.assertEqual(v.L, D(0))
+        self.assertEqual(v.B, D(89990))
+        v = b.valuation(day(2), {"X": D(60)})
+        self.assertEqual(v.C, D("6.00"))
+        self.assertEqual(v.L, D("365.93"))
+        self.assertEqual(v.B, D("90623.07"))
+
+    def test_buy_refused_when_stopped(self):
+        b = new_book()
+        b.stopped = True
+        with self.assertRaises(ValueError):
+            b.fill(day(1), "X", "buy", 1, D(10))
+
+
+class TestSplits(unittest.TestCase):
+    def test_split_rescales_ref_not_basis(self):
+        """Buy 10 @100 (basis 100.1), sell 10 @90 (89.91; loss 10.19/sh, 101.9 total),
+        rebuy 10 @95 (95.095 + wash 10.19 = 105.285/sh, total 1,052.85; ref 95).
+        2:1 split: 20 sh, ref = hw = 47.5; lot basis 52.6425/sh, total still 1,052.85;
+        realized stays 0 (loss fully disallowed, 20 x 5.095 = 101.9 after rescale)."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 10, D(100))
+        b.fill(day(2), "X", "sell", 10, D(90))
+        b.fill(day(3), "X", "buy", 10, D(95))
+        before = lots_of(b, day(3), {"X": D(95)})
+        self.assertEqual(before.realized_net, D(0))
+        self.assertEqual([(lt.shares, lt.basis_per_share) for lt in before.lots],
+                         [(D(10), D("105.285"))])
+        b.split(day(4), "X", D(2), D(48))
+        p = b.positions["X"]
+        self.assertEqual((p.shares, p.ref, p.hw), (20, D("47.5"), D("47.5")))
+        after = lots_of(b, day(4), {"X": D(48)})
+        self.assertEqual(after.realized_net, D(0))
+        self.assertEqual([(lt.shares, lt.basis_per_share) for lt in after.lots],
+                         [(D(20), D("52.6425"))])
+        self.assertEqual(after.lots[0].shares * after.lots[0].basis_per_share, D("1052.85"))
+        self.assertNotEqual(p.ref, after.lots[0].basis_per_share)
+
+    def test_split_keeps_total_peak_pnl(self):
+        """10 sh ref 100 peak 200: level max(92, 100 + 0.9 x 200/10) = 118. After 2:1:
+        20 sh ref 50 peak 200: max(46, 50 + 0.9 x 200/20) = 59 (threshold 100 still met)."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 10, D(100))
+        b.positions["X"].peak_pnl = D(200)
+        self.assertEqual(arm_a_level(b.positions["X"]), D(118))
+        b.split(day(2), "X", D(2), D(55))
+        p = b.positions["X"]
+        self.assertEqual((p.shares, p.ref, p.peak_pnl), (20, D(50), D(200)))
+        self.assertEqual(arm_a_level(p), D(59))
+
+    def test_reverse_split_cash_in_lieu(self):
+        """Buy 15 @10 (15 x 10.01 = 150.15; cash 89,849.85). 1:4 (ratio 0.25) at open 41:
+        3.75 sh -> 3 whole, ref = hw = 40; 0.75 sold at 41 x 0.999 = 40.959 -> +30.71925,
+        cash 89,880.56925. Tax history: buy 3.75 @ 40.04, sell 0.75 @ 40.959:
+        realized 0.75 x 0.919 = 0.68925; remaining lot 3 sh @ 40.04."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 15, D(10))
+        b.split(day(2), "X", D("0.25"), D(41))
+        p = b.positions["X"]
+        self.assertEqual((p.shares, p.ref, p.hw), (3, D(40), D(40)))
+        self.assertEqual(b.cash, D("89880.56925"))
+        self.assertEqual(b.trades[-1], Trade(day(2), "X", "sell", D("0.75"), D("40.959"), "real"))
+        t = lots_of(b, day(2), {"X": D(41)})
+        self.assertEqual(t.realized_net, D("0.68925"))
+        self.assertEqual([(lt.shares, lt.basis_per_share) for lt in t.lots], [(D(3), D("40.04"))])
+
+    def test_split_of_unheld_symbol_is_noop(self):
+        b = new_book()
+        b.split(day(1), "X", D(2), D(10))
+        self.assertEqual(b.positions, {})
+        self.assertEqual(b.trades, [])
+
+
+class TestDividends(unittest.TestCase):
+    def test_dividend_receivable_then_cash(self):
+        """Buy 100 @50 (cash 84,995). Ex day(2) 0.50/sh -> receivable 50, due day(32).
+        Day 2, close 50: div tax non-qualified 0.37 x 50 = 18.5 = R; hypo -10 ->
+        L = 0.37 x -10 + 18.5 = 14.8; B = 84,995 + 50 + 5,000 - 5 - 14.8 = 90,025.2;
+        entry cash = 84,995 - 18.5 = 84,976.5. day(31): nothing due. day(32): +50 cash
+        (85,045), receivable 0; held 31 days < 61 -> still non-qualified, L 14.8;
+        B = 85,045 + 5,000 - 5 - 14.8 = 90,025.2; entry cash 85,045 - 18.5 = 85,026.5."""
+        b = new_book()
+        b.fill(day(1), "X", "buy", 100, D(50))
+        b.dividend_ex(day(2), "X", D("0.50"), day(32))
+        v = b.valuation(day(2), {"X": D(50)})
+        self.assertEqual(v.receivables, D(50))
+        self.assertEqual(v.R, D("18.5"))
+        self.assertEqual(v.L, D("14.8"))
+        self.assertEqual(v.B, D("90025.2"))
+        self.assertEqual(v.entry_cash, D("84976.5"))
+        self.assertEqual(b.dividend_cash(day(31)), D(0))
+        self.assertEqual(b.dividend_cash(day(32)), D(50))
+        v = b.valuation(day(32), {"X": D(50)})
+        self.assertEqual((v.cash, v.receivables), (D(85045), D(0)))
+        self.assertEqual(v.B, D("90025.2"))
+        self.assertEqual(v.entry_cash, D("85026.5"))
+
+    def test_dividend_on_unheld_symbol_is_noop(self):
+        b = new_book()
+        b.dividend_ex(day(2), "X", D("0.50"), day(32))
+        self.assertEqual((b.divs, b.receivables), ([], []))
+
+
+class TestStopFlag(unittest.TestCase):
+    def test_stop_flag(self):
+        """Cash set (test-only) to 71,100: NAV 79, DD_B = 1 - 79/100 = 0.21 > 0.20 ->
+        stopped, and it stays stopped after recovery. 72,000: DD_B = 0.20, not > 0.20."""
+        b = new_book()
+        b.cash = D(71100)
+        self.assertTrue(b.valuation(day(1), {}).stopped)
+        b.cash = D(90000)
+        self.assertTrue(b.valuation(day(2), {}).stopped)
+        edge = new_book()
+        edge.cash = D(72000)
+        v = edge.valuation(day(1), {})
+        self.assertEqual(v.dd_b, D("0.2"))
+        self.assertFalse(v.stopped)
+
+
+class TestPersistence(unittest.TestCase):
+    def test_round_trip(self):
+        b = new_book("B_mr_proxy_p13")
+        b.fill(day(1), "X", "buy", 15, D(10))
+        b.fill(day(1), "Y", "buy", 10, D(20))
+        b.split(day(2), "X", D("0.25"), D(41))
+        b.dividend_ex(day(3), "Y", D("0.25"), day(33))
+        b.positions["Y"].peak_pnl = D("12.5")
+        d = b.to_dict()
+        again = Book.from_dict(json.loads(json.dumps(d)))
+        self.assertEqual(again.to_dict(), d)
+        closes = {"X": D(41), "Y": D(21)}
+        self.assertEqual(again.valuation(day(3), closes), b.valuation(day(3), closes))
+        self.assertIsInstance(again.positions["Y"], Position)
+
+
+if __name__ == "__main__":
+    unittest.main()
