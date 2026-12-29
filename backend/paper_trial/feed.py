@@ -13,7 +13,9 @@ Vendor-timing ASSUMPTION (rulings R11/R12; the fixture shows only post-hoc resca
 behaviour): a bar retrieved on exchange date U is in units that already include every split with
 session <= U (the runner fetches after the close). Each snapshot therefore records
 `units_as_of` = the America/New_York date of its retrieval time, and a stored close is divided
-only by splits whose session is later than units_as_of. The assumption is checked, not trusted:
+only by splits whose session is later than units_as_of, and multiplied by splits that fell after the
+decision session but within units_as_of (R15: all prices for session d are in session-d units,
+via normalized_closes and bar_for_session). The assumption is checked, not trusted:
 `check_units` compares a refetched stored session with the stored close (fail-closed -> incident).
 Parsing: prices are rounded to 4 dp, split ratio and dividend to 6 dp, from the float repr
 (removes float32 noise). A split of 0 (none) is stored as 1. A bar with a NaN OHLC is omitted
@@ -152,20 +154,45 @@ def _units_date(snap: dict) -> date:
     return date.fromisoformat(snap["units_as_of"])
 
 
+def _symbol_splits(snapshots: dict[date, dict], symbol: str) -> dict[date, Decimal]:
+    return {d: s["bars"][symbol]["split"] for d, s in snapshots.items()
+            if symbol in s["bars"] and s["bars"][symbol]["split"] != 1}
+
+
+def _scale_to(target: date, session: date, units: date, splits: Mapping[date, Decimal]) -> Decimal:
+    """Multiplier taking a price stored for `session` in the units of its snapshot (`units` =
+    units_as_of) to the units of `target` (R15): divide by splits in (max(session, units), target]
+    (not yet applied by the vendor), multiply by splits in (target, units] (already applied)."""
+    factor = Decimal(1)
+    for t, ratio in splits.items():
+        if max(session, units) < t <= target:
+            factor /= ratio
+        elif target < t <= units and t > session:
+            factor *= ratio
+    return factor
+
+
 def normalized_closes(snapshots: dict[date, dict], symbol: str, upto: date, n: int) -> list[Decimal]:
-    """Last n stored closes of symbol up to and including upto, in the units of `upto`: each close is
-    divided by the splits recorded on sessions later than both its own session and its snapshot's
-    units_as_of (earlier splits are already applied by the vendor at retrieval). Stored data only."""
+    """Last n stored closes of symbol up to and including upto, all in session-`upto` units (R15).
+    Reads stored snapshots only; splits that fall after upto but within a snapshot's units_as_of are
+    taken from the stored snapshots of those sessions."""
+    splits = _symbol_splits(snapshots, symbol)
     seen = [d for d in sorted(snapshots) if d <= upto and symbol in snapshots[d]["bars"]]
-    out: list[Decimal] = []
-    for d in seen[-n:]:
-        floor = max(d, _units_date(snapshots[d]))
-        factor = Decimal(1)
-        for t in seen:
-            if floor < t <= upto:
-                factor *= snapshots[t]["bars"][symbol]["split"]
-        out.append(snapshots[d]["bars"][symbol]["close"] / factor)
-    return out
+    return [snapshots[d]["bars"][symbol]["close"] * _scale_to(upto, d, _units_date(snapshots[d]), splits)
+            for d in seen[-n:]]
+
+
+def bar_for_session(snapshots: dict[date, dict], symbol: str, d: date) -> dict | None:
+    """The stored bar of session d with open/high/low/close in session-d units; split and dividend
+    as recorded. None if there is no stored bar."""
+    snap = snapshots.get(d)
+    if snap is None or symbol not in snap["bars"]:
+        return None
+    bar = dict(snap["bars"][symbol])
+    k = _scale_to(d, d, _units_date(snap), _symbol_splits(snapshots, symbol))
+    for f in ("open", "high", "low", "close"):
+        bar[f] = bar[f] * k
+    return bar
 
 
 def check_units(session: date, stored_close: Decimal, stored_units_as_of: date, refetched_close: Decimal,

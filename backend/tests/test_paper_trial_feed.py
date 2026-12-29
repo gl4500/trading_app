@@ -253,5 +253,65 @@ class PostSplitFetchTests(unittest.TestCase):
         self.assertEqual(bar["dividend"], D(0))
 
 
+class SessionUnitsTests(unittest.TestCase):
+    """R15: every price used for session d is expressed in session-d units, in both directions."""
+
+    @staticmethod
+    def _catch_up_snaps() -> tuple[dict, dict]:
+        series = _fixture_series()
+        raw = _raw("NVDA", _fixture("yf_nvda_split.json"))
+        catch = {**raw, "retrieved_utc": "2024-06-12T21:00:00+00:00"}
+        snaps = {}
+        for k in sorted(series):
+            d = date.fromisoformat(k)
+            if "2024-05-20" <= k <= "2024-06-05":   # fetched per day, old units
+                b = {kk: (vv * 10 if kk in ("open", "high", "low", "close") else vv)
+                     for kk, vv in raw["bars"]["NVDA"][k].items()}
+                snaps[d] = _snap(d, b, symbol="NVDA")
+            elif "2024-06-06" <= k <= "2024-06-11":  # one catch-up fetch on 06-12, post-split units
+                snaps[d] = feed.snapshot_for_session(catch, d)
+        return snaps, series
+
+    def test_catch_up_across_split_decide_before_split(self):
+        snaps, series = self._catch_up_snaps()
+        keys = sorted(k for k in series if "2024-05-20" <= k <= "2024-06-06")
+        out = feed.normalized_closes(snaps, "NVDA", date(2024, 6, 6), 40)
+        self.assertEqual(out, [series[k] * 10 for k in keys])
+        for a, b in zip(out, out[1:]):
+            self.assertLess(abs(a / b - 1), D("0.15"))
+        self.assertTrue(all(D(900) < c < D(1300) for c in out))
+
+    def test_catch_up_across_split_decide_after_split(self):
+        snaps, series = self._catch_up_snaps()
+        keys = sorted(k for k in series if "2024-05-20" <= k <= "2024-06-11")
+        out = feed.normalized_closes(snaps, "NVDA", date(2024, 6, 11), 40)
+        self.assertEqual(out, [series[k] for k in keys])
+
+    def test_bar_for_session_scales_back_to_old_units(self):
+        snaps, series = self._catch_up_snaps()
+        bar = feed.bar_for_session(snaps, "NVDA", date(2024, 6, 7))   # fetched post-split
+        raw_bar = _raw("NVDA", _fixture("yf_nvda_split.json"))["bars"]["NVDA"]["2024-06-07"]
+        for f in ("open", "high", "low", "close"):
+            self.assertEqual(bar[f], raw_bar[f] * 10)
+        self.assertEqual((bar["split"], bar["dividend"]), (raw_bar["split"], raw_bar["dividend"]))
+        self.assertTrue(D(900) < bar["close"] < D(1300))
+        # a per-day old-unit snapshot is returned unchanged; the split day itself is in new units
+        self.assertEqual(feed.bar_for_session(snaps, "NVDA", date(2024, 6, 5))["close"], series["2024-06-05"] * 10)
+        self.assertEqual(feed.bar_for_session(snaps, "NVDA", date(2024, 6, 10))["close"], series["2024-06-10"])
+
+    def test_warm_up_fetched_after_split_decide_before_split(self):
+        series = _fixture_series()
+        raw = _raw("NVDA", _fixture("yf_nvda_split.json"))
+        snaps = {date.fromisoformat(k): feed.snapshot_for_session(raw, date.fromisoformat(k))
+                 for k in raw["bars"]["NVDA"]}
+        self.assertEqual(len(snaps), 23)
+        keys = sorted(k for k in series if k <= "2024-06-05")
+        out = feed.normalized_closes(snaps, "NVDA", date(2024, 6, 5), 40)
+        self.assertEqual(out, [series[k] * 10 for k in keys])
+
+    def test_bar_for_session_missing(self):
+        self.assertIsNone(feed.bar_for_session({}, "X", date(2024, 6, 7)))
+
+
 if __name__ == "__main__":
     unittest.main()
