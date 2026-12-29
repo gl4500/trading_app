@@ -72,3 +72,4 @@ table in the same change that adds or retires a test module.
 | `paper_trial/calendar.py` (NYSE holidays vs live `_nyse_holidays` 2026-2030, sessions, trial end) | `test_paper_trial_signals.py` | ✅ covered |
 | `paper_trial/signals.py` (20-close z-score and z_trend vs `MeanReversionAgent._calculate_zscore`, entry sizing) | `test_paper_trial_signals.py` | ✅ covered |
 | `paper_trial/feed.py` (yfinance parser to the observed convention, as-observed snapshots, split-normalized closes; real-source fixtures `yf_nvda_split.json`, `yf_spy_div.json`) | `test_paper_trial_feed.py` | ✅ covered |
+| `paper_trial/engine.py` (session causal order for 12 books: corporate actions, open stage priority/shrink, gap vs intraday stops, close/stop rule/next-open orders, T-1 and T close stage with reconciliation, missing-data incidents, overlap units check, crash-safe idempotent catch-up) | `test_paper_trial_engine.py` | ✅ covered |
