@@ -1,1 +1,2 @@
 scripts/hooks/pre-commit text eol=lf
+backend/paper_trial/*.py text eol=lf
