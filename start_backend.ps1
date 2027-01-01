@@ -18,9 +18,11 @@ if (-not (Test-Path $PYTHON)) {
     exit 1
 }
 
-# Kill any python.exe process running main.py (previous backend instance)
-$existingProcs = Get-WmiObject Win32_Process -Filter "Name='python.exe'" |
-    Where-Object { $_.CommandLine -like "*main.py*" }
+# Stop a previous instance of THIS backend only: this repo's runtime python running main.py.
+# Other projects' `python main.py` processes are left alone (see scripts\backend_process_filter.ps1).
+. (Join-Path $ROOT "scripts\backend_process_filter.ps1")
+$existingProcs = @(Select-OwnBackendProcess -PythonPath $PYTHON -Processes @(
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'"))
 foreach ($proc in $existingProcs) {
     Write-Host "[INFO] Stopping previous backend (PID $($proc.ProcessId))..." -ForegroundColor Yellow
     Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
