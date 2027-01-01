@@ -30,7 +30,7 @@ from decimal import Decimal
 from paper_trial import calendar as cal
 from paper_trial import engine
 from paper_trial.book import Book
-from paper_trial.params import CASES
+from tests.paper_trial_legacy_cases import LEGACY_CASES as CASES, legacy_case_patchers
 from paper_trial.tax import Div, Trade, compute_tax
 
 try:
@@ -45,6 +45,18 @@ except ImportError as exc:  # plain run_tests.py: the test-tools venv is not on 
     print(f"test_paper_trial_properties: SKIPPED - {SKIP_REASON}")
 
 D = Decimal
+
+_PATCHERS = legacy_case_patchers()
+
+
+def setUpModule():
+    for p in _PATCHERS:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_PATCHERS):
+        p.stop()
 ZERO = D(0)
 D0 = date(2026, 3, 2)
 SYMS = ["AAA", "BBB", "CCC"]

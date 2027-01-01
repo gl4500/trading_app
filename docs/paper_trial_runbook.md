@@ -1,7 +1,8 @@
 # Paper trial runbook (`backend/paper_trial/`)
 
 Operator procedure for the standalone 12-month paper-trading trial: three arms (A "MR daily proxy",
-B "MR daily proxy + P13 exit", C "SPY buy and hold") x four cost/tax cases = 12 paper books. Paper
+B "MR daily proxy + P13 exit", C "SPY buy and hold") x two cost cases (10 / 25 bp per side; no tax since
+the operator decision of 2027-01-01) = 6 paper books. Paper
 only: no broker call, no order leaves the machine. The runner never imports the live app
 (`backend/agents`, `main`, `config`, the database): a test imports the package in a clean
 subprocess and checks `sys.modules`.
@@ -140,7 +141,7 @@ its case (R26) with no resolution path, so a later stored gap in a held symbol m
 `INVALID`.
 
 **Final session T.** No entries are queued at T-1's close. At T every remaining position is sold at
-T's close (MOC), the tax due is paid and nothing is queued; the session file carries each book's
+T's close (MOC), any tax due is paid (zero at the current no-tax rates) and nothing is queued; the session file carries each book's
 "final" block (FINAL = cash after the close stage + dividend receivables + 10,000) and the
 reconciliation `cash_after + receivables == B_T`.
 

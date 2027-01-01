@@ -280,7 +280,7 @@ class RunTests(_Roots):
         self.run_to(S[2])
         path = self.root / "sessions" / f"{S[2].isoformat()}.json"
         p = store.read(path)
-        p["books"]["B_mr_proxy_p13:base_base"]["valuation"]["B"] += 1
+        p["books"]["B_mr_proxy_p13:base"]["valuation"]["B"] += 1
         store.write_atomic(path, p)
         self.assertEqual(store.SessionStore(self.root).verify_chain(), [])  # chain alone cannot see it
         before = files_in(self.root, "sessions")
@@ -383,7 +383,7 @@ INVALID = {"finals": ("100000", "102000", "101999.99"), "stopped_b": True, "inci
 
 class VerdictTests(unittest.TestCase):
     def test_verdict_exact_labels(self):
-        """Six mini-trials (all four cases alike) -> exact label per case and overall; precedence:
+        """Six mini-trials (both cases alike) -> exact label per case and overall; precedence:
         RISK_FAIL beats ECON and short coverage; ECON beats short coverage; INVALID beats RISK_FAIL; a
         data_gap note never invalidates. Mixed cases -> overall = worst."""
         for label, sp in (("PASS", PASS), ("RISK_FAIL", RISK), ("ECON_FAIL", ECON_A), ("ECON_FAIL", ECON_C),
@@ -393,14 +393,16 @@ class VerdictTests(unittest.TestCase):
                 self.assertEqual(v["status"], "FINAL")
                 self.assertEqual({c: v["cases"][c]["verdict"] for c in CASES}, {c: label for c in CASES})
                 self.assertEqual(v["overall"], label)
-        mixed = {"base_base": PASS, "base_adverse": INCONC, "stress_base": ECON_A, "stress_adverse": RISK}
+        for a, b, worst in ((PASS, RISK, "RISK_FAIL"), (INCONC, ECON_A, "ECON_FAIL"), (PASS, INCONC, "INCONCLUSIVE")):
+            self.assertEqual(verdict.compute(*mini({"base": a, "stress": b}), [])["overall"], worst)
+        mixed = {"base": PASS, "stress": RISK}
         self.assertEqual(verdict.compute(*mini(mixed), [])["overall"], "RISK_FAIL")
-        mixed["base_adverse"] = INVALID
+        mixed["base"] = INVALID
         self.assertEqual(verdict.compute(*mini(mixed), [])["overall"], "INVALID")
 
     def test_verdict_figures(self):
         v = verdict.compute(*mini({c: PASS for c in CASES}), [])
-        c = v["cases"]["base_base"]
+        c = v["cases"]["base"]
         self.assertEqual((c["final_A"], c["final_B"], c["final_C"]), (D(100000), D(102000), D("101999.99")))
         self.assertEqual((c["episodes"], c["symbols"], c["marked_sessions"]), (100, 100, 200))
         self.assertEqual((c["incidents"], c["reconciled"]), (0, True))
@@ -408,9 +410,9 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(c["dd_a_max"]["A"], D(209) / 1000)
         self.assertEqual(c["stopped"], {"A": False, "B": False, "C": False})
         self.assertEqual(v["notes"], 1)
-        bad = verdict.compute(*mini({c: INVALID for c in CASES}), [])["cases"]["base_base"]
+        bad = verdict.compute(*mini({c: INVALID for c in CASES}), [])["cases"]["base"]
         self.assertEqual((bad["marked_sessions"], bad["incidents"], bad["stopped"]["B"]), (199, 1, True))
-        short = verdict.compute(*mini({c: INCONC for c in CASES}), [])["cases"]["base_base"]
+        short = verdict.compute(*mini({c: INCONC for c in CASES}), [])["cases"]["base"]
         self.assertEqual((short["episodes"], short["symbols"], short["marked_sessions"]), (99, 99, 200))
 
     def test_incident_on_any_book_reconciliation_and_integrity_invalidate(self):
@@ -425,7 +427,7 @@ class VerdictTests(unittest.TestCase):
         init, payloads = mini({c: PASS for c in CASES})
         v = verdict.compute(init, payloads[:50], [])
         self.assertEqual((v["status"], v["overall"]), ("RUNNING", "RUNNING"))
-        c = v["cases"]["base_base"]
+        c = v["cases"]["base"]
         self.assertEqual((c["verdict"], c["final_B"], c["current_B"]), ("RUNNING", None, D(100000)))
 
 
@@ -638,7 +640,7 @@ class VerdictMutationKills(unittest.TestCase):
 
     def cases(self, **kw):
         v = verdict.compute(*cov_trial(**kw), [])
-        return v, v["cases"]["base_base"]
+        return v, v["cases"]["base"]
 
     def test_coverage_boundaries(self):
         """Exactly 100 episodes / 30 symbols / 200 marked: PASS; strictly above: PASS; one below in
@@ -681,12 +683,12 @@ class VerdictMutationKills(unittest.TestCase):
         self.assertEqual(c["marked_sessions"], 199)
 
     def test_case_incident_kinds_are_counted(self):
-        """Two stale_mark incidents on B:base_base -> that case counts {"stale_mark": 2}, INVALID."""
+        """Two stale_mark incidents on B:base -> that case counts {"stale_mark": 2}, INVALID."""
         init, payloads = cov_trial()
         for j in (3, 4):
             payloads[j]["incidents"].append({"session": payloads[j]["session"], "symbol": "S000",
-                                             "kind": "stale_mark", "books": ["B_mr_proxy_p13:base_base"]})
-        c = verdict.compute(init, payloads, [])["cases"]["base_base"]
+                                             "kind": "stale_mark", "books": ["B_mr_proxy_p13:base"]})
+        c = verdict.compute(init, payloads, [])["cases"]["base"]
         self.assertEqual((c["incidents"], c["incident_kinds"], c["verdict"]), (2, {"stale_mark": 2}, "INVALID"))
 
     def test_running_figures_and_incident_summary(self):
@@ -696,7 +698,7 @@ class VerdictMutationKills(unittest.TestCase):
         files = [{"file": "a.json", "kind": "integrity_refusal"}, {"file": "b.json", "kind": "integrity_refusal"}]
         v = verdict.compute(init, payloads[:2], [], files)
         self.assertEqual(v["last_session"], payloads[1]["session"])
-        self.assertEqual(v["cases"]["base_base"]["current_B"], D(90001) + WITHDRAWAL)
+        self.assertEqual(v["cases"]["base"]["current_B"], D(90001) + WITHDRAWAL)
         self.assertEqual(v["incident_files"]["kinds"], {"integrity_refusal": 2})
 
 
@@ -927,7 +929,7 @@ class IncidentFileValidityTests(_Roots):
         self.assertEqual(cases, {c: "PASS" for c in CASES})
         self.assertEqual(v["incident_files"]["invalidating"], [])
         self.assertEqual(v["incident_files"]["count"], 2)
-        self.assertEqual(v["cases"]["base_base"]["invalidating_incident_files"], [])
+        self.assertEqual(v["cases"]["base"]["invalidating_incident_files"], [])
 
     def test_unknown_or_unreadable_kind_invalidates(self):
         for kind in ("something_new", "unknown", "unreadable"):

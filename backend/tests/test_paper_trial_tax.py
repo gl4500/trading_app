@@ -8,7 +8,7 @@ import unittest
 from datetime import date, timedelta
 from decimal import Decimal
 
-from paper_trial.params import CASES
+from tests.paper_trial_legacy_cases import LEGACY_CASES as CASES
 from paper_trial.tax import Div, Lot, Trade, compute_tax
 
 D = Decimal

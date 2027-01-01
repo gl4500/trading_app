@@ -17,12 +17,11 @@ D = Decimal
 
 class TestParams(unittest.TestCase):
     def test_cases_values(self):
-        self.assertEqual(params.CASES["stress_adverse"],
-                         params.Case(D("0.0025"), D("0.42"), D("0.25"), D("0.42")))
-        self.assertEqual(params.CASES["base_base"],
-                         params.Case(D("0.0010"), D("0.37"), D("0.20"), D("0.37")))
-        self.assertEqual(set(params.CASES),
-                         {"base_base", "base_adverse", "stress_base", "stress_adverse"})
+        # Operator 2027-01-01: taxes dropped; the trial is judged on profit after trading costs only.
+        self.assertEqual(params.CASES, {
+            "base": params.Case(D("0.0010"), D("0"), D("0"), D("0")),
+            "stress": params.Case(D("0.0025"), D("0"), D("0"), D("0")),
+        })
         self.assertEqual(params.ARMS, ("A_mr_proxy", "B_mr_proxy_p13", "C_spy"))
 
     def test_constants(self):

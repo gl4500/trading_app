@@ -16,10 +16,22 @@ from decimal import Decimal
 
 from paper_trial.book import Book, Position
 from paper_trial.exits import arm_a_level
-from paper_trial.params import CASES
+from tests.paper_trial_legacy_cases import LEGACY_CASES as CASES, legacy_case_patchers
 from paper_trial.tax import Trade, compute_tax
 
 D = Decimal
+
+_PATCHERS = legacy_case_patchers()
+
+
+def setUpModule():
+    for p in _PATCHERS:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_PATCHERS):
+        p.stop()
 D0 = date(2026, 1, 5)
 CASE = CASES["base_base"]
 
