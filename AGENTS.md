@@ -61,7 +61,7 @@ and cross-project work the operator has explicitly authorized for that task.
 
 ### Fresh install infrastructure
 - New-machine setup: `scripts/setup_fresh.bat` (double-click) or `scripts/setup_fresh.ps1`
-- Downloads Python 3.12, Node.js 22 LTS, all packages, generates certs, creates `.env` automatically
+- Downloads Python 3.12, Node.js 24 LTS, all packages, generates certs, creates `.env` automatically
 - Offline wheel cache: `backend/packages/` (committed to git — excludes torch, which is downloaded by the script)
 - Do NOT remove `.env.example` or `backend/requirements.txt` — they are the source of truth for the setup script
 
