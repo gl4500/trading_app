@@ -61,11 +61,19 @@ class SnykRiskAcceptanceTest(unittest.TestCase):
             self.assertIn(f"expires: {self.EXPIRES}", block)
             self.assertRegex(block, r"reason: \"[^\"]{80,}\"")
 
+    def test_curl_cffi_reason_keeps_residual_ssrf_exposure(self) -> None:
+        # Codex R1/X-44: fixed initial URLs do not bound final destinations (redirects and
+        # yfinance's consent-form action are server-controlled, with no host validation).
+        block = self._block("SNYK-PYTHON-CURLCFFI-23775794")
+        for phrase in ("initial", "consent-form action", "loopback/private-network"):
+            self.assertIn(phrase, block)
+
     def test_security_doc_records_the_acceptance(self) -> None:
         doc = (BACKEND.parent / "docs" / "SECURITY.md").read_text(encoding="utf-8")
         for snyk_id in self.IDS:
             self.assertIn(snyk_id.replace("SNYK-PYTHON-", ""), doc)
         self.assertIn("2027-04-01", doc)
+        self.assertIn("loopback/private-network", doc)
 
 
 if __name__ == "__main__":
