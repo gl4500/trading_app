@@ -259,10 +259,7 @@ app.include_router(ws_router)
 
 if __name__ == "__main__":
     import pathlib as _pl
-    from startup_guard import ensure_port_free
-
-    # Refuse to start if our configured port is already taken; never stop the process holding it.
-    ensure_port_free(config.PORT, config.HOST)
+    from startup_guard import serve
 
     # TLS cert paths (trading_app/certs/)
     _root = _pl.Path(__file__).parent.parent
@@ -275,10 +272,12 @@ if __name__ == "__main__":
     else:
         logger.warning("No TLS cert found — serving HTTP. Run gen_certs.py to enable HTTPS.")
 
-    uvicorn.run(
+    # Bind config.HOST:config.PORT first (exits with a message if it is taken; never stops its holder),
+    # then run uvicorn on that socket, so no app lifespan runs for a backend that cannot serve.
+    serve(
         "main:app",
-        host=config.HOST,
-        port=config.PORT,
+        config.HOST,
+        config.PORT,
         reload=False,
         log_level="info",
         ws_ping_interval=20,
