@@ -5,6 +5,7 @@ Write-Host "==========================================" -ForegroundColor Cyan
 $ROOT = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PYTHON = Join-Path $ROOT "runtime\python\python.exe"
 $BACKEND = Join-Path $ROOT "backend"
+$MAIN = Join-Path $BACKEND "main.py"
 $ENV_FILE = Join-Path $ROOT ".env"
 $SITE_PACKAGES = Join-Path $ROOT "site-packages"
 
@@ -18,9 +19,12 @@ if (-not (Test-Path $PYTHON)) {
     exit 1
 }
 
-# Kill any python.exe process running main.py (previous backend instance)
-$existingProcs = Get-WmiObject Win32_Process -Filter "Name='python.exe'" |
-    Where-Object { $_.CommandLine -like "*main.py*" }
+# Stop a previous instance of THIS checkout's backend only: this repo's runtime python running this
+# checkout's backend\main.py by absolute path. Relative `main.py` launches (shared runtime, unknown working
+# directory) and other projects' backends are left alone (see scripts\backend_process_filter.ps1).
+. (Join-Path $ROOT "scripts\backend_process_filter.ps1")
+$existingProcs = @(Select-OwnBackendProcess -PythonPath $PYTHON -ScriptPath $MAIN -Processes @(
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'"))
 foreach ($proc in $existingProcs) {
     Write-Host "[INFO] Stopping previous backend (PID $($proc.ProcessId))..." -ForegroundColor Yellow
     Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
@@ -42,4 +46,5 @@ Write-Host "[INFO] API docs at ${PROTOCOL}://localhost:8000/docs" -ForegroundCol
 Write-Host ""
 
 Set-Location $BACKEND
-& $PYTHON main.py
+# Absolute script path, so a later start_backend.ps1 run can identify this instance.
+& $PYTHON $MAIN
