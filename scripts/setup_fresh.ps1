@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Fresh-install setup for AI Trading App.
@@ -8,7 +8,7 @@
 .DESCRIPTION
     Estimated download sizes (first run only):
       Python 3.12.12 installer  ~  28 MB
-      Node.js 22 LTS zip        ~  20 MB
+      Node.js 24 LTS zip        ~  20 MB
       Python packages           ~ 200 MB  (without PyTorch)
       PyTorch CPU               ~ 250 MB  (if selected)
       PyTorch GPU (CUDA 12.4)   ~ 2.5 GB  (if selected)
@@ -33,7 +33,7 @@ $TEMP    = "$env:TEMP\trading_app_setup"
 # ── Software versions ─────────────────────────────────────────────────────────
 $PY_VER   = "3.12.12"
 $PY_URL   = "https://www.python.org/ftp/python/$PY_VER/python-$PY_VER-amd64.exe"
-$NODE_VER = "22.16.0"   # Node.js 22 LTS
+$NODE_VER = "24.24.0"   # Node.js 24 LTS
 $NODE_URL = "https://nodejs.org/dist/v$NODE_VER/node-v$NODE_VER-win-x64.zip"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -64,7 +64,7 @@ Write-Host "   AI Trading App  -  Fresh Install" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  This script sets up the full runtime environment on a new machine." -ForegroundColor White
-Write-Host "  It will download Python 3.12, Node.js 22, Python packages, and" -ForegroundColor White
+Write-Host "  It will download Python 3.12, Node.js 24, Python packages, and" -ForegroundColor White
 Write-Host "  frontend packages from the internet. Needs a working connection." -ForegroundColor White
 Write-Host ""
 $go = Read-Host "  Continue? [Y/n]"
@@ -106,7 +106,7 @@ Write-Info "Upgrading pip..."
 & $PYTHON -m pip install --upgrade pip --quiet 2>&1 | Out-Null
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  STEP 2  —  Node.js 22 LTS
+#  STEP 2  —  Node.js 24 LTS
 # ═══════════════════════════════════════════════════════════════════════════════
 Write-Step "Node.js $NODE_VER LTS  →  runtime\node\"
 
