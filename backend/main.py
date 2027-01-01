@@ -258,20 +258,8 @@ app.include_router(ws_router)
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import subprocess as _sp, os as _os, time as _time, pathlib as _pl
-
-    # Free port 8000 if another instance is running
-    try:
-        r = _sp.run(["netstat", "-ano"], capture_output=True, text=True)
-        for _line in r.stdout.splitlines():
-            if ":8000" in _line and "LISTENING" in _line:
-                _pid = int(_line.strip().split()[-1])
-                if _pid != _os.getpid():
-                    _sp.run(["taskkill", "/F", "/PID", str(_pid)], capture_output=True)
-                    _time.sleep(1)
-                    break
-    except Exception:
-        pass
+    import pathlib as _pl
+    from startup_guard import serve
 
     # TLS cert paths (trading_app/certs/)
     _root = _pl.Path(__file__).parent.parent
@@ -284,10 +272,12 @@ if __name__ == "__main__":
     else:
         logger.warning("No TLS cert found — serving HTTP. Run gen_certs.py to enable HTTPS.")
 
-    uvicorn.run(
+    # Bind config.HOST:config.PORT first (exits with a message if it is taken; never stops its holder),
+    # then run uvicorn on that socket, so no app lifespan runs for a backend that cannot serve.
+    serve(
         "main:app",
-        host=config.HOST,
-        port=config.PORT,
+        config.HOST,
+        config.PORT,
         reload=False,
         log_level="info",
         ws_ping_interval=20,
