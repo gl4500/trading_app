@@ -50,7 +50,7 @@ table in the same change that adds or retires a test module.
 | `main.py` endpoints | `test_main_endpoints.py` | ✅ covered |
 | security surface (headers, CORS, SQL, secrets) | `test_security.py` | ✅ covered |
 | `scripts/hooks/pre-commit` step 2 (secret patterns) | `test_pre_commit_hook.py` | ✅ covered (skips without git + bash) |
-| `backend/requirements.txt` dependency update 2027-01-01 (httpx ==0.29.0; curl-cffi >=0.18.0, since yfinance 1.9 needs >=0.17; yfinance >=1.9.0; matching wheels in `backend/packages/`) | `test_requirements_pins.py` | ✅ covered |
+| `backend/requirements.txt` dependency update 2027-01-01 (httpx ==0.29.0; curl-cffi >=0.18.0, since yfinance 1.9 needs >=0.17; yfinance >=1.9.0; matching wheels in `backend/packages/`, incl. certifi 2026.11.20 + cffi 2.1.1; time-limited `.snyk` acceptance of HTTPX-23352778 + CURLCFFI-23775794, expiry 2027-04-01, documented in docs/SECURITY.md) | `test_requirements_pins.py` | ✅ covered |
 | `logging_setup.py` log dir (`TRADING_APP_LOG_DIR`) + `tests/__init__.py` test-session override | `test_log_dir_override.py` | ✅ covered |
 | `data/regime_detector.py` | `test_regime_detector.py` | ✅ covered |
 | `trading/portfolio.py` (Kelly sizing) | `test_portfolio.py::TestKellyFraction` | ✅ covered |

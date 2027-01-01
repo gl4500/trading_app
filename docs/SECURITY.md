@@ -3,6 +3,19 @@
 This document describes the security controls in place for the AI Trading App,
 covering the pre-commit gate, static analysis, runtime hardening, and test coverage.
 
+## HTTPX and curl-cffi finite exceptions (2027-01-01)
+
+On 2027-01-01 the operator asked for the latest versions: httpx 0.29.0, curl-cffi 0.18.0 and yfinance 1.9.0 (PR #140). Snyk still reports two findings on those releases, and neither has a published fix. The operator approved a **time-limited risk acceptance**. It is **not a fix**.
+
+| Snyk ID | CVE | Fixed version | Why accepted (bounded use) |
+|---|---|---|---|
+| HTTPX-23352778 (HIGH) | CVE-2026-142228, decompression amplification in the response decoders | none published (fix merged upstream, unreleased) | Every app httpx call targets a fixed host defined in code: FRED, Massive, CNBC/Reuters/Yahoo RSS, SEC, Stooq, localhost. No user-supplied URLs. Residual risk: memory exhaustion (availability) if one of those hosts is malicious or compromised. |
+| CURLCFFI-23775794 (CRITICAL) | CVE-2026-144579, SSRF through `is_internal_ip()` in `allow_redirects="safe"` mode | none | The app never calls curl-cffi directly. Its only user, yfinance 1.9.0, passes `allow_redirects=True`, not `"safe"`, to fixed Yahoo endpoints. This is non-use of the flawed guard, not a claim that redirects are safe in general. |
+
+- **Expiry:** **2027-04-01T00:00:00.000Z**, 90 calendar days from the decision. It does not renew automatically.
+- **Review:** due **2027-03-30**, or earlier if either package releases a fix, or if the app starts passing a user-supplied URL to httpx or calling curl-cffi with `allow_redirects="safe"`.
+- **Test:** `backend/tests/test_requirements_pins.py` (`SnykRiskAcceptanceTest`) checks both entries, their expiry and this section.
+
 ## Transformers upgrade and finite exceptions (2026-12-24, Track B)
 
 `backend/requirements.txt` now declares **transformers==5.27.1**, with an exact

@@ -43,5 +43,30 @@ class RequirementPinsTest(unittest.TestCase):
             self.assertIn(wheel, names)
 
 
+class SnykRiskAcceptanceTest(unittest.TestCase):
+    """Operator 2027-01-01: time-limited acceptance of the two no-fix findings on the latest versions."""
+
+    IDS = ("SNYK-PYTHON-HTTPX-23352778", "SNYK-PYTHON-CURLCFFI-23775794")
+    EXPIRES = "2027-04-01T00:00:00.000Z"  # 90 calendar days from the 2027-01-01 decision
+
+    def _block(self, snyk_id: str) -> str:
+        text = (BACKEND / ".snyk").read_text(encoding="utf-8")
+        m = re.search(rf"^  {re.escape(snyk_id)}:\n((?:    .*\n|      .*\n)+)", text, re.M)
+        self.assertIsNotNone(m, f"{snyk_id} missing from backend/.snyk")
+        return m.group(1)
+
+    def test_each_finding_has_finite_expiry_and_reason(self) -> None:
+        for snyk_id in self.IDS:
+            block = self._block(snyk_id)
+            self.assertIn(f"expires: {self.EXPIRES}", block)
+            self.assertRegex(block, r"reason: \"[^\"]{80,}\"")
+
+    def test_security_doc_records_the_acceptance(self) -> None:
+        doc = (BACKEND.parent / "docs" / "SECURITY.md").read_text(encoding="utf-8")
+        for snyk_id in self.IDS:
+            self.assertIn(snyk_id.replace("SNYK-PYTHON-", ""), doc)
+        self.assertIn("2027-04-01", doc)
+
+
 if __name__ == "__main__":
     unittest.main()
