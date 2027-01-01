@@ -184,7 +184,7 @@ export default function PortfolioChart({ agents, selectedAgentName }: PortfolioC
                 isSelected ? 'ring-1 ring-white' : ''
               } ${
                 isVisible
-                  ? 'border-opacity-70 bg-opacity-20'
+                  ? ''
                   : 'border-gray-700 bg-gray-800 opacity-40'
               }`}
               style={isVisible ? {

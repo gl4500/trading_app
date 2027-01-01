@@ -88,7 +88,7 @@ export default function TradeLog({ trades, agents }: TradeLogProps) {
           <select
             value={filterAgent}
             onChange={e => handleFilterChange('agent', e.target.value)}
-            className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500"
+            className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-200 focus:outline-hidden focus:border-blue-500"
           >
             <option value="all">All Agents</option>
             {agentNames.map(name => (
@@ -98,7 +98,7 @@ export default function TradeLog({ trades, agents }: TradeLogProps) {
           <select
             value={filterAction}
             onChange={e => handleFilterChange('action', e.target.value)}
-            className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500"
+            className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-200 focus:outline-hidden focus:border-blue-500"
           >
             <option value="all">All Actions</option>
             <option value="BUY">BUY</option>
