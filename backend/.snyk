@@ -30,3 +30,11 @@ ignore:
     - '*':
         reason: "CVE-2025-14927 (SEW-D convert_config): Snyk lists no fixed release as checked 2026-12-24. The app uses third-party ProsusAI/finbert BERT text-classification, with no checkpoint conversion or user-selected model/repository. This is bounded non-use, not a library fix or a claim that weights are locally trained. Operator finite risk acceptance 2026-12-24 for only R07-R13, expiry 2027-03-24T00:00Z (90 calendar days from decision), review due 2027-03-22. Reassess on changed advisory/model/loading path; see docs/SECURITY.md."
         expires: 2027-03-24T00:00:00.000Z
+  SNYK-PYTHON-HTTPX-23352778:
+    - '*':
+        reason: "CVE-2026-142228 (decompression amplification in httpx response decoders): Snyk lists no published fix as checked 2027-01-01 (fix merged upstream, unreleased); httpx 0.29.0 is the latest release. Every app httpx call targets a fixed, code-defined host (FRED, Massive, CNBC/Reuters/Yahoo RSS, SEC, Stooq, localhost); no user-supplied URLs. Residual risk is memory exhaustion (availability) if one of those hosts is malicious or compromised; paper trading only. Operator finite risk acceptance 2027-01-01, expiry 2027-04-01T00:00Z (90 calendar days), review due 2027-03-30 or on an httpx release with the fix; see docs/SECURITY.md."
+        expires: 2027-04-01T00:00:00.000Z
+  SNYK-PYTHON-CURLCFFI-23775794:
+    - '*':
+        reason: "CVE-2026-144579 (SSRF: is_internal_ip() in allow_redirects='safe' mode misses 0.0.0.0 and IPv4-mapped IPv6): Snyk lists no fixed version as checked 2027-01-01; curl-cffi 0.18.0 is the latest release. The app never calls curl-cffi directly; its only user, yfinance 1.9.0, does not use the flawed 'safe' guard, but it passes allow_redirects=True, which has no internal-address filtering. Code fixes only the initial Yahoo URLs: redirects and yfinance's consent-form action (posted without host validation) are server-controlled. Residual exposure retained: requests to loopback/private-network destinations if a Yahoo response or redirect is malicious or compromised. No mitigation implemented. Operator finite risk acceptance 2027-01-01, expiry 2027-04-01T00:00Z (90 calendar days), review due 2027-03-30 or on a curl-cffi release with the fix; see docs/SECURITY.md."
+        expires: 2027-04-01T00:00:00.000Z
