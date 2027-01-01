@@ -1,0 +1,44 @@
+import tests._isolation  # noqa: F401  (must be first)
+
+"""Guards the 2027-01-01 dependency update: pins, yfinance/curl-cffi compatibility, offline wheels."""
+
+import re
+import unittest
+from pathlib import Path
+
+BACKEND = Path(__file__).resolve().parents[1]
+REQ = BACKEND / "requirements.txt"
+PACKAGES = BACKEND / "packages"
+
+
+def _req_lines() -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in REQ.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        m = re.match(r"([A-Za-z0-9_.\-]+)\s*(.*)", line)
+        if m:
+            out[m.group(1).lower().replace("_", "-")] = m.group(2).strip()
+    return out
+
+
+class RequirementPinsTest(unittest.TestCase):
+    def test_httpx_pinned_to_0_29_0(self) -> None:
+        self.assertEqual(_req_lines()["httpx"], "==0.29.0")
+
+    def test_curl_cffi_floor_meets_yfinance_1_9(self) -> None:
+        # yfinance 1.9.0 requires curl_cffi>=0.17; the CVE-2026-33752 floor was 0.15.0.
+        self.assertEqual(_req_lines()["curl-cffi"], ">=0.18.0")
+
+    def test_yfinance_floor_1_9_0(self) -> None:
+        self.assertEqual(_req_lines()["yfinance"], ">=1.9.0")
+
+    def test_offline_wheels_present_for_updated_packages(self) -> None:
+        names = {p.name for p in PACKAGES.iterdir()}
+        for wheel in ("httpx-0.29.0-py3-none-any.whl",
+                      "curl_cffi-0.18.0-cp310-abi3-win_amd64.whl",
+                      "yfinance-1.9.0-py3-none-any.whl"):
+            self.assertIn(wheel, names)
+
+
+if __name__ == "__main__":
+    unittest.main()
