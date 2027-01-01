@@ -6,8 +6,8 @@
 # The runtime python is shared by every checkout/worktree, and a relative `main.py` resolves against a working
 # directory that Win32_Process does not expose. A relative launch therefore cannot be attributed to this
 # checkout and is never selected (X-45): this script would rather leave an unidentified process running than
-# stop another checkout's backend. (Separate, ledgered issue: backend/main.py's own startup currently frees
-# :8000 with taskkill, independent of this filter.) Another project's `python main.py` has a different executable and is
+# stop another checkout's backend. backend/main.py itself refuses to start on an occupied port
+# (backend/startup_guard.py) and stops nothing. Another project's `python main.py` has a different executable and is
 # never selected. Records without an ExecutablePath (not inspectable) are skipped.
 # Tested by backend/tests/test_start_backend_kill_filter.py.
 

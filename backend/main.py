@@ -258,20 +258,11 @@ app.include_router(ws_router)
 # ─── Entry Point ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import subprocess as _sp, os as _os, time as _time, pathlib as _pl
+    import pathlib as _pl
+    from startup_guard import ensure_port_free
 
-    # Free port 8000 if another instance is running
-    try:
-        r = _sp.run(["netstat", "-ano"], capture_output=True, text=True)
-        for _line in r.stdout.splitlines():
-            if ":8000" in _line and "LISTENING" in _line:
-                _pid = int(_line.strip().split()[-1])
-                if _pid != _os.getpid():
-                    _sp.run(["taskkill", "/F", "/PID", str(_pid)], capture_output=True)
-                    _time.sleep(1)
-                    break
-    except Exception:
-        pass
+    # Refuse to start if our configured port is already taken; never stop the process holding it.
+    ensure_port_free(config.PORT, config.HOST)
 
     # TLS cert paths (trading_app/certs/)
     _root = _pl.Path(__file__).parent.parent
