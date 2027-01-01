@@ -5,6 +5,7 @@ Write-Host "==========================================" -ForegroundColor Cyan
 $ROOT = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PYTHON = Join-Path $ROOT "runtime\python\python.exe"
 $BACKEND = Join-Path $ROOT "backend"
+$MAIN = Join-Path $BACKEND "main.py"
 $ENV_FILE = Join-Path $ROOT ".env"
 $SITE_PACKAGES = Join-Path $ROOT "site-packages"
 
@@ -18,10 +19,11 @@ if (-not (Test-Path $PYTHON)) {
     exit 1
 }
 
-# Stop a previous instance of THIS backend only: this repo's runtime python running main.py.
-# Other projects' `python main.py` processes are left alone (see scripts\backend_process_filter.ps1).
+# Stop a previous instance of THIS checkout's backend only: this repo's runtime python running this
+# checkout's backend\main.py by absolute path. Relative `main.py` launches (shared runtime, unknown working
+# directory) and other projects' backends are left alone (see scripts\backend_process_filter.ps1).
 . (Join-Path $ROOT "scripts\backend_process_filter.ps1")
-$existingProcs = @(Select-OwnBackendProcess -PythonPath $PYTHON -Processes @(
+$existingProcs = @(Select-OwnBackendProcess -PythonPath $PYTHON -ScriptPath $MAIN -Processes @(
     Get-CimInstance Win32_Process -Filter "Name='python.exe'"))
 foreach ($proc in $existingProcs) {
     Write-Host "[INFO] Stopping previous backend (PID $($proc.ProcessId))..." -ForegroundColor Yellow
@@ -44,4 +46,5 @@ Write-Host "[INFO] API docs at ${PROTOCOL}://localhost:8000/docs" -ForegroundCol
 Write-Host ""
 
 Set-Location $BACKEND
-& $PYTHON main.py
+# Absolute script path, so a later start_backend.ps1 run can identify this instance.
+& $PYTHON $MAIN
