@@ -185,7 +185,7 @@ QTY = 100
 
 def run_ours(entry_px, rows, splits):
     """Drive Book + exits: split first, P13 check (stop_fill), then close update."""
-    book = Book("B_mr_proxy_p13", "base_base")
+    book = Book("B_mr_proxy_p13", "base")  # same 10 bp cost as the old base_base
     book.withdraw()
     assert book.fill(D0, "X", "buy", QTY, D(entry_px)) == QTY
     for i, (o, h, lo, c) in enumerate(rows, start=1):

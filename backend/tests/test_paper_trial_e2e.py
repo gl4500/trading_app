@@ -74,11 +74,9 @@ DIPS = {2 + 2 * i + 60 * j: s for i, s in enumerate(SYMS) for j in range(4)}
 SPY_EX = {30: D("1.50"), 90: D("1.50"), 150: D("1.50"), 210: D("1.50")}
 SPY_PX = D(400)
 LAG = 30
-CASE = {  # constraints.md "Cases": cost per side, ST rate, qualified rate, non-qualified rate
-    "base_base": (D("0.0010"), D("0.37"), D("0.20"), D("0.37")),
-    "base_adverse": (D("0.0010"), D("0.42"), D("0.25"), D("0.42")),
-    "stress_base": (D("0.0025"), D("0.37"), D("0.20"), D("0.37")),
-    "stress_adverse": (D("0.0025"), D("0.42"), D("0.25"), D("0.42")),
+CASE = {  # production cases since operator 2027-01-01 (no tax): cost per side, ST, qualified, non-qualified
+    "base": (D("0.0010"), D("0"), D("0"), D("0")),
+    "stress": (D("0.0025"), D("0"), D("0"), D("0")),
 }
 UNITS = D(900)
 

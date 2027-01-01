@@ -1,6 +1,6 @@
 """Trial integrity check and the verdict per case (design v3 section 5, sha256 3df36d8c...).
 
-Per case (base_base, base_adverse, stress_base, stress_adverse), comparing that case's three books:
+Per case (base, stress: 10 / 25 bp per side, no tax), comparing that case's three books:
   1. FINAL(B) >= FINAL(A) + 2,000;  2. FINAL(B) > FINAL(C);  3. B's book never stopped;
   4. coverage of B's book: >= 100 episodes (still open at T included), >= 30 distinct symbols,
      >= 200 marked sessions.
