@@ -36,7 +36,10 @@ class RequirementPinsTest(unittest.TestCase):
         names = {p.name for p in PACKAGES.iterdir()}
         for wheel in ("httpx-0.29.0-py3-none-any.whl",
                       "curl_cffi-0.18.0-cp310-abi3-win_amd64.whl",
-                      "yfinance-1.9.0-py3-none-any.whl"):
+                      "yfinance-1.9.0-py3-none-any.whl",
+                      # curl_cffi 0.18.0 requires certifi>=2026.10.19 and cffi>=2.1.1
+                      "certifi-2026.11.20-py3-none-any.whl",
+                      "cffi-2.1.1-cp312-cp312-win_amd64.whl"):
             self.assertIn(wheel, names)
 
 
