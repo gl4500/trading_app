@@ -515,7 +515,7 @@ export default function SignalsPanel() {
                     value={symbolSearch}
                     onChange={e => setSymbolSearch(e.target.value)}
                     placeholder="Filter…"
-                    className="w-20 px-2 py-0.5 bg-gray-700 border border-gray-600 rounded text-xs text-white placeholder-gray-500 focus:outline-none focus:border-blue-500"
+                    className="w-20 px-2 py-0.5 bg-gray-700 border border-gray-600 rounded text-xs text-white placeholder-gray-500 focus:outline-hidden focus:border-blue-500"
                   />
                 </th>
                 <SortTh col="composite"  label="Composite"                    current={sortCol} dir={sortDir} onSort={handleSort} />

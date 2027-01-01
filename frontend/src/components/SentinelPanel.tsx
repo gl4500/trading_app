@@ -363,7 +363,7 @@ export default function SentinelPanel() {
                     <select
                       value={symFilter}
                       onChange={e => setSymFilter(e.target.value)}
-                      className="text-xs bg-gray-800 border border-gray-700 text-gray-200 rounded-lg px-2 py-1 focus:outline-none focus:border-cyan-600"
+                      className="text-xs bg-gray-800 border border-gray-700 text-gray-200 rounded-lg px-2 py-1 focus:outline-hidden focus:border-cyan-600"
                     >
                       <option value="">All Symbols</option>
                       {allSymbols.map(sym => (

@@ -1,3 +1,5 @@
+import v3Palette from './tailwind.v3-palette.js'
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: [
@@ -7,7 +9,9 @@ export default {
   theme: {
     extend: {
       colors: {
+        ...v3Palette,
         gray: {
+          ...v3Palette.gray,
           850: '#1a1f2e',
           900: '#0f1117',
           950: '#080b11',

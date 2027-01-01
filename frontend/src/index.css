@@ -1,7 +1,37 @@
 @import './v2/theme.css';
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@config "../tailwind.config.js";
+
+/* Tailwind 4 compatibility with the v3 defaults this UI was built on (upgrade guide): border colour
+   (v4: currentColor), placeholder colour and pointer cursor on buttons. Literal v3 values. */
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: #e5e7eb;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #9ca3af;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* badge and btn are @apply'd by the variants below; Tailwind 4 only allows @apply of utilities. */
+@utility badge {
+  @apply inline-flex items-center px-2 py-0.5 rounded text-xs font-medium;
+}
+
+@utility btn {
+  @apply px-4 py-2 rounded-lg font-medium text-sm transition-all duration-150 flex items-center gap-2;
+}
 
 @layer base {
   body {
@@ -36,10 +66,6 @@
     @apply text-sm font-semibold text-gray-400 uppercase tracking-wider mb-3;
   }
 
-  .badge {
-    @apply inline-flex items-center px-2 py-0.5 rounded text-xs font-medium;
-  }
-
   .badge-green {
     @apply badge bg-green-900/50 text-green-400 border border-green-700/50;
   }
@@ -62,10 +88,6 @@
 
   .badge-gray {
     @apply badge bg-gray-700/50 text-gray-400 border border-gray-600/50;
-  }
-
-  .btn {
-    @apply px-4 py-2 rounded-lg font-medium text-sm transition-all duration-150 flex items-center gap-2;
   }
 
   .btn-primary {

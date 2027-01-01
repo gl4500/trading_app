@@ -70,7 +70,7 @@ export default function LoginPage({ onLogin }: LoginPageProps) {
                 disabled={loading}
                 autoComplete="current-password"
                 className={`w-full bg-gray-900 border rounded-lg px-3 py-2.5 text-sm text-white
-                  placeholder-gray-600 outline-none transition-colors
+                  placeholder-gray-600 outline-hidden transition-colors
                   focus:border-blue-500 focus:ring-1 focus:ring-blue-500
                   disabled:opacity-50
                   ${error ? 'border-red-500' : 'border-gray-600'}`}
